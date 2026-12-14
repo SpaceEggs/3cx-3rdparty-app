@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/host-desktop",
+    "crates/host-mobile",
     "crates/core-model",
     "crates/core-account",
     "crates/core-transport",

@@ -1,0 +1,14 @@
+[package]
+name = "host-mobile"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+core-account = { path = "../core-account" }
+core-call = { path = "../core-call" }
+core-model = { path = "../core-model" }
+core-nshm-bridge = { path = "../core-nshm-bridge" }
+serde.workspace = true
+serde_json.workspace = true
+getrandom = "0.4"

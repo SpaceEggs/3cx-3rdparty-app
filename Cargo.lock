@@ -148,6 +148,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "host-mobile"
+version = "0.1.0"
+dependencies = [
+ "core-account",
+ "core-call",
+ "core-model",
+ "core-nshm-bridge",
+ "getrandom",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

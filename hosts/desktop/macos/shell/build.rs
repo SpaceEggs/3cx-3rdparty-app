@@ -105,7 +105,7 @@ fn main() {
         r#"{"name":"Softphone","id":"com.thirdparty.softphone","singleInstance":true}"#
     } else {
         fs::copy(shell.join("service.ts"), stage.join("service.ts")).unwrap();
-        r#"{"name":"Softphone","id":"com.thirdparty.softphone","singleInstance":true,"capabilities":{"windows":true,"application":true,"statusBar":true,"clipboard":true,"process":{"execute":["Softphone"]}}}"#
+        r#"{"name":"Softphone","id":"com.thirdparty.softphone","singleInstance":true,"capabilities":{"windows":true,"application":true,"statusBar":true,"clipboard":true,"notifications":true,"process":{"execute":["Softphone"]}}}"#
     };
     fs::write(stage.join("nsh.json"), metadata).unwrap();
     let bin = tool().canonicalize().unwrap();

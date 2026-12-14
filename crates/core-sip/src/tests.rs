@@ -317,4 +317,17 @@ fn tunnel_prepended_via_and_unsolicited_mwi_notify_interop() {
     // Non-MWI NOTIFY (e.g. refer) without Subscription-State is still rejected.
     let bad_refer_notify = request("NOTIFY").header("Event", "refer").unwrap();
     assert!(bad_refer_notify.validate().is_err());
+
+    // Prepending a local tunnel hop Via places it above the PBX Via on the wire.
+    let reply = parsed_mwi
+        .keepalive_reply()
+        .unwrap()
+        .unwrap()
+        .prepend_via("SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-tunnel;rport")
+        .unwrap();
+    let vias: Vec<&str> = reply.values("Via").collect();
+    assert_eq!(vias.len(), 2);
+    assert!(vias[0].contains("branch=z9hG4bK-tunnel"));
+    assert_eq!(vias[1], parsed_mwi.get("Via").unwrap());
+    assert!(reply.clone().prepend_via("bad").is_err());
 }

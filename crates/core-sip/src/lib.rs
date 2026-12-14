@@ -224,6 +224,15 @@ impl Message {
             .push((if name.len() == 1 { key } else { name.into() }, value));
         Ok(self)
     }
+    /// Prepend a top Via header (e.g. local tunnel hop for 3CX Bridge responses).
+    pub fn prepend_via(mut self, value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if !clean(&value) || value.trim() != value || !via(&value) {
+            return Err(Error::Syntax);
+        }
+        self.headers.insert(0, ("Via".into(), value));
+        Ok(self)
+    }
     pub fn cseq(&self) -> Result<(u32, &str)> {
         let (n, m) = self
             .get("CSeq")

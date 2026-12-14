@@ -264,7 +264,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
             self.session.note_activity(now);
             let msg = Message::from_frame(&frame)?;
             if let Some(reply) = msg.keepalive_reply()? {
-                self.write(reply.frame()?)?;
+                self.write_sip(reply)?;
             }
             let Some(code) = msg.status() else { continue };
             if msg.get("Call-ID") != Some(&call_id)
@@ -422,11 +422,11 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                         self.session.note_activity(now);
                         let msg = Message::from_frame(&frame)?;
                         if let Some(reply) = msg.keepalive_reply()? {
-                            self.write(reply.frame()?)?;
+                            self.write_sip(reply)?;
                         } else if msg.method() == Some("BYE")
                             && msg.get("Call-ID") == Some(&call_id)
                         {
-                            self.write(msg.reply(200, "OK")?.frame()?)?;
+                            self.write_sip(msg.reply(200, "OK")?)?;
                             remote_hung_up = true;
                             break;
                         }
@@ -505,7 +505,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                         self.session.note_activity(now);
                         let msg = Message::from_frame(&frame)?;
                         if let Some(reply) = msg.keepalive_reply()? {
-                            self.write(reply.frame()?)?;
+                            self.write_sip(reply)?;
                         }
                         if msg.status().is_some_and(|c| c >= 200)
                             && msg.get("Call-ID") == Some(&dialog.call_id)
@@ -567,7 +567,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                     self.session.note_activity(now);
                     let msg = Message::from_frame(&frame)?;
                     if let Some(reply) = msg.keepalive_reply()? {
-                        self.write(reply.frame()?)?;
+                        self.write_sip(reply)?;
                     }
                     let Some(code) = msg.status() else { continue };
                     if msg.get("Call-ID") != Some(&dialog.call_id)
@@ -646,7 +646,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                     self.session.note_activity(now);
                     let msg = Message::from_frame(&frame)?;
                     if let Some(reply) = msg.keepalive_reply()? {
-                        self.write(reply.frame()?)?;
+                        self.write_sip(reply)?;
                     } else if msg.method() == Some("INVITE") {
                         invite = Some(msg);
                         break;
@@ -680,11 +680,10 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
         let local_tag = rand_hex()?;
         let ext = &account.preview().extension;
         let contact = format!("<sip:{ext}@{local_ip}:{sip_port}>");
-        self.write(inv.reply_with_tag(100, "Trying", &local_tag)?.frame()?)?;
-        self.write(
+        self.write_sip(inv.reply_with_tag(100, "Trying", &local_tag)?)?;
+        self.write_sip(
             inv.reply_with_tag(180, "Ringing", &local_tag)?
-                .header("Contact", &contact)?
-                .frame()?,
+                .header("Contact", &contact)?,
         )?;
         (self.report)(Event::IncomingRinging);
 
@@ -695,7 +694,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                     603 => "Decline",
                     _ => "Rejected",
                 };
-                self.write(inv.reply_with_tag(*code, reason, &local_tag)?.frame()?)?;
+                self.write_sip(inv.reply_with_tag(*code, reason, &local_tag)?)?;
                 (self.report)(Event::CallEnded);
                 Ok(None)
             }
@@ -727,7 +726,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                     .reply_with_tag(200, "OK", &local_tag)?
                     .header("Contact", &contact)?
                     .with_body("application/sdp", answer_sdp.as_bytes())?;
-                self.write(ok.frame()?)?;
+                self.write_sip(ok.clone())?;
 
                 let call_id = inv.get("Call-ID").ok_or(Error::Sip)?.to_owned();
                 let mut dialog = Dialog {
@@ -816,11 +815,11 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                                 self.session.note_activity(now);
                                 let msg = Message::from_frame(&frame)?;
                                 if let Some(reply) = msg.keepalive_reply()? {
-                                    self.write(reply.frame()?)?;
+                                    self.write_sip(reply)?;
                                 } else if msg.method() == Some("BYE")
                                     && msg.get("Call-ID") == Some(&call_id)
                                 {
-                                    self.write(msg.reply(200, "OK")?.frame()?)?;
+                                    self.write_sip(msg.reply(200, "OK")?)?;
                                     remote_hung_up = true;
                                     break;
                                 }

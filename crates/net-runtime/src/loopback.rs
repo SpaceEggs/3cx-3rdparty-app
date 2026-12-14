@@ -792,7 +792,12 @@ fn serve_dialog(s: &mut (impl Read + Write)) {
             .with_body("application/sdp", sdp)
             .unwrap();
         send(s, invite.frame().unwrap().payload());
-        assert_eq!(read_sip(s).status(), Some(100));
+        let trying = read_sip(s);
+        assert_eq!(trying.status(), Some(100));
+        let vias: Vec<&str> = trying.values("Via").collect();
+        assert_eq!(vias.len(), 2);
+        assert!(vias[0].contains("branch=z9hG4bK-tunnel"));
+        assert_eq!(vias[1], invite.get("Via").unwrap());
         assert_eq!(read_sip(s).status(), Some(180));
         let answer = read_sip(s);
         if wire_id == "in-two" {
@@ -800,6 +805,7 @@ fn serve_dialog(s: &mut (impl Read + Write)) {
             break;
         }
         assert_eq!(answer.status(), Some(200));
+        assert_eq!(answer.values("Via").count(), 2);
         let to = answer.get("To").unwrap();
         send(s, build("ACK", 1, to).frame().unwrap().payload());
         let refer = read_sip(s);
@@ -814,7 +820,17 @@ fn serve_dialog(s: &mut (impl Read + Write)) {
                 .unwrap()
                 .payload(),
         );
-        let notify = build("NOTIFY", 2, to)
+        // Verify in-dialog re-INVITE from PBX is answered with 200 OK + SDP + tunnel Via.
+        let reinvite = build("INVITE", 2, to)
+            .with_body("application/sdp", sdp)
+            .unwrap();
+        send(s, reinvite.frame().unwrap().payload());
+        let re_ok = read_sip(s);
+        assert_eq!(re_ok.status(), Some(200));
+        assert_eq!(re_ok.values("Via").count(), 2);
+        assert!(!re_ok.body().is_empty());
+        send(s, build("ACK", 2, to).frame().unwrap().payload());
+        let notify = build("NOTIFY", 3, to)
             .header("Event", "refer")
             .unwrap()
             .header("Subscription-State", "terminated")
@@ -822,7 +838,9 @@ fn serve_dialog(s: &mut (impl Read + Write)) {
             .with_body("message/sipfrag", b"SIP/2.0 200 OK\r\n")
             .unwrap();
         send(s, notify.frame().unwrap().payload());
-        assert_eq!(read_sip(s).status(), Some(200));
+        let notify_ok = read_sip(s);
+        assert_eq!(notify_ok.status(), Some(200));
+        assert_eq!(notify_ok.values("Via").count(), 2);
         let bye = read_sip(s);
         assert_eq!(bye.method(), Some("BYE"));
         send(s, bye.reply(200, "OK").unwrap().frame().unwrap().payload());

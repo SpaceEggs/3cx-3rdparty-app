@@ -1,4 +1,4 @@
-import { mount, View, Text, cleanup, effect, lifecycle, safeArea, untracked, signal } from "nsh";
+import { mount, View, Text, Notifications, cleanup, effect, lifecycle, safeArea, untracked, signal } from "nsh";
 import { Window, Application, Menu, Tray, type WindowRef } from "nsh/desktop";
 import {
   theme as t,
@@ -16,6 +16,7 @@ import {
   incoming,
 } from "./state/store";
 import { row, Button, Label, Sheet, dismiss } from "./components/Common";
+import { peer } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
@@ -195,6 +196,18 @@ mount(() => {
     main?.focus();
   };
   cleanup(Application.on("reopen", reveal));
+  try {
+    cleanup(Notifications.on("press", reveal));
+  } catch {
+    // Non-bundle or restricted hosts may omit notification capability.
+  }
+  let askedPermission = false;
+  effect(() => {
+    if (!askedPermission && state()?.account) {
+      askedPermission = true;
+      void Notifications.requestPermission().catch(() => {});
+    }
+  });
   if (os === "macos") {
     Tray.set({title:[{text:"☎"}],tooltip:"Softphone",menu:[
       {label:"显示 Softphone",onSelect:reveal},
@@ -207,8 +220,30 @@ mount(() => {
   effect(() => {
     const c = current();
     const next = c && incoming(c) ? c.summary.call_id : undefined;
-    if (next && next !== ringing) reveal();
+    if (ringing && next !== ringing) {
+      const prev = ringing;
+      void Notifications.close(`call:${prev}`).catch(() => {});
+    }
+    if (next && next !== ringing && c) {
+      const caller =
+        c.peer_name?.trim() && c.peer_number
+          ? `${c.peer_name.trim()} (${c.peer_number})`
+          : peer(c);
+      void Notifications.show({ id: `call:${next}`, title: "3CX 来电", body: caller })
+        .then((shown) => {
+          if (!shown) reveal();
+        })
+        .catch(reveal);
+    }
     ringing = next;
+  });
+  let lastBadge = -1;
+  effect(() => {
+    const count = state()?.missed_count ?? 0;
+    if (count !== lastBadge) {
+      lastBadge = count;
+      void Notifications.setBadge(count).catch(() => {});
+    }
   });
   return (
     <Window

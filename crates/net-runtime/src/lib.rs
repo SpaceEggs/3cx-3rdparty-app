@@ -359,6 +359,8 @@ fn run_with_action<C: Control, U: Datagram>(
         session,
         stream,
         udp,
+        local_ip: local,
+        sip_port: port,
         challenge_until: None,
         udp_blocked: false,
         decoder: FrameDecoder::new(u16::MAX.into()),
@@ -387,6 +389,8 @@ struct Tunnel<'a, F, C: Control, U> {
     session: Session<'a>,
     stream: tls::Stream<C>,
     udp: Option<U>,
+    local_ip: Ipv4Addr,
+    sip_port: u16,
     challenge_until: Option<Duration>,
     udp_blocked: bool,
     decoder: FrameDecoder,
@@ -398,6 +402,24 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
         send(&mut self.stream, frame)?;
         self.session.note_activity(self.start.elapsed());
         Ok(())
+    }
+    /// Send a SIP message over the 3CX tunnel.
+    ///
+    /// 3CX Bridge pops the top `Via` from every SIP response received from a
+    /// tunnel (expecting the client-side tunnel proxy's own `Via` hop above the
+    /// PBX's `Via`). Prepending our local tunnel hop on responses guarantees
+    /// `Bridge.cpp` pops our hop and preserves the PBX's `Via` verbatim.
+    fn write_sip(&mut self, msg: Message) -> Result<()> {
+        let frame = if msg.status().is_some() {
+            msg.prepend_via(format!(
+                "SIP/2.0/UDP {}:{};branch=z9hG4bK-tunnel;rport",
+                self.local_ip, self.sip_port
+            ))?
+            .frame()?
+        } else {
+            msg.frame()?
+        };
+        self.write(frame)
     }
     fn blocked(&mut self) {
         self.challenge_until = None;
@@ -449,7 +471,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
             self.session.note_activity(now);
             let msg = Message::from_frame(&frame)?;
             if let Some(reply) = msg.keepalive_reply()? {
-                self.write(reply.frame()?)?
+                self.write_sip(reply)?
             }
             return Ok(sip.receive(&msg, now.as_millis() as u64)?);
         }
@@ -594,7 +616,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
             };
             match action {
                 Action::Send(msg) => {
-                    self.write(msg.frame()?)?;
+                    self.write_sip(msg)?;
                     deadline = Some(self.start.elapsed() + LIMIT);
                 }
                 Action::Online { .. } => {

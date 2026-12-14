@@ -219,6 +219,10 @@ enum Phase {
     Talking,
     Cancelling,
 }
+enum TickOut {
+    Sip(Message),
+    Media(Frame),
+}
 struct Media {
     engine: AudioEngine<CallIo>,
     peer: SocketAddrV4,
@@ -620,6 +624,33 @@ impl Driver {
                         msg.reply_with_tag(180, "Ringing", tag)?
                             .header("Contact", &c.dialog.local_contact)?,
                     );
+                } else if matches!(c.phase, Phase::Talking | Phase::AwaitAck(_)) {
+                    let answer = std::str::from_utf8(msg.body()).ok().and_then(|offer| {
+                        let (_, sdp) = negotiate(account)
+                            .ok()?
+                            .answer(offer, local_media(ip), None)
+                            .ok()?;
+                        Some((offer, sdp))
+                    });
+                    if let Some((offer, sdp)) = answer {
+                        if let Some(m) = &mut c.media {
+                            if let Ok(peer) = endpoint(offer) {
+                                m.peer = peer;
+                            }
+                            let remote_held = offer
+                                .lines()
+                                .any(|l| matches!(l.trim(), "a=sendonly" | "a=inactive"));
+                            m.engine.set_remote_hold(remote_held || c.held);
+                        }
+                        c.sdp = sdp.to_string();
+                        out.push(
+                            msg.reply(200, "OK")?
+                                .header("Contact", &c.dialog.local_contact)?
+                                .with_body("application/sdp", sdp.as_bytes())?,
+                        );
+                    } else {
+                        out.push(msg.reply(488, "Not Acceptable Here")?);
+                    }
                 } else {
                     out.push(msg.reply(488, "Not Acceptable Here")?)
                 }
@@ -734,7 +765,7 @@ impl Driver {
         }
         Ok(())
     }
-    fn tick(&mut self, now: Duration) -> Result<Option<Frame>> {
+    fn tick(&mut self, now: Duration) -> Result<Option<TickOut>> {
         let Some(c) = self.call.as_mut() else {
             return Ok(None);
         };
@@ -748,7 +779,7 @@ impl Driver {
                 _ => None,
             };
             self.end(EndReason::Timeout);
-            return response.map(|m| m.frame().map_err(Into::into)).transpose();
+            return Ok(response.map(TickOut::Sip));
         }
         if c.refer.as_ref().is_some_and(|(_, until)| *until <= now) {
             c.refer = None;
@@ -779,10 +810,10 @@ impl Driver {
                 status,
             });
         }
-        Ok(Some(
+        Ok(Some(TickOut::Media(
             wrap_tunnel_rtp0(m.peer, rtp.strip_prefix(b"RTP0").ok_or(Error::Control)?)
                 .map_err(|_| Error::Control)?,
-        ))
+        )))
     }
 
     pub(super) fn online<F: FnMut(Event), C: Control, U: Datagram>(
@@ -806,7 +837,7 @@ impl Driver {
             }
             if self.stop.load(Ordering::Acquire) {
                 if let Some(m) = self.hangup(now)? {
-                    t.write(m.frame()?)?
+                    t.write_sip(m)?
                 }
                 self.end(EndReason::Local);
                 return Ok(());
@@ -814,11 +845,14 @@ impl Driver {
             for _ in 0..16 {
                 let Ok(cmd) = self.rx.try_recv() else { break };
                 if let Some(msg) = self.command(cmd, ctx, now)? {
-                    t.write(msg.frame()?)?
+                    t.write_sip(msg)?
                 }
             }
-            if let Some(frame) = self.tick(now)? {
-                t.write(frame)?
+            if let Some(item) = self.tick(now)? {
+                match item {
+                    TickOut::Sip(m) => t.write_sip(m)?,
+                    TickOut::Media(frame) => t.write(frame)?,
+                }
             }
             if renewal.is_some_and(|deadline| now >= deadline) {
                 return Err(Error::Timeout);
@@ -848,7 +882,7 @@ impl Driver {
                         if msg.cseq()?.1 != "REGISTER" {
                             let result = self.sip(msg, ctx, now, &mut out);
                             for msg in out.drain(..) {
-                                t.write(msg.frame()?)?
+                                t.write_sip(msg)?
                             }
                             result?;
                         }
@@ -859,7 +893,7 @@ impl Driver {
             match action {
                 Action::Send(m) => {
                     renewal = Some(now + LIMIT);
-                    t.write(m.frame()?)?
+                    t.write_sip(m)?
                 }
                 Action::Online { .. } => {
                     renewal = None;

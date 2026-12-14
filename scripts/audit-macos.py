@@ -37,7 +37,7 @@ require(actual == allowed)
 if mode == "gui":
     capabilities=json.loads((root / "Resources/nsh/capabilities.json").read_text())
     require(isinstance(capabilities.get("windows"), dict) or capabilities.get("windows") is True)
-    require(capabilities.get("application") is True and capabilities.get("statusBar") is True)
+    require(capabilities.get("application") is True and capabilities.get("statusBar") is True and capabilities.get("notifications") is True)
     require(capabilities["process"]["execute"] == ["Softphone"])
     require(not capabilities["fs"]["read"] and not capabilities["fs"]["write"])
     require(not capabilities["network"]["hosts"])

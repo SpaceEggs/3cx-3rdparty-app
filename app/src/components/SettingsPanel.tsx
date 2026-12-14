@@ -113,11 +113,11 @@ export function SettingsPanel() {
           <Button
             label={"扬声器 · " + (output() || routeName(state()?.route ?? "Default"))}
             action={async () => {
-              if (current()) modal.set("音频");
-              else {
-                const r = await attempt(() => host().chooseOutput());
-                if (r) output.set(routeName(r));
-              }
+              const r = await attempt(() => host().chooseOutput());
+              if (!r) return;
+              output.set(routeName(r));
+              const c = current();
+              if (c) await send({ type: "selectRoute", route: r, call_id: c.summary.call_id });
             }}
           />
           <Line name="外观" value={appearance()} />

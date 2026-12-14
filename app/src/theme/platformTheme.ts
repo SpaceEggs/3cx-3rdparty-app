@@ -46,6 +46,7 @@ export function platformTheme(os: OS, dark: boolean) {
     ink: dark ? "#f4f6ff" : "#182338",
     secondary: dark ? "#c0cadd" : "#505e73",
     selected: android ? (dark ? "#414572" : "#dfe0ff") : dark ? "#284465" : "#d9eaff",
+    border: dark ? "#ffffff26" : "#1823381a",
     danger: dark ? "#ff9298" : "#bb2034",
   };
 }

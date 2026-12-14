@@ -45,7 +45,7 @@ export function PresenceControl() {
           gap: 4,
           borderRadius: 18,
           borderWidth: 1,
-          borderColor: t().apple ? "#ffffff33" : t().tint,
+          borderColor: t().apple ? t().border : t().tint,
         }}
       >
         <Each of={Object.keys(profiles) as PresenceProfile[]}>

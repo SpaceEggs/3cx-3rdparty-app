@@ -1,7 +1,20 @@
-import { mount, View, Text, Notifications, cleanup, effect, lifecycle, safeArea, untracked, signal } from "nsh";
+import {
+  mount,
+  View,
+  Text,
+  Notifications,
+  cleanup,
+  effect,
+  lifecycle,
+  safeArea,
+  untracked,
+  signal,
+  setColorScheme,
+} from "nsh";
 import { Window, Application, Menu, Tray, displays, titleBar, type WindowRef } from "nsh/desktop";
 import {
   theme as t,
+  appearance,
   state,
   tab,
   phone,
@@ -197,6 +210,10 @@ function App() {
 }
 mount(() => {
   cleanup(start());
+  effect(() => {
+    const mode = appearance();
+    setColorScheme(mode === "浅色" ? "light" : mode === "深色" ? "dark" : "system");
+  });
   if (phone) return <App />;
   const reveal = () => {
     main?.show();

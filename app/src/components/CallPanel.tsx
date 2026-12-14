@@ -119,7 +119,7 @@ function AudioPopoverTile(p: { disabled?: boolean; label: string }) {
           gap: 4,
           borderRadius: 18,
           borderWidth: 1,
-          borderColor: t().apple ? "#ffffff33" : t().tint,
+          borderColor: t().apple ? t().border : t().tint,
         }}
       >
         <Each
@@ -164,7 +164,7 @@ function AudioPopoverTile(p: { disabled?: boolean; label: string }) {
             );
           }}
         </Each>
-        <View style={{ height: 1, backgroundColor: t().apple ? "#ffffff22" : t().tint, marginVertical: 2 }} />
+        <View style={{ height: 1, backgroundColor: t().apple ? t().border : t().tint, marginVertical: 2 }} />
         <View
           role="button"
           focusable
@@ -207,7 +207,7 @@ export function IncomingBanner(p: { onReveal: () => void }) {
               alignItems: "center",
               gap: 12,
               borderWidth: 1,
-              borderColor: t().apple ? "#ffffff33" : t().tint,
+              borderColor: t().apple ? t().border : t().tint,
             }}
           >
             <View

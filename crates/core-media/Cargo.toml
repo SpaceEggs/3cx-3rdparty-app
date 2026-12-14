@@ -1,0 +1,11 @@
+[package]
+name = "core-media"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+core-model = { path = "../core-model" }
+core-account = { path = "../core-account" }
+zeroize = "1"
+serde.workspace = true

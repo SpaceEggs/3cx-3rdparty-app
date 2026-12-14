@@ -30,6 +30,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-diag"
+version = "0.1.0"
+dependencies = [
+ "core-media",
+ "core-model",
+ "getrandom",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "core-history"
+version = "0.1.0"
+dependencies = [
+ "core-model",
+]
+
+[[package]]
+name = "core-media"
+version = "0.1.0"
+dependencies = [
+ "core-account",
+ "core-model",
+ "serde",
+ "zeroize",
+]
+
+[[package]]
 name = "core-model"
 version = "0.1.0"
 dependencies = [

@@ -29,20 +29,24 @@ pub fn launch(contents: &Path, exe: &Path, dir: &Path) -> Result<()> {
     Err(())
 }
 
-// AppKit via the system's JavaScript for Automation bridge. All programs
-// are constants. Paths go to the Rust owner only and never into argv.
+// Native macOS Finder file/save sheets via AppleScript (never greys out
+// unregistered `.3cxconfig` extensions and cleanly returns "" on Cancel -128).
 fn panel(save: bool) -> Result<Option<PathBuf>> {
     let script = if save {
-        r#"ObjC.import('AppKit'); $.NSApplication.sharedApplication.activateIgnoringOtherApps(true);
-        var p=$.NSSavePanel.savePanel; p.nameFieldString='diagnostics.json'; p.allowedFileTypes=['json'];
-        p.runModal==1 ? ObjC.unwrap(p.URL.path) : ''"#
+        r#"try
+            POSIX path of (choose file name with prompt "保存诊断报告" default name "diagnostics.json")
+        on error number -128
+            ""
+        end try"#
     } else {
-        r#"ObjC.import('AppKit'); $.NSApplication.sharedApplication.activateIgnoringOtherApps(true);
-        var p=$.NSOpenPanel.openPanel; p.allowsMultipleSelection=false; p.canChooseDirectories=false; p.allowedFileTypes=['3cxconfig'];
-        p.runModal==1 ? ObjC.unwrap(p.URL.path) : ''"#
+        r#"try
+            POSIX path of (choose file with prompt "选择 3CX 配置文件 (.3cxconfig)")
+        on error number -128
+            ""
+        end try"#
     };
     let out = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", script])
+        .args(["-e", script])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

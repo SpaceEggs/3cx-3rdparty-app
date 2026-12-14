@@ -2,7 +2,7 @@ use crate::vault::Shared;
 mod live;
 use audio_engine::AudioIo;
 use core_account::{
-    parse_3cxconfig, parse_official_qr, PreviewId, SecretString, StagedImport,
+    parse_official_qr, parse_with_tunnel_default, PreviewId, SecretString, StagedImport,
     VerifiedProvisioning, MAX_SIZE,
 };
 use core_media::{AudioDeviceManager, Route};
@@ -236,7 +236,8 @@ impl SoftphoneDesktopRuntime {
             return Err(Source);
         }
         let generation = self.lock()?.host.generation();
-        let staged = parse_3cxconfig(&bytes).map_err(|_| Source)?;
+        let staged = parse_with_tunnel_default(&bytes, std::num::NonZeroU16::new(5090))
+            .map_err(|_| Source)?;
         self.stage(generation, staged)
     }
     pub fn import_qr_handle(&self, qr: &str) -> Result<String> {

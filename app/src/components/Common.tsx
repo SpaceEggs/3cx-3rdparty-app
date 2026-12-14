@@ -39,7 +39,6 @@ export function CallPrimaryPill(p: {
   label: string;
   tone: "positive" | "danger";
   disabled?: boolean;
-  wide?: boolean;
   action: () => void;
 }) {
   return (
@@ -57,10 +56,9 @@ export function CallPrimaryPill(p: {
         alignItems: "center",
         justifyContent: "center",
         gap: 8,
-        minWidth: p.wide ? 192 : 140,
-        height: 52,
-        paddingHorizontal: 22,
-        borderRadius: 26,
+        width: 148,
+        height: 50,
+        borderRadius: 25,
         backgroundColor: p.tone === "danger" ? "#ca3044" : "#09864b",
         opacity: p.disabled ? 0.46 : 1,
       }}

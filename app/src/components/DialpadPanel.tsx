@@ -4,9 +4,11 @@ import { dialModel } from "../state/models";
 import { Field, Button, CallPrimaryPill, Label, row } from "./Common";
 import type { Digit } from "../bridge/contracts";
 
+export const padSize = () =>
+  Math.min(68, Math.max(48, (windowSize().height - 340) / 4), windowSize().width / 5);
+
 export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
-  const size = () =>
-    Math.min(p.plus ? 74 : 56, Math.max(46, (windowSize().height - 330) / 4), windowSize().width / 5);
+  const size = padSize;
   return (
     <View style={{ gap: 12, alignItems: "center" }}>
       <Each of={["123", "456", "789", "*0#"]}>
@@ -56,19 +58,21 @@ export function DialpadPanel() {
         flexGrow: 1,
         alignItems: "center",
         justifyContent: "center",
-        padding: 16,
+        padding: 18,
         gap: 18,
       }}
     >
-      <View style={{ width: "100%", maxWidth: 360, gap: 8 }}>
+      <View style={{ width: "100%", maxWidth: 360, minHeight: 58, justifyContent: "center", gap: 6 }}>
         <Field dial label="输入号码" value={number()} change={number.set} submit={submit} />
         <If when={model().error}>
           <Label danger>{model().error}</Label>
         </If>
       </View>
       <Pad press={(key) => number.update((n) => n + key)} plus={() => number.update((n) => n + "+")} />
-      <View style={{ ...row, gap: 14 }}>
-        <Button label="清空" disabled={!number()} action={() => number.set("")} />
+      <View style={{ ...row, height: 52, justifyContent: "center", gap: 14 }}>
+        <View style={{ width: 76, alignItems: "flex-end" }}>
+          <Button label="清空" disabled={!number()} action={() => number.set("")} />
+        </View>
         <CallPrimaryPill
           icon="phone"
           label="拨打"
@@ -76,7 +80,9 @@ export function DialpadPanel() {
           disabled={dialing() || !ready() || !model().target}
           action={submit}
         />
-        <Button label="退格" disabled={!number()} action={() => number.update((n) => n.slice(0, -1))} />
+        <View style={{ width: 76, alignItems: "flex-start" }}>
+          <Button label="退格" disabled={!number()} action={() => number.update((n) => n.slice(0, -1))} />
+        </View>
       </View>
     </Scroll>
   );

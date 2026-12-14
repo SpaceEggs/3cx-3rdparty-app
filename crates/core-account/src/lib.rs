@@ -10,10 +10,11 @@ use std::{
 };
 pub use store::*;
 use zeroize::Zeroizing;
-const MAX_SIZE: usize = 1_048_576;
+pub const MAX_SIZE: usize = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportError {
+    CredentialStorage,
     TooLarge,
     MalformedXml,
     DuplicateField,

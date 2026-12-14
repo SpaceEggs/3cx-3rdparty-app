@@ -1,0 +1,16 @@
+[package]
+name = "host-desktop"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+core-account = { path = "../core-account" }
+core-call = { path = "../core-call" }
+core-model = { path = "../core-model" }
+core-nshm-bridge = { path = "../core-nshm-bridge" }
+core-sip = { path = "../core-sip" }
+serde_json.workspace = true
+zeroize = "1"
+url = "2"
+getrandom = "0.4"

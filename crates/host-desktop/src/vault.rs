@@ -1,0 +1,223 @@
+use crate::{HostError, Result};
+use core_account::{CredentialChange, RemoveAccountOutcome, SecretMaterial, SecretString};
+use core_model::AccountId;
+use std::{collections::HashMap, fmt};
+use zeroize::Zeroizing;
+
+/// Version 1 record. Only native credential adapters may access its bytes.
+pub struct Credential(Zeroizing<Vec<u8>>);
+impl Credential {
+    pub fn from_bytes(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self(bytes)
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    fn encode(s: &SecretMaterial) -> Result<Self> {
+        let fields = [
+            Some(&s.auth_id),
+            Some(&s.auth_pass),
+            s.tunnel_pass.as_ref(),
+            s.prov_link.as_ref(),
+            s.prov_link_external.as_ref(),
+        ]
+        .map(|v| v.map(SecretString::expose_secret));
+        let mut bytes = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *bytes, &fields).map_err(|_| HostError::Storage)?;
+        Ok(Self(bytes))
+    }
+    pub(crate) fn sip(&self) -> Result<core_sip::Credentials> {
+        let fields: [Option<String>; 5] =
+            serde_json::from_slice(self.bytes()).map_err(|_| HostError::Storage)?;
+        let [id, pass, ..] = fields.map(|s| s.map(SecretString::new));
+        Ok(core_sip::Credentials {
+            auth_id: id.ok_or(HostError::Storage)?,
+            auth_pass: pass.ok_or(HostError::Storage)?,
+        })
+    }
+}
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credential([REDACTED])")
+    }
+}
+/// A replacement is one transaction. On failure retain the previous value.
+/// Never include a key, credential or platform error text in an error.
+pub trait SecureCredentialStore {
+    fn replace(
+        &mut self,
+        previous: Option<&AccountId>,
+        id: &AccountId,
+        value: Credential,
+    ) -> Result<()>;
+    fn load(&self, id: &AccountId) -> Result<Option<Credential>>;
+    fn purge(&mut self, id: &AccountId) -> Result<()>;
+}
+
+pub(crate) fn persist(
+    store: &mut dyn SecureCredentialStore,
+    change: CredentialChange<'_>,
+) -> Result<Option<RemoveAccountOutcome>> {
+    match change {
+        CredentialChange::Store {
+            previous,
+            id,
+            secrets,
+        } => {
+            store.replace(previous, id, Credential::encode(secrets)?)?;
+            Ok(None)
+        }
+        CredentialChange::Remove(id) => {
+            store.purge(id)?;
+            Ok(Some(RemoveAccountOutcome {
+                original_file_retained_by_user: true,
+            }))
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryVault(HashMap<AccountId, Credential>);
+impl fmt::Debug for MemoryVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MemoryVault([REDACTED])")
+    }
+}
+impl SecureCredentialStore for MemoryVault {
+    fn replace(
+        &mut self,
+        previous: Option<&AccountId>,
+        id: &AccountId,
+        value: Credential,
+    ) -> Result<()> {
+        if let Some(old) = previous {
+            self.0.remove(old);
+        }
+        self.0.insert(id.clone(), value);
+        Ok(())
+    }
+    fn load(&self, id: &AccountId) -> Result<Option<Credential>> {
+        Ok(self.0.get(id).map(|v| Credential(v.0.clone())))
+    }
+    fn purge(&mut self, id: &AccountId) -> Result<()> {
+        self.0.remove(id);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Keychain,
+    CredentialManager,
+}
+/// Implement in the signed shell. Scope operations to the current OS user.
+pub trait SystemVault {
+    fn replace(
+        &mut self,
+        backend: Backend,
+        old: Option<&str>,
+        key: &str,
+        value: Credential,
+    ) -> Result<()>;
+    fn load(&self, backend: Backend, key: &str) -> Result<Option<Credential>>;
+    fn purge(&mut self, backend: Backend, key: &str) -> Result<()>;
+}
+pub struct NativeVault<T> {
+    backend: Backend,
+    system: T,
+}
+pub fn keychain_macos<T: SystemVault>(system: T) -> NativeVault<T> {
+    NativeVault {
+        backend: Backend::Keychain,
+        system,
+    }
+}
+pub fn credman_windows<T: SystemVault>(system: T) -> NativeVault<T> {
+    NativeVault {
+        backend: Backend::CredentialManager,
+        system,
+    }
+}
+fn key(id: &AccountId) -> Result<String> {
+    if id.0.len() != 32
+        || !id
+            .0
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(HostError::Storage);
+    }
+    Ok(format!("softphone/v1/{}", id.0))
+}
+impl<T: SystemVault> SecureCredentialStore for NativeVault<T> {
+    fn replace(
+        &mut self,
+        previous: Option<&AccountId>,
+        id: &AccountId,
+        value: Credential,
+    ) -> Result<()> {
+        self.system.replace(
+            self.backend,
+            previous.map(key).transpose()?.as_deref(),
+            &key(id)?,
+            value,
+        )
+    }
+    fn load(&self, id: &AccountId) -> Result<Option<Credential>> {
+        self.system.load(self.backend, &key(id)?)
+    }
+    fn purge(&mut self, id: &AccountId) -> Result<()> {
+        self.system.purge(self.backend, &key(id)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct System(Backend, HashMap<String, Credential>);
+    impl SystemVault for System {
+        fn replace(
+            &mut self,
+            backend: Backend,
+            old: Option<&str>,
+            key: &str,
+            value: Credential,
+        ) -> Result<()> {
+            assert_eq!(backend, self.0);
+            if let Some(old) = old {
+                self.1.remove(old);
+            }
+            self.1.insert(key.into(), value);
+            Ok(())
+        }
+        fn load(&self, backend: Backend, key: &str) -> Result<Option<Credential>> {
+            assert_eq!(backend, self.0);
+            Ok(self.1.get(key).map(|v| Credential(v.0.clone())))
+        }
+        fn purge(&mut self, backend: Backend, key: &str) -> Result<()> {
+            assert_eq!(backend, self.0);
+            self.1.remove(key);
+            Ok(())
+        }
+    }
+    #[test]
+    fn native_namespaces_and_replacement() {
+        for mut vault in [
+            keychain_macos(System(Backend::Keychain, HashMap::new())),
+            credman_windows(System(Backend::CredentialManager, HashMap::new())),
+        ] {
+            let a = AccountId("a".repeat(32));
+            let b = AccountId("b".repeat(32));
+            let c = AccountId("c".repeat(32));
+            let record = |v| Credential::from_bytes(Zeroizing::new(vec![v]));
+            vault.replace(None, &a, record(1)).unwrap();
+            vault.replace(None, &b, record(2)).unwrap();
+            vault.replace(Some(&a), &c, record(3)).unwrap();
+            assert!(vault.load(&a).unwrap().is_none());
+            assert!(vault.load(&AccountId("../b".into())).is_err());
+            vault.purge(&c).unwrap();
+            assert!(vault.load(&c).unwrap().is_none());
+            assert_eq!(vault.load(&b).unwrap().unwrap().bytes(), [2]);
+        }
+    }
+}

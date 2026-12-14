@@ -7,7 +7,8 @@ mod diagnostics;
 mod host;
 pub use contracts::*;
 use core_account::{
-    AccountStore, CommitOptions, ImportError, ImportPreview, PreviewId, SecretString, StagedImport,
+    AccountStore, CommitOptions, CredentialWriter, ImportError, ImportPreview, PreviewId,
+    SecretString, StagedImport,
 };
 use core_call::{CallManager, Command, Effect, Input};
 use core_diag::DiagnosticReport;
@@ -62,6 +63,11 @@ fn import_error(e: ImportError) -> EngineError {
             "Check connectivity and registration",
         ),
         AccountNotFound => error("account_not_found", false, "Refresh the account"),
+        CredentialStorage => error(
+            "credential_storage",
+            true,
+            "Check system credential storage",
+        ),
         RandomUnavailable => unavailable(),
         _ => error("invalid_config", false, "Select a valid configuration"),
     }
@@ -105,6 +111,7 @@ struct Receipt {
 pub struct SoftphoneEngine {
     platform: Platform,
     start: Instant,
+    paused: Option<Instant>,
     accounts: AccountStore,
     source: Option<Source>,
     pending: Option<Pending>,
@@ -135,6 +142,7 @@ impl SoftphoneEngine {
         Self {
             platform,
             start: Instant::now(),
+            paused: None,
             accounts: AccountStore::new(),
             source: None,
             pending: None,
@@ -296,10 +304,18 @@ impl SoftphoneEngine {
         })
     }
     pub fn dispatch(&mut self, cmd: UiCommand) -> UiResponse {
+        self.dispatch_persisted(cmd, &mut |_| Ok(()))
+    }
+    /// The writer runs once per accepted mutation, including across IPC retries.
+    pub fn dispatch_persisted(
+        &mut self,
+        cmd: UiCommand,
+        write: &mut CredentialWriter<'_>,
+    ) -> UiResponse {
         self.purge_expired();
         let Some(id) = cmd.request_id().map(str::to_owned) else {
             return self
-                .execute(cmd)
+                .execute(cmd, write)
                 .unwrap_or_else(|error| UiResponse::Error { error });
         };
         if !valid_id(&id) {
@@ -320,7 +336,7 @@ impl SoftphoneEngine {
                 error: error("request_conflict", false, "Use a new request ID"),
             };
         }
-        let response = self.execute(cmd).unwrap_or_else(|error| {
+        let response = self.execute(cmd, write).unwrap_or_else(|error| {
             self.emit(
                 Some(&id),
                 EngineEvent::ActionFailed {
@@ -338,7 +354,7 @@ impl SoftphoneEngine {
         );
         response
     }
-    fn execute(&mut self, cmd: UiCommand) -> Outcome<UiResponse> {
+    fn execute(&mut self, cmd: UiCommand, write: &mut CredentialWriter<'_>) -> Outcome<UiResponse> {
         use UiCommand::*;
         match cmd {
             GetSnapshot {} => {
@@ -399,13 +415,14 @@ impl SoftphoneEngine {
                     return Err(import_error(ImportError::VerificationFailed));
                 }
                 let previous = self.active().ok().cloned();
-                let result = self.accounts.commit_with_options(
+                let result = self.accounts.commit_persisted(
                     preview_id,
                     p.verified,
                     CommitOptions {
                         confirm_extension_identity: options.confirm_extension_identity,
                         replace: options.replace,
                     },
+                    write,
                 );
                 self.clear_preview(Some(&request_id));
                 let account = result.map_err(import_error)?;
@@ -418,7 +435,7 @@ impl SoftphoneEngine {
             } => {
                 self.ensure_idle()?;
                 self.accounts
-                    .remove_account(account_id.clone())
+                    .remove_persisted(account_id.clone(), write)
                     .map_err(import_error)?;
                 self.account_changed(&request_id, Some(account_id));
             }

@@ -58,7 +58,10 @@ impl SoftphoneEngine {
         self.reduce(Input::Command(req.clone(), command), Some(&req))
     }
     fn now_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
+        self.paused
+            .unwrap_or_else(std::time::Instant::now)
+            .duration_since(self.start)
+            .as_millis() as u64
     }
     pub(super) fn live_call(&self, summary: CallSummary) -> LiveCall {
         let row = self.live.get(&summary.call_id);

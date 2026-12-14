@@ -47,6 +47,18 @@ pub struct CommitOptions {
     pub replace: Option<AccountId>,
 }
 
+/// Run after all validation, before publishing a new account. Implementations
+/// must leave the previous entry untouched on failure.
+pub enum CredentialChange<'a> {
+    Store {
+        previous: Option<&'a AccountId>,
+        id: &'a AccountId,
+        secrets: &'a crate::SecretMaterial,
+    },
+    Remove(&'a AccountId),
+}
+pub type CredentialWriter<'a> = dyn FnMut(CredentialChange<'_>) -> Result<(), ImportError> + 'a;
+
 /// Single active account and at most one outstanding preview. A new preview
 /// invalidates any older verification callback.
 #[derive(Default)]
@@ -117,6 +129,15 @@ impl AccountStore {
         verified_ok: bool,
         options: CommitOptions,
     ) -> Result<AccountState, ImportError> {
+        self.commit_persisted(id, verified_ok, options, &mut |_| Ok(()))
+    }
+    pub fn commit_persisted(
+        &mut self,
+        id: PreviewId,
+        verified_ok: bool,
+        options: CommitOptions,
+        write: &mut CredentialWriter<'_>,
+    ) -> Result<AccountState, ImportError> {
         use ImportError::*;
         let mut incoming = self.take(id)?;
         if !verified_ok {
@@ -156,13 +177,26 @@ impl AccountStore {
                 history: CapabilityStatus::Pending,
             },
         };
+        write(CredentialChange::Store {
+            previous: self.active_account().map(|a| &a.account_id),
+            id: &state.account_id,
+            secrets: incoming.secrets(),
+        })?;
         self.active = Some((state.clone(), incoming));
         Ok(state)
     }
     pub fn remove_account(&mut self, id: AccountId) -> Result<RemoveAccountOutcome, ImportError> {
+        self.remove_persisted(id, &mut |_| Ok(()))
+    }
+    pub fn remove_persisted(
+        &mut self,
+        id: AccountId,
+        write: &mut CredentialWriter<'_>,
+    ) -> Result<RemoveAccountOutcome, ImportError> {
         if self.active_account().map(|s| &s.account_id) != Some(&id) {
             return Err(ImportError::AccountNotFound);
         }
+        write(CredentialChange::Remove(&id))?;
         self.active = None;
         self.pending = None;
         Ok(RemoveAccountOutcome {

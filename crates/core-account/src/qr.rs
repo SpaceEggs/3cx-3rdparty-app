@@ -34,10 +34,27 @@ pub fn parse_official_qr(
     grant: VerifiedProvisioning<'_>,
 ) -> Result<StagedImport, ImportError> {
     use ImportError::*;
+    let (url, expiry) = validate_provisioning_url(scan, grant.url, grant.expires_at_utc)?;
+    let mut staged = parse_3cxconfig(grant.config)?;
+    if host(url.host_str().ok_or(UnknownQr)?)? != staged.preview.pbx_host {
+        return Err(IdentityMismatch);
+    }
+    staged.expires_at = Some(expiry);
+    Ok(staged)
+}
+
+/// Validate before making any request. The expected URL and deadline must
+/// come from independent trusted issuance metadata.
+pub fn validate_provisioning_url(
+    scan: &str,
+    expected: &str,
+    deadline: u64,
+) -> Result<(Url, u64), ImportError> {
+    use ImportError::*;
     if scan.len() > MAX_SIZE {
         return Err(TooLarge);
     }
-    let mut expiry = grant.expires_at_utc;
+    let mut expiry = deadline;
     let raw = if scan.trim_start().starts_with('{') {
         let envelope: Envelope = serde_json::from_str(scan).map_err(|_| UnknownQr)?;
         expiry = expiry.min(envelope.expires_at);
@@ -45,7 +62,7 @@ pub fn parse_official_qr(
     } else {
         scan
     };
-    if raw != grant.url
+    if raw != expected
         || raw.contains(['\\', '#'])
         || raw.chars().any(|c| c.is_control() || c.is_whitespace())
     {
@@ -87,10 +104,5 @@ pub fn parse_official_qr(
     if expiry <= now()? {
         return Err(ExpiredQr);
     }
-    let mut staged = parse_3cxconfig(grant.config)?;
-    if host(url.host_str().ok_or(UnknownQr)?)? != staged.preview.pbx_host {
-        return Err(IdentityMismatch);
-    }
-    staged.expires_at = Some(expiry);
-    Ok(staged)
+    Ok((url, expiry))
 }

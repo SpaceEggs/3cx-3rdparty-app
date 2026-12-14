@@ -23,6 +23,19 @@ pub enum HostCommand {
     OnHeadsetUnplugged,
 }
 impl SoftphoneEngine {
+    /// Discard volatile process state on final host teardown.
+    pub fn reset(&mut self, platform: Platform) {
+        *self = Self::new(platform);
+    }
+    // Only call deadlines pause. Import deadlines continue to use real time.
+    pub fn pause_calls(&mut self) {
+        self.paused.get_or_insert_with(Instant::now);
+    }
+    pub fn resume_calls(&mut self) {
+        if let Some(at) = self.paused.take() {
+            self.start += at.elapsed();
+        }
+    }
     pub fn stage_config(&mut self, xml: &[u8]) -> Outcome<String> {
         self.stage_import(parse_3cxconfig(xml).map_err(import_error)?)
     }

@@ -54,6 +54,8 @@ pub enum CredentialChange<'a> {
         previous: Option<&'a AccountId>,
         id: &'a AccountId,
         secrets: &'a crate::SecretMaterial,
+        state: &'a AccountState,
+        ext_guid: Option<&'a str>,
     },
     Remove(&'a AccountId),
 }
@@ -64,7 +66,7 @@ pub type CredentialWriter<'a> = dyn FnMut(CredentialChange<'_>) -> Result<(), Im
 #[derive(Default)]
 pub struct AccountStore {
     pending: Option<Pending>,
-    active: Option<(AccountState, StagedImport)>,
+    active: Option<(AccountState, Option<String>)>,
 }
 impl AccountStore {
     pub fn new() -> Self {
@@ -72,6 +74,27 @@ impl AccountStore {
     }
     pub fn active_account(&self) -> Option<&AccountState> {
         self.active.as_ref().map(|(state, _)| state)
+    }
+    /// Native-only restore from an authenticated vault. No connection or
+    /// registration is implied by a previously verified identity.
+    pub fn restore_active(
+        &mut self,
+        state: AccountState,
+        ext_guid: Option<String>,
+    ) -> Result<(), ImportError> {
+        if self.active.is_some()
+            || self.pending.is_some()
+            || state.account_id.0.len() != 32
+            || !state
+                .account_id
+                .0
+                .bytes()
+                .all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+        {
+            return Err(ImportError::CredentialStorage);
+        }
+        self.active = Some((state, ext_guid));
+        Ok(())
     }
     pub fn preview_import(&mut self, import: StagedImport) -> Result<ImportPreview, ImportError> {
         let id = PreviewId(random_id()?);
@@ -147,17 +170,17 @@ impl AccountStore {
             return Err(ConfirmationRequired);
         }
         let account_id = if let Some((state, old)) = &self.active {
-            let same_host = old.preview.pbx_host == incoming.preview.pbx_host;
+            let same_host = state.preview.pbx_host == incoming.preview.pbx_host;
             let same = same_host
-                && match (&old.ext_guid, &incoming.ext_guid) {
+                && match (old, &incoming.ext_guid) {
                     (Some(a), Some(b)) => a == b,
-                    _ if old.preview.extension != incoming.preview.extension => false,
+                    _ if state.preview.extension != incoming.preview.extension => false,
                     _ if !options.confirm_extension_identity => return Err(ConfirmationRequired),
                     _ => true,
                 };
             if same {
                 if incoming.ext_guid.is_none() {
-                    incoming.ext_guid.clone_from(&old.ext_guid)
+                    incoming.ext_guid.clone_from(old)
                 }
                 state.account_id.clone()
             } else if options.replace.as_ref() == Some(&state.account_id) {
@@ -181,8 +204,10 @@ impl AccountStore {
             previous: self.active_account().map(|a| &a.account_id),
             id: &state.account_id,
             secrets: incoming.secrets(),
+            state: &state,
+            ext_guid: incoming.ext_guid(),
         })?;
-        self.active = Some((state.clone(), incoming));
+        self.active = Some((state.clone(), incoming.ext_guid));
         Ok(state)
     }
     pub fn remove_account(&mut self, id: AccountId) -> Result<RemoveAccountOutcome, ImportError> {

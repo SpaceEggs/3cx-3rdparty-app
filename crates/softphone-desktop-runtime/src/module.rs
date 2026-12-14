@@ -1,0 +1,515 @@
+use crate::vault::Shared;
+use audio_engine::AudioIo;
+use core_account::{
+    parse_3cxconfig, parse_official_qr, PreviewId, SecretString, StagedImport,
+    VerifiedProvisioning, MAX_SIZE,
+};
+use core_media::{AudioDeviceManager, Route};
+use core_model::{AccountId, CallHistoryItem, Platform};
+use core_nshm_bridge::{AudioRoute, UiCommand, UiResponse};
+use host_desktop::{
+    Backend, Desktop, DesktopHost, HostError, NativeAdapter, PreparedSource, Quit, SystemVault,
+};
+use secure_store::{write_private_atomic, PersistentDesktop};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, MutexGuard,
+    },
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleError {
+    InvalidRequest,
+    RevisionGap,
+    Unavailable,
+    Storage,
+    Source,
+    AlreadyRunning,
+    Stopped,
+    Verification,
+}
+impl std::fmt::Display for ModuleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ModuleError {}
+impl From<HostError> for ModuleError {
+    fn from(e: HostError) -> Self {
+        match e {
+            HostError::AlreadyRunning => Self::AlreadyRunning,
+            HostError::Storage => Self::Storage,
+            HostError::Stopped => Self::Stopped,
+            HostError::Source | HostError::TooLarge | HostError::Expired => Self::Source,
+            _ => Self::Unavailable,
+        }
+    }
+}
+type Result<T> = std::result::Result<T, ModuleError>;
+use ModuleError::*;
+
+/// Issuance metadata must be obtained independently of the untrusted scan.
+pub struct QrGrant {
+    pub expected: SecretString,
+    pub expires_at_utc: u64,
+    pub config: Zeroizing<Vec<u8>>,
+}
+/// Trusted native callbacks only. Verification must check identity and the
+/// deployment's authenticated transport. No JSON flag can approve a preview.
+pub trait NativeServices: Send + Sync + 'static {
+    fn verify(&self, _: &StagedImport) -> bool {
+        false
+    }
+    fn qr_grant(&self, _: &str) -> Option<QrGrant> {
+        None
+    }
+    fn microphone(&self) -> Option<Box<dyn AudioIo>> {
+        None
+    }
+}
+
+type Host = DesktopHost<PersistentDesktop<Shared>, NativeAdapter>;
+struct Control {
+    host: Host,
+    devices: AudioDeviceManager,
+    report: Option<String>,
+    stopped: bool,
+    _lease: File,
+}
+impl Control {
+    fn persist(&self) -> Result<()> {
+        if let Some(account) = self.host.snapshot().account {
+            let id = account.account_id;
+            let snapshot = self.host.export_history(&id)?;
+            self.host.vault().checkpoint(&id, &snapshot)?;
+        }
+        Ok(())
+    }
+}
+pub struct SoftphoneDesktopRuntime {
+    control: Mutex<Control>,
+    services: Arc<dyn NativeServices>,
+    testing: Arc<AtomicBool>,
+    dir: PathBuf,
+}
+impl SoftphoneDesktopRuntime {
+    pub fn new(
+        dir: &Path,
+        desktop: Desktop,
+        vault: impl SystemVault + Send + 'static,
+        native: NativeAdapter,
+        services: Arc<dyn NativeServices>,
+    ) -> Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|_| Storage)?;
+        let dir = dir.canonicalize().map_err(|_| Storage)?;
+        let mut open = OpenOptions::new();
+        open.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let lease = open.open(dir.join(".control.lock")).map_err(|_| Storage)?;
+        lease.try_lock().map_err(|_| AlreadyRunning)?;
+        let (platform, backend) = match desktop {
+            Desktop::MacOs => (Platform::MacOs, Backend::Keychain),
+            Desktop::Windows => (Platform::Windows, Backend::CredentialManager),
+        };
+        let digest = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        let namespace = format!(
+            "{:032x}{:032x}",
+            u128::from_be_bytes(digest[..16].try_into().unwrap()),
+            u128::from_be_bytes(digest[16..].try_into().unwrap())
+        );
+        let persistent = PersistentDesktop::new(
+            &dir,
+            &namespace,
+            Shared(Arc::new(Mutex::new(Box::new(vault)))),
+            backend,
+        )?;
+        let host = DesktopHost::new(desktop, persistent, native)?;
+        let runtime = Self {
+            control: Mutex::new(Control {
+                host,
+                devices: AudioDeviceManager::new(platform),
+                report: None,
+                stopped: false,
+                _lease: lease,
+            }),
+            services,
+            testing: Arc::default(),
+            dir,
+        };
+        runtime.hydrate_active_account()?;
+        Ok(runtime)
+    }
+    fn lock(&self) -> Result<MutexGuard<'_, Control>> {
+        let control = self.control.lock().map_err(|_| Unavailable)?;
+        if control.stopped {
+            return Err(Stopped);
+        }
+        Ok(control)
+    }
+    pub fn hydrate_active_account(&self) -> Result<bool> {
+        let mut c = self.lock()?;
+        if c.host.snapshot().account.is_some() {
+            return Ok(true);
+        }
+        if let Some((state, guid, cache)) = c.host.vault().hydrate()? {
+            c.host.restore_desktop(state, guid, cache)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub fn persist_active_history(&self) -> Result<()> {
+        self.lock()?.persist()
+    }
+
+    /// Called only by the authenticated native history worker, never by NSH.
+    pub fn commit_history_page(
+        &self,
+        id: &AccountId,
+        expected: Option<&str>,
+        next: Option<String>,
+        rows: Vec<CallHistoryItem>,
+    ) -> Result<()> {
+        let mut c = self.lock()?;
+        let generation = c.host.generation();
+        c.host
+            .commit_history_page(generation, id, expected, next, rows)?;
+        c.persist()
+    }
+    pub fn import_file_handle(&self, bytes: Vec<u8>) -> Result<String> {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.len() > MAX_SIZE {
+            return Err(Source);
+        }
+        let generation = self.lock()?.host.generation();
+        let staged = parse_3cxconfig(&bytes).map_err(|_| Source)?;
+        self.stage(generation, staged)
+    }
+    pub fn import_qr_handle(&self, qr: &str) -> Result<String> {
+        if qr.len() > MAX_SIZE {
+            return Err(Source);
+        }
+        let generation = self.lock()?.host.generation();
+        let grant = self.services.qr_grant(qr).ok_or(Source)?;
+        if grant.config.len() > MAX_SIZE {
+            return Err(Source);
+        }
+        let staged = parse_official_qr(
+            qr,
+            VerifiedProvisioning {
+                url: grant.expected.expose_secret(),
+                expires_at_utc: grant.expires_at_utc,
+                config: &grant.config,
+            },
+        )
+        .map_err(|_| Source)?;
+        self.stage(generation, staged)
+    }
+    fn stage(&self, generation: u64, staged: StagedImport) -> Result<String> {
+        self.lock()?
+            .host
+            .stage(generation, PreparedSource::from_staged(staged))
+            .map_err(Into::into)
+    }
+    fn verify(&self, c: &mut Control, id: &PreviewId) -> Result<()> {
+        // Already committed requests must still reach the bridge's replay table.
+        if !c
+            .host
+            .snapshot()
+            .preview
+            .is_some_and(|p| &p.preview_id == id)
+        {
+            return Ok(());
+        }
+        let generation = c.host.generation();
+        let verified = c
+            .host
+            .verification_job(id, |account| self.services.verify(account))?;
+        c.host
+            .verified(generation, id, verified)
+            .map_err(|_| Verification)
+    }
+    pub fn verify_preview_and_commit(&self, command: UiCommand) -> Result<UiResponse> {
+        if !matches!(command, UiCommand::CommitImport { .. }) {
+            return Err(InvalidRequest);
+        }
+        self.dispatch(command)
+    }
+    fn dispatch(&self, command: UiCommand) -> Result<UiResponse> {
+        let mut c = self.lock()?;
+        if let UiCommand::CommitImport { preview_id, .. } = &command {
+            self.verify(&mut c, preview_id)?;
+        }
+        let generation = c.host.generation();
+        let response = c.host.dispatch(command)?;
+        if generation != c.host.generation() {
+            c.report = None;
+            c.devices.select_route(Route::Default);
+        }
+        match &response {
+            UiResponse::Diagnostics { json } => c.report = Some(json.clone()),
+            UiResponse::DiagnosticScopePreview { .. } => c.report = None,
+            _ => {}
+        }
+        Ok(response)
+    }
+    pub fn dispatch_ui_json(&self, json: &str) -> String {
+        let run = || {
+            if json.len() > MAX_SIZE {
+                return Err(InvalidRequest);
+            }
+            let cmd = serde_json::from_str(json).map_err(|_| InvalidRequest)?;
+            let response = self.dispatch(cmd)?;
+            serde_json::to_string(&response).map_err(|_| Unavailable)
+        };
+        run().unwrap_or_else(|e|serde_json::json!({"type":"error","error":{"code":e.to_string(),"user_action":"Check the local service","diag_id":"host","retryable":false}}).to_string())
+    }
+    pub fn events_since(&self, revision: u64) -> Result<String> {
+        let events = self
+            .lock()?
+            .host
+            .events_since(revision)
+            .map_err(|_| RevisionGap)?;
+        serde_json::to_string(&events).map_err(|_| Unavailable)
+    }
+    pub fn test_microphone(&self) -> bool {
+        if self.lock().is_err() || self.testing.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let services = self.services.clone();
+        let flag = self.testing.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let work = move || {
+            let test = || {
+                let mut io = services.microphone()?;
+                let mut samples = Zeroizing::new(vec![0; io.format().block_len().ok()?]);
+                if !io.available() {
+                    return None;
+                }
+                io.capture(&mut samples).ok()?;
+                Some(())
+            };
+            let ok = test().is_some();
+            flag.store(false, Ordering::Release);
+            let _ = tx.send(ok);
+        };
+        if std::thread::Builder::new().spawn(work).is_err() {
+            self.testing.store(false, Ordering::Release);
+            return false;
+        }
+        rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
+    }
+    pub fn choose_output(&self, route: Option<AudioRoute>) -> Option<AudioRoute> {
+        let route = route?;
+        let local = match &route {
+            AudioRoute::Default => Route::Default,
+            AudioRoute::Speaker => Route::Speaker,
+            AudioRoute::Bluetooth => Route::Bluetooth,
+            AudioRoute::Earpiece => Route::Earpiece,
+            AudioRoute::DesktopDevice(id)
+                if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                Route::DesktopDevice(id.clone())
+            }
+            _ => return None,
+        };
+        self.lock().ok()?.devices.select_route(local);
+        Some(route)
+    }
+    pub fn save_diagnostics(&self, target: &Path, json: &str) -> Result<bool> {
+        let mut c = self.lock()?;
+        if json.len() > MAX_SIZE || c.report.as_deref() != Some(json) {
+            return Err(InvalidRequest);
+        }
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|_| InvalidRequest)?;
+        let lower = json.to_ascii_lowercase();
+        if !value.is_object()
+            || [
+                "authpass",
+                "tunnelpass",
+                "authid",
+                "<tconfig",
+                "private key",
+                "bearer ",
+                "provlink",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            return Err(InvalidRequest);
+        }
+        let parent = target
+            .parent()
+            .ok_or(Storage)?
+            .canonicalize()
+            .map_err(|_| Storage)?;
+        if parent.starts_with(&self.dir) || target.extension().is_none_or(|e| e != "json") {
+            return Err(InvalidRequest);
+        }
+        write_private_atomic(target, json.as_bytes()).map_err(|_| Storage)?;
+        c.report = None;
+        Ok(true)
+    }
+    pub fn quit(&self, force: bool) -> Result<bool> {
+        let mut c = self.control.lock().map_err(|_| Unavailable)?;
+        if c.stopped {
+            return Ok(true);
+        }
+        if !force && !c.host.snapshot().calls.is_empty() {
+            return Ok(false);
+        }
+        c.host.finish_calls();
+        c.persist()?;
+        c.stopped = c.host.quit(force) == Quit::Stopped;
+        c.report = None;
+        Ok(c.stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemorySystemVault;
+    use audio_engine::{resample::Format, LoopbackAudioIo};
+    use host_desktop::Permission;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "softphone-rt-test-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    struct TestServices {
+        mic_ok: Arc<AtomicBool>,
+    }
+    impl NativeServices for TestServices {
+        fn microphone(&self) -> Option<Box<dyn AudioIo>> {
+            let mut io = LoopbackAudioIo::new(Format::MONO_8K).ok()?;
+            io.set_available(self.mic_ok.load(Ordering::Relaxed));
+            Some(Box::new(io))
+        }
+    }
+
+    fn adapter() -> NativeAdapter {
+        NativeAdapter::new(|| Permission::Granted, |_| {})
+    }
+
+    #[test]
+    fn single_instance_lock_mic_output_and_diagnostics_guard() {
+        let dir = temp_dir("guard");
+        let export_dir = temp_dir("export");
+        fs::create_dir_all(&export_dir).unwrap();
+        let mic_ok = Arc::new(AtomicBool::new(true));
+        let rt = SoftphoneDesktopRuntime::new(
+            &dir,
+            Desktop::MacOs,
+            MemorySystemVault::default(),
+            adapter(),
+            Arc::new(TestServices {
+                mic_ok: mic_ok.clone(),
+            }),
+        )
+        .unwrap();
+
+        // Second runtime on same data directory must fail with AlreadyRunning.
+        assert!(matches!(
+            SoftphoneDesktopRuntime::new(
+                &dir,
+                Desktop::MacOs,
+                MemorySystemVault::default(),
+                adapter(),
+                Arc::new(TestServices {
+                    mic_ok: mic_ok.clone(),
+                }),
+            ),
+            Err(ModuleError::AlreadyRunning)
+        ));
+
+        // Snapshot dispatch + events_since revision check.
+        let snap_raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let snap: UiResponse = serde_json::from_str(&snap_raw).unwrap();
+        assert!(matches!(snap, UiResponse::Snapshot { .. }));
+        assert_eq!(rt.events_since(0).unwrap(), "[]");
+
+        // Microphone check succeeds with available device and fails when unavailable.
+        assert!(rt.test_microphone());
+        mic_ok.store(false, Ordering::Relaxed);
+        assert!(!rt.test_microphone());
+        mic_ok.store(true, Ordering::Relaxed);
+
+        // Output route validation accepts standard and 32-hex IDs, rejects bad IDs.
+        assert_eq!(
+            rt.choose_output(Some(AudioRoute::Speaker)),
+            Some(AudioRoute::Speaker)
+        );
+        assert_eq!(
+            rt.choose_output(Some(AudioRoute::DesktopDevice("a".repeat(32)))),
+            Some(AudioRoute::DesktopDevice("a".repeat(32)))
+        );
+        assert_eq!(
+            rt.choose_output(Some(AudioRoute::DesktopDevice("../bad".into()))),
+            None
+        );
+
+        // Forged diagnostics JSON (not issued by engine) must be rejected.
+        let out_file = export_dir.join("diag.json");
+        assert_eq!(
+            rt.save_diagnostics(&out_file, r#"{"forged":true}"#),
+            Err(ModuleError::InvalidRequest)
+        );
+
+        // Genuine engine diagnostics: preview -> export -> save outside data dir succeeds once.
+        let preview_raw = rt.dispatch_ui_json(r#"{"type":"previewDiagnostics"}"#);
+        let preview: UiResponse = serde_json::from_str(&preview_raw).unwrap();
+        assert!(matches!(preview, UiResponse::DiagnosticScopePreview { .. }));
+
+        let export_raw = rt.dispatch_ui_json(r#"{"type":"exportDiagnostics"}"#);
+        let UiResponse::Diagnostics { json } = serde_json::from_str(&export_raw).unwrap() else {
+            panic!("expected diagnostics response");
+        };
+
+        // Saving inside the private app data dir or non-.json extension is rejected.
+        assert_eq!(
+            rt.save_diagnostics(&dir.join("leak.json"), &json),
+            Err(ModuleError::InvalidRequest)
+        );
+        assert_eq!(
+            rt.save_diagnostics(&export_dir.join("diag.txt"), &json),
+            Err(ModuleError::InvalidRequest)
+        );
+        assert_eq!(rt.save_diagnostics(&out_file, &json), Ok(true));
+        // Second save of consumed report must fail until re-exported.
+        assert_eq!(
+            rt.save_diagnostics(&out_file, &json),
+            Err(ModuleError::InvalidRequest)
+        );
+
+        assert_eq!(rt.quit(false), Ok(true));
+        assert_eq!(rt.events_since(0), Err(ModuleError::Stopped));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&export_dir);
+    }
+}

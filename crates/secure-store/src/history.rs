@@ -222,7 +222,7 @@ fn serialize(snapshot: &AccountSnapshot) -> Result<Zeroizing<Vec<u8>>> {
     Ok(plain)
 }
 
-fn atomic_replace(
+pub(crate) fn atomic_replace(
     dest: &Path,
     tmp: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<()>,

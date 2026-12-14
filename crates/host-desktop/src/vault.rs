@@ -44,6 +44,15 @@ impl fmt::Debug for Credential {
 /// A replacement is one transaction. On failure retain the previous value.
 /// Never include a key, credential or platform error text in an error.
 pub trait SecureCredentialStore {
+    fn replace_account(
+        &mut self,
+        previous: Option<&AccountId>,
+        state: &core_model::AccountState,
+        _guid: Option<&str>,
+        value: Credential,
+    ) -> Result<()> {
+        self.replace(previous, &state.account_id, value)
+    }
     fn replace(
         &mut self,
         previous: Option<&AccountId>,
@@ -61,10 +70,12 @@ pub(crate) fn persist(
     match change {
         CredentialChange::Store {
             previous,
-            id,
+            state,
+            ext_guid,
             secrets,
+            ..
         } => {
-            store.replace(previous, id, Credential::encode(secrets)?)?;
+            store.replace_account(previous, state, ext_guid, Credential::encode(secrets)?)?;
             Ok(None)
         }
         CredentialChange::Remove(id) => {

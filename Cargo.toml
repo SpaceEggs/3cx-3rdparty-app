@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/softphone-desktop-runtime",
     "crates/secure-store",
     "crates/audio-engine",
     "crates/net-runtime",

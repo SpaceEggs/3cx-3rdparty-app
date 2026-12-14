@@ -32,6 +32,10 @@ pub struct Grant<'a> {
 /// Contains credentials, so it has no Debug, Display or IPC representation.
 pub struct PreparedSource(pub(crate) StagedImport);
 impl PreparedSource {
+    pub fn from_staged(import: StagedImport) -> Self {
+        Self(import)
+    }
+
     pub fn from_file(path: &Path) -> Result<Self> {
         file(path).map(Self)
     }

@@ -25,10 +25,17 @@ impl<C: SecureCredentialStore, K: KeyRing> DesktopStorage<C, K> {
             .map_err(|_| Error::Storage)?
             .ok_or(Error::MissingKey)?;
         let snapshot = cache.export_account(id).ok_or(Error::InvalidSnapshot)?;
+        self.save_snapshot(id, &snapshot)
+    }
+    pub(crate) fn save_snapshot(
+        &self,
+        id: &AccountId,
+        snapshot: &core_history::AccountSnapshot,
+    ) -> Result<()> {
         self.history
             .try_borrow_mut()
             .map_err(|_| Error::Storage)?
-            .save(id, &snapshot)
+            .save(id, snapshot)
     }
     pub fn restore(&self, id: &AccountId, cache: &mut HistoryStore) -> Result<bool> {
         account_name(id)?;

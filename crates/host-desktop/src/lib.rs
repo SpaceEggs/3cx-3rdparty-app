@@ -191,6 +191,33 @@ impl<
         self.current(generation)?;
         Ok(self.lock().verify_preview_result(id, ok)?)
     }
+    pub fn restore_desktop(
+        &mut self,
+        state: AccountState,
+        guid: Option<String>,
+        history: core_history::HistoryStore,
+    ) -> Result<()> {
+        self.running()?;
+        if self.vault.load(&state.account_id)?.is_none() {
+            return Err(HostError::Storage);
+        }
+        Ok(self.lock().restore_desktop(state, guid, history)?)
+    }
+    pub fn export_history(&self, id: &AccountId) -> Result<core_history::AccountSnapshot> {
+        self.running()?;
+        Ok(self.lock().export_history(id)?)
+    }
+    pub fn commit_history_page(
+        &mut self,
+        generation: u64,
+        id: &AccountId,
+        expected: Option<&str>,
+        next: Option<String>,
+        rows: Vec<CallHistoryItem>,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().commit_history_page(id, expected, next, rows)?)
+    }
     pub fn take_removal_notice(&mut self) -> Option<RemoveAccountOutcome> {
         self.removal.take()
     }
@@ -395,6 +422,17 @@ impl<
         self.native.release_audio();
         self.native.release_network();
     }
+    /// Finish call records before the persistence checkpoint on confirmed quit.
+    pub fn finish_calls(&mut self) {
+        let calls = self.snapshot().calls;
+        for (index, call) in calls.into_iter().enumerate() {
+            self.lock().dispatch(UiCommand::End {
+                request_id: format!("quit-{index}-{:016x}", getrandom::u64().unwrap_or_default()),
+                call_id: call.summary.call_id,
+            });
+        }
+        self.effects();
+    }
     pub fn quit(&mut self, confirmed: bool) -> Quit {
         if self.state == State::Stopped {
             return Quit::Stopped;
@@ -403,14 +441,8 @@ impl<
         if !confirmed && !calls.is_empty() {
             return Quit::ConfirmationRequired;
         }
+        self.finish_calls();
         self.state = State::Stopped;
-        for (index, call) in calls.into_iter().enumerate() {
-            self.lock().dispatch(UiCommand::End {
-                request_id: format!("quit-{index}-{:016x}", getrandom::u64().unwrap_or_default()),
-                call_id: call.summary.call_id,
-            });
-        }
-        self.effects();
         for id in self.ringing.drain() {
             self.native.dismiss(&id)
         }

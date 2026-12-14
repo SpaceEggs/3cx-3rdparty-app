@@ -14,3 +14,4 @@ serde_json.workspace = true
 zeroize = "1"
 url = "2"
 getrandom = "0.4"
+core-history = { path = "../core-history" }

@@ -186,6 +186,34 @@ impl SoftphoneEngine {
         );
         Ok(())
     }
+    /// Native-only. Never register the cache or its watermark with NSH.
+    pub fn restore_desktop(
+        &mut self,
+        state: AccountState,
+        guid: Option<String>,
+        history: HistoryStore,
+    ) -> Outcome<()> {
+        if self.revision != 0 || self.source.is_some() {
+            return Err(invalid());
+        }
+        self.accounts
+            .restore_active(state, guid)
+            .map_err(import_error)?;
+        self.history = history;
+        self.health = offline();
+        Ok(())
+    }
+    pub fn export_history(&self, id: &AccountId) -> Outcome<core_history::AccountSnapshot> {
+        self.check(id)?;
+        Ok(self
+            .history
+            .export_account(id)
+            .unwrap_or_else(|| core_history::AccountSnapshot {
+                schema_version: core_history::SCHEMA_VERSION,
+                records: vec![],
+                progress: Default::default(),
+            }))
+    }
     pub fn commit_history_page(
         &mut self,
         id: &AccountId,

@@ -3,6 +3,8 @@
 pub mod crypto;
 pub mod history;
 mod lifecycle;
+mod persistent;
+pub use persistent::PersistentDesktop;
 pub mod os_vault;
 use core_model::AccountId;
 pub use crypto::DataKey;
@@ -38,4 +40,26 @@ fn account_name(id: &AccountId) -> Result<&str> {
     } else {
         Err(Error::InvalidAccount)
     }
+}
+
+/// Replace a user-selected file with private permissions. Never follow an
+/// existing symlink or publish a partially written document.
+pub fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::{
+        fs,
+        io::{ErrorKind, Write},
+    };
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() => return Err(Error::Storage),
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::Storage),
+        _ => {}
+    }
+    let tmp = path.with_file_name(format!(
+        ".softphone-{:016x}.tmp",
+        getrandom::u64().map_err(|_| Error::RandomUnavailable)?
+    ));
+    history::atomic_replace(path, &tmp, |f| {
+        f.write_all(bytes)?;
+        Ok(())
+    })
 }

@@ -39,6 +39,9 @@ export const service:Host={
  saveDiagnostics:json=>rpc<boolean>("saveDiagnostics",json),
  testMicrophone:()=>rpc<boolean>("testMicrophone"),
  openSettings:()=>rpc<void>("openSettings"),
+ requestNotifications:()=>rpc<boolean>("requestNotifications"),
+ notifyIncoming:(id,title,subtitle,body)=>rpc<boolean>("notifyIncoming",{id,title,subtitle,body}),
+ closeIncomingNotification:id=>rpc<void>("closeIncomingNotification",id),
  async chooseOutput(){
   const devices=await rpc<{id:string,label:string}[]>("outputs");
   let selected:AudioRoute|null=null;

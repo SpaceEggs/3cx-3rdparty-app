@@ -16,9 +16,13 @@ allowed = {"Info.plist", "MacOS/" + binary, "Resources/app.bundle.js", "Resource
 if mode == "gui":
     allowed.add("MacOS/SoftphoneAppKit")
     allowed.update("Resources/nsh/" + item for item in ("bundle.nshc", "app.json", "capabilities.json"))
+    allowed.add("Helpers/SoftphoneNotify.app/Contents/Info.plist")
+    allowed.add("Helpers/SoftphoneNotify.app/Contents/MacOS/SoftphoneNotify")
 if "--signed" in sys.argv:
     allowed.add("_CodeSignature/CodeResources")
-dirs = {str(Path(p).parent) for p in allowed}
+    if mode == "gui":
+        allowed.add("Helpers/SoftphoneNotify.app/Contents/_CodeSignature/CodeResources")
+dirs = {str(parent) for p in allowed for parent in Path(p).parents if str(parent) != "."}
 require(not root.parent.is_symlink() and list(root.parent.iterdir()) == [root] and not root.is_symlink())
 actual = set()
 for file in root.rglob("*"):

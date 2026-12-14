@@ -252,8 +252,12 @@ impl Control {
                 }) {
                     let id = c.summary.call_id;
                     let number = remote_uri
-                        .strip_prefix("sip:")
-                        .and_then(|u| u.split_once('@'))
+                        .split_once(':')
+                        .filter(|(scheme, _)| {
+                            scheme.eq_ignore_ascii_case("sip")
+                                || scheme.eq_ignore_ascii_case("sips")
+                        })
+                        .and_then(|(_, rest)| rest.split_once('@'))
                         .and_then(|(n, _)| core_call::sanitize_target(n).ok());
                     self.host
                         .caller_identity(generation, &id, display, number)?;

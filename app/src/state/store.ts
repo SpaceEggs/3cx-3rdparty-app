@@ -17,6 +17,9 @@ export interface Host extends Transport {
   testMicrophone(): Promise<boolean>;
   openSettings(): Promise<void>;
   chooseOutput(): Promise<AudioRoute | null>;
+  requestNotifications?(): Promise<boolean>;
+  notifyIncoming?(id: string, title: string, subtitle: string, body: string): Promise<boolean>;
+  closeIncomingNotification?(id: string): Promise<void>;
 }
 export const host = () => nativeModule<Host>("host/softphone");
 export const os = platform.os,

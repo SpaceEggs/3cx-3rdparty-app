@@ -14,6 +14,7 @@ import {
   start,
   os,
   incoming,
+  host,
 } from "./state/store";
 import { row, Button, Label, Sheet, dismiss } from "./components/Common";
 import { peer } from "./state/models";
@@ -205,7 +206,16 @@ mount(() => {
   effect(() => {
     if (!askedPermission && state()?.account) {
       askedPermission = true;
-      void Notifications.requestPermission().catch(() => {});
+      const request = host().requestNotifications;
+      if (request) {
+        void request()
+          .then((ok) => {
+            if (!ok) return Notifications.requestPermission().then(() => undefined);
+          })
+          .catch(() => Notifications.requestPermission().catch(() => {}));
+      } else {
+        void Notifications.requestPermission().catch(() => {});
+      }
     }
   });
   if (os === "macos") {
@@ -216,26 +226,63 @@ mount(() => {
     ]});
     cleanup(()=>Tray.set(null));
   }
-  let ringing: string | undefined;
+  let ringingId: string | undefined;
+  let notifiedKey: string | undefined;
+  let notifyGen = 0;
   effect(() => {
     const c = current();
     const next = c && incoming(c) ? c.summary.call_id : undefined;
-    if (ringing && next !== ringing) {
-      const prev = ringing;
+    if (ringingId && next !== ringingId) {
+      const prev = ringingId;
+      ringingId = undefined;
+      notifiedKey = undefined;
+      notifyGen++;
+      void host().closeIncomingNotification?.(prev).catch(() => {});
       void Notifications.close(`call:${prev}`).catch(() => {});
     }
-    if (next && next !== ringing && c) {
-      const caller =
-        c.peer_name?.trim() && c.peer_number
-          ? `${c.peer_name.trim()} (${c.peer_number})`
-          : peer(c);
-      void Notifications.show({ id: `call:${next}`, title: "3CX 来电", body: caller })
-        .then((shown) => {
-          if (!shown) reveal();
+    if (!next || !c) return;
+    ringingId = next;
+    const name = c.peer_name?.trim() || "";
+    const num = c.peer_number || "";
+    const title = name || num || "匿名来电";
+    const subtitle = "3CX 来电";
+    const body = name && num ? num : "";
+    const key = `${next}|${title}|${body}`;
+    if (key === notifiedKey) return;
+    const gen = ++notifyGen;
+    // Coalesce same-tick Input::Incoming + caller_identity updates before posting.
+    queueMicrotask(() => {
+      if (gen !== notifyGen) return;
+      const latest = current();
+      if (!latest || !incoming(latest) || latest.summary.call_id !== next) return;
+      const latestName = latest.peer_name?.trim() || "";
+      const latestNum = latest.peer_number || "";
+      const finalTitle = latestName || latestNum || peer(latest);
+      const finalBody = latestName && latestNum ? latestNum : "";
+      const finalKey = `${next}|${finalTitle}|${finalBody}`;
+      if (finalKey === notifiedKey) return;
+      notifiedKey = finalKey;
+      const nativeNotify = host().notifyIncoming;
+      const fallback = () =>
+        Notifications.show({
+          id: `call:${next}`,
+          title: subtitle,
+          body: finalBody ? `${finalTitle} (${finalBody})` : finalTitle,
         })
-        .catch(reveal);
-    }
-    ringing = next;
+          .then((shown) => {
+            if (!shown) reveal();
+          })
+          .catch(reveal);
+      if (nativeNotify) {
+        void nativeNotify(next, finalTitle, subtitle, finalBody)
+          .then((ok) => {
+            if (!ok) return fallback();
+          })
+          .catch(fallback);
+      } else {
+        void fallback();
+      }
+    });
   });
   let lastBadge = -1;
   effect(() => {

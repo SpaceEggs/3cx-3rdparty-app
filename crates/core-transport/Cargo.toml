@@ -1,0 +1,12 @@
+[package]
+name = "core-transport"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+core-model = { path = "../core-model" }
+core-account = { path = "../core-account" }
+getrandom = "0.4"
+url = "2"
+zeroize = "1"

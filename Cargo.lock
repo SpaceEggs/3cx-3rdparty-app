@@ -29,6 +29,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-transport"
+version = "0.1.0"
+dependencies = [
+ "core-account",
+ "core-model",
+ "getrandom",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

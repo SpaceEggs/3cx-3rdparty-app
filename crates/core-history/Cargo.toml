@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 core-model = { path = "../core-model" }
+serde.workspace = true

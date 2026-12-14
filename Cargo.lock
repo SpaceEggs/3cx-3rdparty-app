@@ -194,6 +194,7 @@ name = "core-history"
 version = "0.1.0"
 dependencies = [
  "core-model",
+ "serde",
 ]
 
 [[package]]
@@ -814,6 +815,20 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "secure-store"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "core-account",
+ "core-history",
+ "core-model",
+ "getrandom 0.4.3",
+ "host-desktop",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

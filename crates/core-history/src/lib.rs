@@ -2,12 +2,59 @@
 //! In-memory account cache. Hosts that persist snapshots must encrypt them
 //! with account-scoped OS-protected keys and atomically replace data + progress.
 use core_model::{AccountId, CallHistoryItem, CallResult, HistorySource, SyncStatus};
-use std::collections::{BTreeMap, HashMap};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const DEFAULT_PAGE_SIZE: usize = 50;
 pub const RETENTION_SECONDS: i64 = 90 * 86400;
 
-#[derive(Default, Clone, PartialEq, Eq)]
+pub const SCHEMA_VERSION: u16 = 1;
+
+/// Native persistence boundary. Never send these records or cursors to logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSnapshot {
+    pub schema_version: u16,
+    pub records: Vec<CallHistoryItem>,
+    pub progress: SyncProgress,
+}
+
+impl std::fmt::Debug for AccountSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountSnapshot([REDACTED])")
+    }
+}
+impl std::fmt::Debug for SyncProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SyncProgress([REDACTED])")
+    }
+}
+impl AccountSnapshot {
+    pub fn validate(&self, account: &AccountId) -> Result<(), HistoryError> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(HistoryError::UnsupportedSchema);
+        }
+        let mut server_ids = HashSet::new();
+        let mut local_ids = HashSet::new();
+        for row in &self.records {
+            validate(account, row)?;
+            // Different server legs may share a call ID. Never silently merge
+            // duplicate server IDs or duplicate local-only rows on restore.
+            let unique = match (&row.server_id, &row.call_id) {
+                (Some(id), _) => server_ids.insert(id),
+                (None, Some(id)) => local_ids.insert(id),
+                (None, None) => false,
+            };
+            if !unique {
+                return Err(HistoryError::InvalidIdentity);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncProgress {
     pub cursor: Option<String>,
     pub last_success_utc: Option<i64>,
@@ -27,6 +74,7 @@ pub struct HistoryStore {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HistoryError {
+    UnsupportedSchema,
     WrongAccount,
     InvalidIdentity,
     StaleCursor,
@@ -110,6 +158,29 @@ impl Cache {
 }
 
 impl HistoryStore {
+    pub fn export_account(&self, account: &AccountId) -> Option<AccountSnapshot> {
+        let cache = self.accounts.get(account)?;
+        Some(AccountSnapshot {
+            schema_version: SCHEMA_VERSION,
+            records: cache.records.values().cloned().collect(),
+            progress: cache.progress.clone(),
+        })
+    }
+    pub fn import_account(
+        &mut self,
+        account: &AccountId,
+        snapshot: AccountSnapshot,
+    ) -> Result<(), HistoryError> {
+        snapshot.validate(account)?;
+        let cache = Cache {
+            next_ordinal: snapshot.records.len() as u64,
+            records: (0u64..).zip(snapshot.records).collect(),
+            progress: snapshot.progress,
+        };
+        self.accounts.insert(account.clone(), cache);
+        Ok(())
+    }
+
     pub fn append_local(
         &mut self,
         account: &AccountId,

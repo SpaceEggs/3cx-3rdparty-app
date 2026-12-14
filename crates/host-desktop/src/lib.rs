@@ -3,7 +3,7 @@
 //! requests to this queue. Never run these methods on the audio thread.
 mod platform;
 mod source;
-mod vault;
+pub mod vault;
 use core_account::{ImportError, PreviewId, RemoveAccountOutcome, StagedImport};
 use core_call::{Effect, Input};
 use core_model::*;

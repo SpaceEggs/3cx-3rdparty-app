@@ -242,3 +242,64 @@ fn retention_does_not_shift_same_second_cursor() {
         .unwrap();
     assert_eq!(next.items, vec![&row(1, Answered)]);
 }
+
+#[test]
+fn snapshot_preserves_order_pending_rows_and_watermark() {
+    let mut store = HistoryStore::default();
+    let a = account();
+    assert!(store.export_account(&a).is_none());
+    store
+        .commit_page(
+            &a,
+            None,
+            Some("next".into()),
+            55,
+            [Ok(row(1, Answered)), Ok(row(2, Missed))],
+        )
+        .unwrap();
+    store.append_local(&a, row(3, Missed)).unwrap();
+    store.mark_unavailable(&a);
+    let snapshot = store.export_account(&a).unwrap();
+    let mut loaded = HistoryStore::default();
+    loaded.import_account(&a, snapshot.clone()).unwrap();
+    assert!(loaded.export_account(&a) == Some(snapshot));
+    assert_eq!(all(&loaded), all(&store));
+    loaded.append_local(&a, row(4, Missed)).unwrap();
+    assert_eq!(all(&loaded).len(), 4);
+}
+
+#[test]
+fn invalid_snapshot_cannot_partially_replace_records_or_progress() {
+    let mut store = HistoryStore::default();
+    sync(&mut store, vec![row(1, Answered)]);
+    let before = store.export_account(&account()).unwrap();
+    let mut bad = AccountSnapshot {
+        schema_version: 1,
+        records: vec![row(2, Missed), row(3, Missed)],
+        progress: SyncProgress::default(),
+    };
+    bad.records[1].account_id = AccountId("other".into());
+    assert_eq!(
+        store.import_account(&account(), bad.clone()),
+        Err(HistoryError::WrongAccount)
+    );
+    assert!(store.export_account(&account()).unwrap() == before);
+    bad.records[1] = row(3, Missed);
+    bad.records[1].server_id = None;
+    bad.records[1].call_id = Some(CallId(" ".into()));
+    assert_eq!(
+        store.import_account(&account(), bad.clone()),
+        Err(HistoryError::InvalidIdentity)
+    );
+    bad.records[1] = bad.records[0].clone();
+    assert_eq!(
+        store.import_account(&account(), bad.clone()),
+        Err(HistoryError::InvalidIdentity)
+    );
+    bad.schema_version = 2;
+    assert_eq!(
+        store.import_account(&account(), bad),
+        Err(HistoryError::UnsupportedSchema)
+    );
+    assert!(store.export_account(&account()).unwrap() == before);
+}

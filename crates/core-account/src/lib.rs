@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! In-memory provisioning boundary. Only public projections cross IPC.
 mod qr;
 mod store;

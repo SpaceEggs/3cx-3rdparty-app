@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Public IPC contracts. No raw provisioning or authentication data belongs here.
 use serde::{Deserialize, Serialize};
 
@@ -28,12 +29,25 @@ states! {
     HistorySource { Local, Server }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+// These types also occur nested in IPC records. Debug output must never
+// turn a storage or synchronization failure into a disclosure of caller data.
+macro_rules! redacted_debug {
+    ($($name:ident),+) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+                f.write_str(concat!(stringify!($name),"([REDACTED])"))
+            }
+        }
+    )+};
+}
+redacted_debug!(AccountId, CallId, AccountPreview, CallHistoryItem);
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AccountId(pub String);
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CallId(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountPreview {
     pub pbx_host: String,
@@ -142,7 +156,7 @@ pub enum CallResult {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallHistoryItem {
     pub account_id: AccountId,
     pub server_id: Option<String>,

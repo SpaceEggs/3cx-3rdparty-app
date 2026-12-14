@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/core-model", "crates/core-account"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

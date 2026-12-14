@@ -1,0 +1,181 @@
+//! Public IPC contracts. No raw provisioning or authentication data belongs here.
+use serde::{Deserialize, Serialize};
+
+macro_rules! states {
+    ($($name:ident { $($value:ident),+ })+) => {$(
+        #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $($value),+ }
+    )+};
+}
+
+states! {
+    CapabilityStatus { Verified, Pending, Unsupported, Failed }
+    PresenceProfile { Available, Away, Dnd, Lunch }
+    Platform { Windows, MacOs, Ios, Android }
+    NetworkKind { Offline, Wifi, Cellular, Ethernet, Other }
+    TunnelState { Disabled, Connecting, Connected, Failed, Disconnected }
+    RegistrationState { Unregistered, Registering, Registered, Expired, Rejected, CertificateInvalid }
+    MediaState { Unknown, Ready, Active, Unavailable }
+    PushReachability { Pending, Reachable, ForegroundOnly, Unsupported, Failed }
+    StatusIndicator { Offline, Available, Away, Dnd, Lunch }
+    Readiness { Offline, Reconfigure, CheckCertificate, MediaUnavailable, Checking, ReadyToCall, InCall }
+    CallDirection { Incoming, Outgoing }
+    CallPhase { Dialing, Ringing, EarlyMedia, Answering, Connected, Recovering, Ending, Ended }
+    HoldState { Active, Holding, Held, Resuming, RemoteHeld, BothHeld }
+    TransferMode { Blind, Consultative }
+    TransferState { Idle, Pending, Consulting, Completing, Completed, Cancelled, Failed }
+    SyncStatus { Pending, Synced, NeedsReview, Unavailable }
+    HistorySource { Local, Server }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccountId(pub String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CallId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountPreview {
+    pub pbx_host: String,
+    pub extension: String,
+    pub account_name: Option<String>,
+    pub requires_identity_confirmation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCapabilities {
+    pub dial: CapabilityStatus,
+    pub push: CapabilityStatus,
+    pub history: CapabilityStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountState {
+    pub account_id: AccountId,
+    pub preview: AccountPreview,
+    pub capabilities: AccountCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionHealth {
+    pub network: NetworkKind,
+    pub tunnel: TunnelState,
+    pub registration: RegistrationState,
+    pub media: MediaState,
+    pub push: PushReachability,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimaryStatus {
+    /// Offline is grey regardless of the user's saved profile.
+    pub indicator: StatusIndicator,
+    pub readiness: Readiness,
+    pub foreground_only: bool,
+}
+
+pub fn derive_primary_status(
+    platform: Platform,
+    presence: PresenceProfile,
+    health: &ConnectionHealth,
+) -> PrimaryStatus {
+    let online = health.network != NetworkKind::Offline
+        && matches!(
+            health.tunnel,
+            TunnelState::Disabled | TunnelState::Connected
+        )
+        && health.registration == RegistrationState::Registered;
+    let indicator = if !online {
+        StatusIndicator::Offline
+    } else {
+        match presence {
+            PresenceProfile::Available => StatusIndicator::Available,
+            PresenceProfile::Away => StatusIndicator::Away,
+            PresenceProfile::Dnd => StatusIndicator::Dnd,
+            PresenceProfile::Lunch => StatusIndicator::Lunch,
+        }
+    };
+    let readiness = match health.registration {
+        RegistrationState::CertificateInvalid => Readiness::CheckCertificate,
+        RegistrationState::Rejected => Readiness::Reconfigure,
+        _ if !online => Readiness::Offline,
+        _ => match health.media {
+            MediaState::Unavailable => Readiness::MediaUnavailable,
+            MediaState::Unknown => Readiness::Checking,
+            MediaState::Ready => Readiness::ReadyToCall,
+            MediaState::Active => Readiness::InCall,
+        },
+    };
+    PrimaryStatus {
+        indicator,
+        readiness,
+        foreground_only: online
+            && matches!(platform, Platform::Android | Platform::Ios)
+            && health.push != PushReachability::Reachable,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSummary {
+    pub account_id: AccountId,
+    pub call_id: CallId,
+    pub direction: CallDirection,
+    pub phase: CallPhase,
+    pub hold: HoldState,
+    pub muted: bool,
+    pub transfer_mode: Option<TransferMode>,
+    pub transfer_state: TransferState,
+    pub consult_call_id: Option<CallId>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallResult {
+    Answered,
+    Missed,
+    Declined,
+    Busy,
+    NoAnswer,
+    Cancelled,
+    Failed,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallHistoryItem {
+    pub account_id: AccountId,
+    pub server_id: Option<String>,
+    pub call_id: Option<CallId>,
+    pub direction: CallDirection,
+    pub peer_name: Option<String>,
+    pub peer_number: String,
+    pub anonymous: bool,
+    #[serde(default)]
+    pub result: CallResult,
+    /// UTC Unix timestamps in seconds.
+    pub started_at_utc: i64,
+    pub answered_at_utc: Option<i64>,
+    pub ended_at_utc: Option<i64>,
+    pub duration_sec: u64,
+    pub source: HistorySource,
+    pub sync_status: SyncStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineError {
+    pub code: String,
+    pub retryable: bool,
+    pub user_action: String,
+    pub diag_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventEnvelope<T> {
+    pub revision: u64,
+    pub request_id: Option<String>,
+    pub payload: T,
+}
+
+#[cfg(test)]
+mod tests;

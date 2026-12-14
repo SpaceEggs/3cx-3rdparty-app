@@ -1,0 +1,13 @@
+[package]
+name = "core-account"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+core-model = { path = "../core-model" }
+serde_json.workspace = true
+zeroize = "1"
+getrandom = "0.4"
+url = "2"

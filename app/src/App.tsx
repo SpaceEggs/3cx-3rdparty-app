@@ -1,5 +1,5 @@
 import { mount, View, Text, Notifications, cleanup, effect, lifecycle, safeArea, untracked, signal } from "nsh";
-import { Window, Application, Menu, Tray, type WindowRef } from "nsh/desktop";
+import { Window, Application, Menu, Tray, displays, type WindowRef } from "nsh/desktop";
 import {
   theme as t,
   state,
@@ -14,14 +14,13 @@ import {
   start,
   os,
   incoming,
-  host,
 } from "./state/store";
 import { row, Button, Label, Sheet, dismiss } from "./components/Common";
-import { peer } from "./state/models";
+import { incomingBanner } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
-import { AudioSheet, CallPanel, CallBar } from "./components/CallPanel";
+import { AudioSheet, CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
 import { SettingsPanel, Removal } from "./components/SettingsPanel";
 import { Welcome, OnboardingModal } from "./components/OnboardingModal";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
@@ -206,16 +205,7 @@ mount(() => {
   effect(() => {
     if (!askedPermission && state()?.account) {
       askedPermission = true;
-      const request = host().requestNotifications;
-      if (request) {
-        void request()
-          .then((ok) => {
-            if (!ok) return Notifications.requestPermission().then(() => undefined);
-          })
-          .catch(() => Notifications.requestPermission().catch(() => {}));
-      } else {
-        void Notifications.requestPermission().catch(() => {});
-      }
+      void Notifications.requestPermission().catch(() => {});
     }
   });
   if (os === "macos") {
@@ -228,7 +218,23 @@ mount(() => {
   }
   let ringingId: string | undefined;
   let notifiedKey: string | undefined;
-  let notifyGen = 0;
+  let notifyTimer: ReturnType<typeof setTimeout> | undefined;
+  let bannerWin: WindowRef | undefined;
+  const closeBanner = () => {
+    if (bannerWin) {
+      const w = bannerWin;
+      bannerWin = undefined;
+      try {
+        w.close();
+      } catch {
+        // Ignore already-closed panel.
+      }
+    }
+  };
+  cleanup(() => {
+    if (notifyTimer) clearTimeout(notifyTimer);
+    closeBanner();
+  });
   effect(() => {
     const c = current();
     const next = c && incoming(c) ? c.summary.call_id : undefined;
@@ -236,53 +242,81 @@ mount(() => {
       const prev = ringingId;
       ringingId = undefined;
       notifiedKey = undefined;
-      notifyGen++;
-      void host().closeIncomingNotification?.(prev).catch(() => {});
+      if (notifyTimer) {
+        clearTimeout(notifyTimer);
+        notifyTimer = undefined;
+      }
+      closeBanner();
       void Notifications.close(`call:${prev}`).catch(() => {});
     }
     if (!next || !c) return;
     ringingId = next;
-    const name = c.peer_name?.trim() || "";
-    const num = c.peer_number || "";
-    const title = name || num || "匿名来电";
-    const subtitle = "3CX 来电";
-    const body = name && num ? num : "";
-    const key = `${next}|${title}|${body}`;
+    if (!bannerWin) {
+      const width = 384;
+      const height = 82;
+      const vb = untracked(() => displays()[0]?.visibleBounds);
+      const defaultPosition = vb
+        ? {
+            x: Math.round(vb.origin.x + (vb.size.width - width) / 2),
+            y: Math.round(vb.origin.y + 14),
+          }
+        : ("center" as const);
+      try {
+        const opened = Window.open(() => <IncomingBanner onReveal={reveal} />, {
+          id: "incoming-call",
+          kind: "panel",
+          title: "3CX 来电",
+          frame: "none",
+          transparent: os === "macos",
+          backdrop: os === "macos" ? "none" : "popover",
+          level: "aboveDock",
+          workspaces: "all",
+          activate: false,
+          resizable: false,
+          movable: false,
+          minimizable: false,
+          maximizable: false,
+          closable: false,
+          closeOnPress: false,
+          closeOnEscape: false,
+          closeOnBlur: false,
+          shadow: true,
+          defaultSize: { width, height },
+          defaultPosition,
+        });
+        bannerWin = opened;
+        opened.on("close", () => {
+          if (bannerWin === opened) bannerWin = undefined;
+        });
+      } catch {
+        bannerWin = undefined;
+      }
+    }
+    const banner = incomingBanner(c);
+    const key = `${next}|${banner.title}|${banner.subtitle}`;
     if (key === notifiedKey) return;
-    const gen = ++notifyGen;
-    // Coalesce same-tick Input::Incoming + caller_identity updates before posting.
-    queueMicrotask(() => {
-      if (gen !== notifyGen) return;
-      const latest = current();
+    if (notifyTimer) clearTimeout(notifyTimer);
+    // Defer past synchronous poll batching so Input::Incoming + caller_identity coalesce.
+    notifyTimer = setTimeout(() => {
+      notifyTimer = undefined;
+      const latest = untracked(() => current());
       if (!latest || !incoming(latest) || latest.summary.call_id !== next) return;
-      const latestName = latest.peer_name?.trim() || "";
-      const latestNum = latest.peer_number || "";
-      const finalTitle = latestName || latestNum || peer(latest);
-      const finalBody = latestName && latestNum ? latestNum : "";
-      const finalKey = `${next}|${finalTitle}|${finalBody}`;
+      const finalBanner = incomingBanner(latest);
+      const finalKey = `${next}|${finalBanner.title}|${finalBanner.subtitle}`;
       if (finalKey === notifiedKey) return;
       notifiedKey = finalKey;
-      const nativeNotify = host().notifyIncoming;
-      const fallback = () =>
-        Notifications.show({
-          id: `call:${next}`,
-          title: subtitle,
-          body: finalBody ? `${finalTitle} (${finalBody})` : finalTitle,
+      void Notifications.show({
+        id: `call:${next}`,
+        title: finalBanner.title,
+        body: finalBanner.subtitle,
+      })
+        .then((shown) => {
+          if (!shown && !bannerWin) reveal();
         })
-          .then((shown) => {
-            if (!shown) reveal();
-          })
-          .catch(reveal);
-      if (nativeNotify) {
-        void nativeNotify(next, finalTitle, subtitle, finalBody)
-          .then((ok) => {
-            if (!ok) return fallback();
-          })
-          .catch(fallback);
-      } else {
-        void fallback();
-      }
-    });
+        .catch(() => {
+          if (!bannerWin) reveal();
+        });
+    }, 0);
   });
   let lastBadge = -1;
   effect(() => {

@@ -92,6 +92,14 @@ export function dialModel(raw: string) {
   };
 }
 export const peer = (c: LiveCall) => c.peer_name?.trim() || c.peer_number || "匿名来电";
+export function incomingBanner(c: LiveCall) {
+  const name = c.peer_name?.trim() || "";
+  const num = c.peer_number?.trim() || "";
+  const title = name || num || "匿名来电";
+  const subtitle = name && num && name !== num ? `${num} · 3CX 来电` : "3CX 来电";
+  const avatar = name ? name.slice(0, 1) : "☎";
+  return { title, subtitle, avatar };
+}
 export const phase = {
   Dialing: "正在拨号",
   Ringing: "振铃中",

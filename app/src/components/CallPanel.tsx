@@ -20,7 +20,7 @@ import {
   transferTarget,
 } from "../state/store";
 import type { AudioRoute } from "../bridge/contracts";
-import { peer } from "../state/models";
+import { incomingBanner, peer } from "../state/models";
 import { Button, Label, Sheet, dismiss, row } from "./Common";
 import { Pad } from "./DialpadPanel";
 import { ConsultControls, TransferSheet } from "./TransferSheet";
@@ -57,6 +57,125 @@ export function AudioSheet() {
         }}
       />
     </Sheet>
+  );
+}
+export function IncomingBanner(p: { onReveal: () => void }) {
+  const busy = signal(false);
+  return (
+    <If when={calls().find(incoming)}>
+      {(c) => {
+        const info = () => incomingBanner(c());
+        const id = () => c().summary.call_id;
+        return (
+          <View
+            style={{
+              flex: 1,
+              ...t().panel,
+              borderRadius: 22,
+              paddingHorizontal: 14,
+              paddingVertical: 12,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              borderWidth: 1,
+              borderColor: t().apple ? "#ffffff33" : t().tint,
+            }}
+          >
+            <View
+              role="button"
+              accessibilityLabel="查看来电"
+              onPress={p.onReveal}
+              style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 11 }}
+            >
+              <View
+                style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: 22,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: t().selected,
+                }}
+              >
+                <Text style={{ color: t().accent, fontSize: 20, fontWeight: "600" }}>
+                  {info().avatar}
+                </Text>
+              </View>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text
+                  style={{
+                    color: t().ink,
+                    fontSize: 15,
+                    fontWeight: "600",
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {info().title}
+                </Text>
+                <Text
+                  style={{
+                    color: t().secondary,
+                    fontSize: 12,
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {info().subtitle}
+                </Text>
+              </View>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View
+                role="button"
+                accessibilityLabel="挂断"
+                disabled={busy()}
+                onPress={() => {
+                  if (busy()) return;
+                  busy.set(true);
+                  void send({ type: "decline", call_id: id() }).finally(() => busy.set(false));
+                }}
+                style={{
+                  height: 36,
+                  paddingHorizontal: 14,
+                  borderRadius: 18,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  backgroundColor: "#d93549",
+                  opacity: busy() ? 0.55 : 1,
+                }}
+                activeStyle={{ opacity: 0.72 }}
+              >
+                <Text style={{ color: "white", fontSize: 13, fontWeight: "600" }}>挂断</Text>
+              </View>
+              <View
+                role="button"
+                accessibilityLabel="接听"
+                disabled={busy()}
+                onPress={() => {
+                  if (busy()) return;
+                  busy.set(true);
+                  p.onReveal();
+                  void send({ type: "answer", call_id: id() }).finally(() => busy.set(false));
+                }}
+                style={{
+                  height: 36,
+                  paddingHorizontal: 14,
+                  borderRadius: 18,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  backgroundColor: "#149c59",
+                  opacity: busy() ? 0.55 : 1,
+                }}
+                activeStyle={{ opacity: 0.72 }}
+              >
+                <Text style={{ color: "white", fontSize: 13, fontWeight: "600" }}>接听</Text>
+              </View>
+            </View>
+          </View>
+        );
+      }}
+    </If>
   );
 }
 export function CallBar() {

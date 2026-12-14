@@ -109,7 +109,19 @@ export class SoftphoneBridgeClient {
     }
     try {
       const events = await this.transport.events_since(this.revision);
-      for (const event of events) await this.receive(event);
+      for (const event of events) {
+        if (
+          event.revision > this.revision &&
+          this.current &&
+          event.revision === this.revision + 1 &&
+          event.payload.type !== "accountChanged"
+        ) {
+          this.current = reduceEvent(this.current, event);
+          this.publish(this.current, event.payload);
+        } else {
+          await this.receive(event);
+        }
+      }
     } catch {
       await this.getSnapshot();
     }

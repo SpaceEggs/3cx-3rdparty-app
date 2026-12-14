@@ -258,7 +258,9 @@ impl Control {
                                 || scheme.eq_ignore_ascii_case("sips")
                         })
                         .and_then(|(_, rest)| rest.split_once('@'))
-                        .and_then(|(n, _)| core_call::sanitize_target(n).ok());
+                        .and_then(|(n, _)| {
+                            core_call::sanitize_target(n.split(';').next().unwrap_or(n)).ok()
+                        });
                     self.host
                         .caller_identity(generation, &id, display, number)?;
                     link.incoming = Some((id, call_id));

@@ -54,16 +54,6 @@ else
             cp "$RELEASE/gui/Contents/Resources/nsh/$resource" "$RES/nsh/"
         done
         codesign --verify "$MAC/SoftphoneAppKit"
-        HELPER_APP="$BUNDLE/Contents/Helpers/SoftphoneNotify.app"
-        mkdir -p "$HELPER_APP/Contents/MacOS"
-        cp "$ROOT/hosts/desktop/macos/notify/Info.plist" "$HELPER_APP/Contents/Info.plist"
-        plutil -lint "$HELPER_APP/Contents/Info.plist"
-        swiftc -O \
-            -module-cache-path "$STAGE/swift-cache" \
-            -file-prefix-map "$ROOT=/build/source" \
-            "$ROOT/hosts/desktop/macos/notify/SoftphoneNotify.swift" \
-            -o "$HELPER_APP/Contents/MacOS/SoftphoneNotify"
-        strip -x "$HELPER_APP/Contents/MacOS/SoftphoneNotify"
     fi
     "$MAC/Softphone" --check
 fi
@@ -72,7 +62,6 @@ plutil -lint "$BUNDLE/Contents/Info.plist"
 python3 "$ROOT/scripts/audit-macos.py" "$BUNDLE" "$MODE"
 BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$BUNDLE/Contents/Info.plist")
 if [[ $MODE == gui ]]; then
-    codesign --force --sign - "$BUNDLE/Contents/Helpers/SoftphoneNotify.app"
     codesign --force --sign - --identifier "$BUNDLE_ID" "$MAC/SoftphoneAppKit"
 fi
 codesign --force --sign - "$BUNDLE"

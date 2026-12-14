@@ -128,3 +128,49 @@ test("terminal transfer before callEnded keeps the consultation leg", async () =
   await client.receive(event(5, { type: "callEnded", call_id: "b" }));
   expect(states.at(-1)?.calls.map((c) => c.summary.call_id)).toEqual(["c"]);
 });
+test("poll applies contiguous incoming and caller_identity events in the same turn", async () => {
+  const seen: string[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let latest: UiSnapshot | undefined;
+  const incomingSummary = {
+    account_id: "a",
+    call_id: "inc-1",
+    direction: "Incoming" as const,
+    phase: "Ringing" as const,
+    hold: "Active" as const,
+    muted: false,
+    transfer_mode: null,
+    transfer_state: "Idle" as const,
+    consult_call_id: null,
+  };
+  const batch: UiEvent[] = [
+    event(2, {
+      type: "callChanged",
+      call: { peer_name: null, peer_number: "", duration_ms: 0, summary: incomingSummary },
+    }),
+    event(3, {
+      type: "callChanged",
+      call: { peer_name: "Lin Tony", peer_number: "805", duration_ms: 0, summary: incomingSummary },
+    }),
+  ];
+  const client = new SoftphoneBridgeClient(
+    {
+      dispatch_ui_json: () => JSON.stringify({ type: "snapshot", snapshot: snapshot(1) }),
+      events_since: async () => batch,
+    },
+    (s) => {
+      latest = s;
+      if (s.calls.length) {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          const c = latest?.calls[0];
+          seen.push(`${c?.peer_name ?? ""}|${c?.peer_number ?? ""}`);
+        }, 0);
+      }
+    },
+  );
+  await client.getSnapshot();
+  await client.poll();
+  await new Promise((r) => setTimeout(r, 10));
+  expect(seen).toEqual(["Lin Tony|805"]);
+});

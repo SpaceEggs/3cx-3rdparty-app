@@ -1,7 +1,7 @@
 /// <reference types="bun-types/test" />
 import { expect, test } from "bun:test";
 import type { CallHistoryItem, LiveCall } from "../bridge/contracts";
-import { historyRow, presence, sanitizeDial, dialModel, canComplete } from "../state/models";
+import { historyRow, incomingBanner, presence, sanitizeDial, dialModel, canComplete } from "../state/models";
 import { columns, platformTheme } from "../theme/platformTheme";
 
 const now = new Date(2026, 0, 1, 16, 30);
@@ -162,4 +162,26 @@ test("theme changes preserve platform-specific materials", () => {
     expect(platformTheme("android", dark).capsule.borderRadius).toBe(40);
   }
   expect(platformTheme("android", true).ink).not.toBe(platformTheme("android", false).ink);
+});
+test("incoming banner formats caller name, number, and anonymous states", () => {
+  expect(incomingBanner({ ...leg("c"), peer_name: "Lin Tony", peer_number: "805" })).toEqual({
+    title: "Lin Tony",
+    subtitle: "805 · 3CX 来电",
+    avatar: "L",
+  });
+  expect(incomingBanner({ ...leg("c"), peer_name: "805", peer_number: "805" })).toEqual({
+    title: "805",
+    subtitle: "3CX 来电",
+    avatar: "8",
+  });
+  expect(incomingBanner({ ...leg("c"), peer_name: null, peer_number: "805" })).toEqual({
+    title: "805",
+    subtitle: "3CX 来电",
+    avatar: "☎",
+  });
+  expect(incomingBanner({ ...leg("c"), peer_name: null, peer_number: "" })).toEqual({
+    title: "匿名来电",
+    subtitle: "3CX 来电",
+    avatar: "☎",
+  });
 });

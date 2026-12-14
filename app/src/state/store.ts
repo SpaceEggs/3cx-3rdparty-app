@@ -35,6 +35,7 @@ export const transferTarget = signal<{ id: string; target: string } | null>(null
 export const number = signal(""),
   collapsed = signal(false),
   keypad = signal(false),
+  transferMode = signal<"blind" | "consult" | null>(null),
   selectedCall = signal("");
 export const history = signal<CallHistoryItem[]>([]),
   detail = signal<CallHistoryItem | null>(null);
@@ -121,6 +122,7 @@ const client = new SoftphoneBridgeClient(
     state.set(s);
     if (current()?.summary.call_id !== prior) {
       keypad.set(false);
+      transferMode.set(null);
       collapsed.set(false);
       modal.set(null);
       if (!calls().some((c) => c.summary.call_id === selectedCall())) selectedCall.set("");

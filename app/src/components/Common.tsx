@@ -26,6 +26,12 @@ export const CALL_ICONS = {
   transfer: svgIcon(
     '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
   ),
+  blindTransfer: svgIcon(
+    '<path d="M12 20V10"/><path d="M12 10L6 4"/><path d="M12 10L18 4"/><polyline points="6 9 6 4 11 4"/><polyline points="18 9 18 4 13 4"/>',
+  ),
+  consultTransfer: svgIcon(
+    '<polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/>',
+  ),
   phone: svgIcon(
     '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
   ),
@@ -37,7 +43,7 @@ export const CALL_ICONS = {
 export function CallPrimaryPill(p: {
   icon: keyof typeof CALL_ICONS;
   label: string;
-  tone: "positive" | "danger";
+  tone: "positive" | "danger" | "primary";
   disabled?: boolean;
   action: () => void;
 }) {
@@ -59,7 +65,8 @@ export function CallPrimaryPill(p: {
         width: 148,
         height: 50,
         borderRadius: 25,
-        backgroundColor: p.tone === "danger" ? "#ca3044" : "#09864b",
+        backgroundColor:
+          p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#09864b" : "#1668d8",
         opacity: p.disabled ? 0.46 : 1,
       }}
       activeStyle={{ opacity: 0.72 }}

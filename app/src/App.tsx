@@ -20,7 +20,7 @@ import { incomingBanner } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
-import { AudioSheet, CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
+import { CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
 import { SettingsPanel, Removal } from "./components/SettingsPanel";
 import { Welcome, OnboardingModal } from "./components/OnboardingModal";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
@@ -191,9 +191,6 @@ function App() {
       </If>
       <If when={modal() === "移除"}>
         <Removal />
-      </If>
-      <If when={modal() === "音频"}>
-        <AudioSheet />
       </If>
     </View>
   );

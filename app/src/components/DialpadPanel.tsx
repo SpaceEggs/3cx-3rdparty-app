@@ -5,7 +5,7 @@ import { Field, Button, CallPrimaryPill, Label, row } from "./Common";
 import type { Digit } from "../bridge/contracts";
 
 export const padSize = () =>
-  Math.min(68, Math.max(48, (windowSize().height - 340) / 4), windowSize().width / 5);
+  Math.min(66, Math.max(48, (windowSize().height - 390) / 4), windowSize().width / 5);
 
 export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
   const size = padSize;
@@ -62,13 +62,34 @@ export function DialpadPanel() {
         gap: 18,
       }}
     >
-      <View style={{ width: "100%", maxWidth: 360, minHeight: 58, justifyContent: "center", gap: 6 }}>
-        <Field dial label="输入号码" value={number()} change={number.set} submit={submit} />
-        <If when={model().error}>
-          <Label danger>{model().error}</Label>
-        </If>
+      <View
+        style={{
+          width: "100%",
+          maxWidth: 340,
+          height: 112,
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 6,
+        }}
+      >
+        <View style={{ width: "100%" }}>
+          <Field dial label="输入号码" value={number()} change={number.set} submit={submit} />
+        </View>
+        <View style={{ height: 18, justifyContent: "center" }}>
+          <If when={model().error}>
+            <Label danger>{model().error}</Label>
+          </If>
+        </View>
       </View>
-      <Pad press={(key) => number.update((n) => n + key)} plus={() => number.update((n) => n + "+")} />
+      <View
+        style={{
+          height: 4 * padSize() + 36,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Pad press={(key) => number.update((n) => n + key)} plus={() => number.update((n) => n + "+")} />
+      </View>
       <View style={{ ...row, height: 52, justifyContent: "center", gap: 14 }}>
         <View style={{ width: 76, alignItems: "flex-end" }}>
           <Button label="清空" disabled={!number()} action={() => number.set("")} />

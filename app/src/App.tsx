@@ -1,5 +1,5 @@
 import { mount, View, Text, Notifications, cleanup, effect, lifecycle, safeArea, untracked, signal } from "nsh";
-import { Window, Application, Menu, Tray, displays, type WindowRef } from "nsh/desktop";
+import { Window, Application, Menu, Tray, displays, titleBar, type WindowRef } from "nsh/desktop";
 import {
   theme as t,
   state,
@@ -93,12 +93,22 @@ function App() {
       style={{
         ...t().canvas,
         flex: 1,
-        gap: 12,
+        gap: os === "macos" ? 6 : 12,
         paddingHorizontal: phone ? 12 : 18,
-        paddingTop: safeArea().top + 12,
+        paddingTop: os === "macos" ? 0 : safeArea().top + 12,
         paddingBottom: safeArea().bottom + 12,
       }}
     >
+      <If when={os === "macos"}>
+        <View
+          desktop={{ windowDrag: true }}
+          style={{
+            height: titleBar().height || 36,
+            flexShrink: 0,
+            marginHorizontal: -18,
+          }}
+        />
+      </If>
       <If when={notice()}>
         <View style={row}>
           <View style={{ flex: 1 }} accessibilityLiveRegion="polite">
@@ -331,7 +341,7 @@ mount(() => {
       id="main"
       title="3CX 分机"
       defaultSize={{ width: 1024, height: 780 }}
-      titleBar={os === "macos" ? {style:"hidden",height:42} : {style:"default"}}
+      titleBar={os === "macos" ? { style: "hidden", height: 36 } : { style: "default" }}
       backdrop={os === "windows" || os === "macos" ? "window" : "none"}
       ref={(ref) => {
         main = ref;

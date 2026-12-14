@@ -124,6 +124,7 @@ export function Sheet(p: { title: string; children: JSX.Element; close?: () => v
       style={{
         ...t().panel,
         backgroundColor: t().surface,
+        margin: "auto",
         width: Math.min(420, windowSize().width - 32),
         maxHeight: windowSize().height * 0.85,
         padding: 20,

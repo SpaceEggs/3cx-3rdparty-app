@@ -17,7 +17,7 @@ export function PresenceControl() {
       align="end"
       offset={8}
       margin={12}
-      popupStyle={{ borderRadius: 18 }}
+      popupStyle={{ ...t().popover, width: 216, padding: 8, gap: 4 }}
       trigger={
         <View
           role="button"
@@ -36,60 +36,47 @@ export function PresenceControl() {
         </View>
       }
     >
-      <View
-        style={{
-          ...t().panel,
-          ...(t().apple ? {} : { backgroundColor: t().surface }),
-          width: 216,
-          padding: 8,
-          gap: 4,
-          borderRadius: 18,
-          borderWidth: 1,
-          borderColor: t().apple ? t().border : t().tint,
-        }}
-      >
-        <Each of={Object.keys(profiles) as PresenceProfile[]}>
-          {(key) => {
-            const active = () => state()?.profile === key();
-            return (
-              <View
-                role="button"
-                focusable
-                disabled={!state()?.account}
-                accessibilityLabel={profiles[key()][0]}
-                accessibilityState={{ selected: active() }}
-                onPress={async () => {
-                  if (await send({ type: "setPresence", profile: key() })) dismiss();
-                }}
+      <Each of={Object.keys(profiles) as PresenceProfile[]}>
+        {(key) => {
+          const active = () => state()?.profile === key();
+          return (
+            <View
+              role="button"
+              focusable
+              disabled={!state()?.account}
+              accessibilityLabel={profiles[key()][0]}
+              accessibilityState={{ selected: active() }}
+              onPress={async () => {
+                if (await send({ type: "setPresence", profile: key() })) dismiss();
+              }}
+              style={{
+                ...row,
+                height: 44,
+                borderRadius: 12,
+                backgroundColor: active() ? t().selected : "transparent",
+                paddingHorizontal: 12,
+                opacity: state()?.account ? 1 : 0.46,
+              }}
+              activeStyle={{ opacity: 0.72 }}
+            >
+              <Dot color={profiles[key()][1]} />
+              <Text
                 style={{
-                  ...row,
-                  height: 44,
-                  borderRadius: 12,
-                  backgroundColor: active() ? t().selected : "transparent",
-                  paddingHorizontal: 12,
-                  opacity: state()?.account ? 1 : 0.46,
+                  flex: 1,
+                  color: active() ? t().accent : t().ink,
+                  fontSize: 15,
+                  fontWeight: active() ? "600" : "normal",
                 }}
-                activeStyle={{ opacity: 0.72 }}
               >
-                <Dot color={profiles[key()][1]} />
-                <Text
-                  style={{
-                    flex: 1,
-                    color: active() ? t().accent : t().ink,
-                    fontSize: 15,
-                    fontWeight: active() ? "600" : "normal",
-                  }}
-                >
-                  {profiles[key()][0]}
-                </Text>
-                <If when={active()}>
-                  <Text style={{ color: t().accent, fontSize: 14, fontWeight: "600" }}>✓</Text>
-                </If>
-              </View>
-            );
-          }}
-        </Each>
-      </View>
+                {profiles[key()][0]}
+              </Text>
+              <If when={active()}>
+                <Text style={{ color: t().accent, fontSize: 14, fontWeight: "600" }}>✓</Text>
+              </If>
+            </View>
+          );
+        }}
+      </Each>
     </Popover>
   );
 }

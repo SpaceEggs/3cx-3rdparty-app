@@ -100,7 +100,7 @@ function AudioPopoverTile(p: { disabled?: boolean; label: string }) {
       align="center"
       offset={8}
       margin={12}
-      popupStyle={{ borderRadius: 18 }}
+      popupStyle={{ ...t().popover, width: 228, padding: 8, gap: 4 }}
       trigger={
         <CallActionTile
           icon="volume"
@@ -110,80 +110,67 @@ function AudioPopoverTile(p: { disabled?: boolean; label: string }) {
         />
       }
     >
-      <View
-        style={{
-          ...t().panel,
-          ...(t().apple ? {} : { backgroundColor: t().surface }),
-          width: 228,
-          padding: 8,
-          gap: 4,
-          borderRadius: 18,
-          borderWidth: 1,
-          borderColor: t().apple ? t().border : t().tint,
-        }}
+      <Each
+        of={
+          (phone
+            ? ["Default", "Earpiece", "Speaker", "Bluetooth"]
+            : ["Default", "Bluetooth"]) as AudioRoute[]
+        }
       >
-        <Each
-          of={
-            (phone
-              ? ["Default", "Earpiece", "Speaker", "Bluetooth"]
-              : ["Default", "Bluetooth"]) as AudioRoute[]
-          }
-        >
-          {(r) => {
-            const selected = () => state()?.route === r();
-            return (
-              <View
-                role="button"
-                focusable
-                accessibilityLabel={routeName(r())}
-                accessibilityState={{ selected: selected() }}
-                onPress={() => choose(r())}
+        {(r) => {
+          const selected = () => state()?.route === r();
+          return (
+            <View
+              role="button"
+              focusable
+              accessibilityLabel={routeName(r())}
+              accessibilityState={{ selected: selected() }}
+              onPress={() => choose(r())}
+              style={{
+                ...row,
+                height: 40,
+                borderRadius: 12,
+                backgroundColor: selected() ? t().selected : "transparent",
+                paddingHorizontal: 12,
+              }}
+              activeStyle={{ opacity: 0.72 }}
+            >
+              <Text
                 style={{
-                  ...row,
-                  height: 40,
-                  borderRadius: 12,
-                  backgroundColor: selected() ? t().selected : "transparent",
-                  paddingHorizontal: 12,
+                  flex: 1,
+                  color: selected() ? t().accent : t().ink,
+                  fontSize: 14,
+                  fontWeight: selected() ? "600" : "normal",
                 }}
-                activeStyle={{ opacity: 0.72 }}
               >
-                <Text
-                  style={{
-                    flex: 1,
-                    color: selected() ? t().accent : t().ink,
-                    fontSize: 14,
-                    fontWeight: selected() ? "600" : "normal",
-                  }}
-                >
-                  {routeName(r())}
-                </Text>
-                <If when={selected()}>
-                  <Text style={{ color: t().accent, fontSize: 14, fontWeight: "600" }}>✓</Text>
-                </If>
-              </View>
-            );
-          }}
-        </Each>
-        <View style={{ height: 1, backgroundColor: t().apple ? t().border : t().tint, marginVertical: 2 }} />
-        <View
-          role="button"
-          focusable
-          accessibilityLabel="选择系统音频设备"
-          onPress={async () => {
-            dismiss();
-            const r = await attempt(() => host().chooseOutput());
-            if (r) await choose(r);
-          }}
-          style={{
-            ...row,
-            height: 40,
-            borderRadius: 12,
-            paddingHorizontal: 12,
-          }}
-          activeStyle={{ opacity: 0.72 }}
-        >
-          <Text style={{ flex: 1, color: t().ink, fontSize: 14 }}>选择系统音频设备…</Text>
-        </View>
+                {routeName(r())}
+              </Text>
+              <If when={selected()}>
+                <Text style={{ color: t().accent, fontSize: 14, fontWeight: "600" }}>✓</Text>
+              </If>
+            </View>
+          );
+        }}
+      </Each>
+      <View style={{ height: 1, backgroundColor: t().border, marginVertical: 2 }} />
+      <View
+        role="button"
+        focusable
+        accessibilityLabel="选择系统音频设备"
+        onPress={async () => {
+          dismiss();
+          const r = await attempt(() => host().chooseOutput());
+          if (r) await choose(r);
+        }}
+        style={{
+          ...row,
+          height: 40,
+          borderRadius: 12,
+          paddingHorizontal: 12,
+        }}
+        activeStyle={{ opacity: 0.72 }}
+      >
+        <Text style={{ flex: 1, color: t().ink, fontSize: 14 }}>选择系统音频设备…</Text>
       </View>
     </Popover>
   );
@@ -200,6 +187,7 @@ export function IncomingBanner(p: { onReveal: () => void }) {
             style={{
               flex: 1,
               ...t().panel,
+              ...(t().apple ? { glassTintColor: t().dark ? "#161d2e88" : "#ffffff88" } : {}),
               borderRadius: 22,
               paddingHorizontal: 14,
               paddingVertical: 12,

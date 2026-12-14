@@ -74,6 +74,43 @@ pub struct StagedImport {
     expires_at: Option<u64>,
 }
 impl StagedImport {
+    /// Copy just the connection material. Do not retain provisioning URLs in
+    /// the live worker or in its command queue.
+    pub fn transport_copy(&self) -> Self {
+        let copy = |s: &SecretString| SecretString::new(s.expose_secret().to_owned());
+        Self::from_vault(
+            self.preview.clone(),
+            self.ext_guid.clone(),
+            self.settings.clone(),
+            copy(&self.secrets.auth_id),
+            copy(&self.secrets.auth_pass),
+            self.secrets.tunnel_pass.as_ref().map(copy),
+        )
+    }
+    /// Native-only reconstruction from an authenticated credential record.
+    pub fn from_vault(
+        preview: AccountPreview,
+        ext_guid: Option<String>,
+        settings: Settings,
+        auth_id: SecretString,
+        auth_pass: SecretString,
+        tunnel_pass: Option<SecretString>,
+    ) -> Self {
+        Self {
+            preview,
+            ext_guid,
+            settings,
+            secrets: SecretMaterial {
+                auth_id,
+                auth_pass,
+                tunnel_pass,
+                prov_link: None,
+                prov_link_external: None,
+            },
+            expires_at: None,
+        }
+    }
+
     pub fn preview(&self) -> &AccountPreview {
         &self.preview
     }
@@ -88,6 +125,7 @@ impl StagedImport {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub config_version: String,
     pub pbx_version: String,

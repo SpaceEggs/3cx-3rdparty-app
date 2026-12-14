@@ -63,7 +63,17 @@ impl SoftphoneEngine {
             .duration_since(self.start)
             .as_millis() as u64
     }
-    pub(super) fn live_call(&self, summary: CallSummary) -> LiveCall {
+    pub(super) fn live_call(&self, mut summary: CallSummary) -> LiveCall {
+        // Ringback is a SIP transaction detail in core-call. Project it as
+        // outgoing ringing without changing the state machine's ACK rules.
+        if summary.phase == CallPhase::Dialing
+            && self
+                .calls
+                .call(&summary.call_id)
+                .is_some_and(|c| c.ringback)
+        {
+            summary.phase = CallPhase::Ringing;
+        }
         let row = self.live.get(&summary.call_id);
         LiveCall {
             duration_ms: self
@@ -201,6 +211,16 @@ impl SoftphoneEngine {
                         Effect::Release(id, reason, duration) => {
                             if let Err(e) = self.release(id, *reason, *duration, req) {
                                 failure = Some(e)
+                            }
+                        }
+                        Effect::Ringback(id, true) => {
+                            if let Some(c) = self.calls.call(id) {
+                                self.emit(
+                                    req,
+                                    EngineEvent::CallChanged {
+                                        call: self.live_call(c.summary.clone()),
+                                    },
+                                );
                             }
                         }
                         Effect::Invite(id, target) => {

@@ -54,6 +54,7 @@ pub enum CredentialChange<'a> {
         previous: Option<&'a AccountId>,
         id: &'a AccountId,
         secrets: &'a crate::SecretMaterial,
+        settings: &'a crate::Settings,
         state: &'a AccountState,
         ext_guid: Option<&'a str>,
     },
@@ -204,6 +205,7 @@ impl AccountStore {
             previous: self.active_account().map(|a| &a.account_id),
             id: &state.account_id,
             secrets: incoming.secrets(),
+            settings: incoming.settings(),
             state: &state,
             ext_guid: incoming.ext_guid(),
         })?;

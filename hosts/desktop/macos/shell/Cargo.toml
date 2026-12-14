@@ -1,0 +1,24 @@
+[package]
+name = "softphone-macos"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "Softphone"
+path = "src/main.rs"
+
+[dependencies]
+softphone-desktop-runtime = { path = "../../../../crates/softphone-desktop-runtime", features = ["device-audio"] }
+host-desktop = { path = "../../../../crates/host-desktop" }
+secure-store = { path = "../../../../crates/secure-store" }
+core-account = { path = "../../../../crates/core-account" }
+core-nshm-bridge = { path = "../../../../crates/core-nshm-bridge" }
+audio-engine = { path = "../../../../crates/audio-engine", features = ["device-audio"] }
+serde_json = "1"
+zeroize = "1"
+
+[profile.release]
+strip = "symbols"

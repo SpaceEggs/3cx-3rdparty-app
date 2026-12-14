@@ -18,6 +18,9 @@ use core_model::Platform;
 pub trait AudioIo {
     fn format(&self) -> Format;
     fn available(&self) -> bool;
+    /// Discard pre-transition capture so audio from a muted interval can
+    /// never be transmitted when the gate reopens.
+    fn discard_capture(&mut self) {}
     fn capture(&mut self, block: &mut [i16]) -> Result<()>;
     fn playout(&mut self, block: &[i16]) -> Result<()>;
     fn select_route(&mut self, _: &Route) -> Result<()> {
@@ -236,6 +239,7 @@ impl<I: AudioIo> AudioEngine<I> {
     pub fn set_local_mute(&mut self, mute: bool) {
         if self.muted != mute {
             self.capture.reset();
+            self.io.discard_capture();
             self.muted = mute;
             self.update_states();
         }
@@ -244,6 +248,7 @@ impl<I: AudioIo> AudioEngine<I> {
         if self.held == hold {
             return;
         }
+        self.io.discard_capture();
         self.held = hold;
         self.jitter.flush();
         self.plc = Plc::default();

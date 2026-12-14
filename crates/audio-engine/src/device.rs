@@ -419,6 +419,12 @@ impl AudioIo for CpalAudioIo {
     fn available(&self) -> bool {
         self.available.load(Ordering::Acquire)
     }
+    fn discard_capture(&mut self) {
+        self.capture_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
     fn capture(&mut self, block: &mut [i16]) -> Result<()> {
         if !self.available() {
             return Err(Error::DeviceUnavailable);

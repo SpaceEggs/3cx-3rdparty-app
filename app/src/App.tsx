@@ -1,5 +1,5 @@
 import { mount, View, Text, cleanup, effect, lifecycle, safeArea, untracked, signal } from "nsh";
-import { Window, Application, type WindowRef } from "nsh/desktop";
+import { Window, Application, Menu, Tray, type WindowRef } from "nsh/desktop";
 import {
   theme as t,
   state,
@@ -195,6 +195,14 @@ mount(() => {
     main?.focus();
   };
   cleanup(Application.on("reopen", reveal));
+  if (os === "macos") {
+    Tray.set({title:[{text:"☎"}],tooltip:"Softphone",menu:[
+      {label:"显示 Softphone",onSelect:reveal},
+      {type:"separator"},
+      {label:"退出 Softphone",onSelect:()=>Menu.perform("quit")},
+    ]});
+    cleanup(()=>Tray.set(null));
+  }
   let ringing: string | undefined;
   effect(() => {
     const c = current();
@@ -207,13 +215,14 @@ mount(() => {
       id="main"
       title="3CX 分机"
       defaultSize={{ width: 1024, height: 780 }}
-      backdrop={os === "windows" ? "window" : "none"}
+      titleBar={os === "macos" ? {style:"hidden",height:42} : {style:"default"}}
+      backdrop={os === "windows" || os === "macos" ? "window" : "none"}
       ref={(ref) => {
         main = ref;
       }}
       closeOnPress={false}
       onClosePress={() => {
-        if (explainedClose || current() || modal()) main?.hide();
+        if (os === "macos" || explainedClose || current() || modal()) main?.hide();
         else modal.set("驻留");
       }}
     >

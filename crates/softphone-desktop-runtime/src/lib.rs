@@ -3,7 +3,7 @@
 //! in the shell blueprint cross the NSH boundary.
 pub mod module;
 mod vault;
-pub use module::{ModuleError, NativeServices, SoftphoneDesktopRuntime};
+pub use module::{LiveTransportConfig, ModuleError, NativeServices, SoftphoneDesktopRuntime};
 pub use vault::MemorySystemVault;
 #[cfg(debug_assertions)]
 pub use vault::TestFileVault;

@@ -13,7 +13,7 @@ impl Credential {
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
-    fn encode(s: &SecretMaterial) -> Result<Self> {
+    fn encode(s: &SecretMaterial, settings: &core_account::Settings) -> Result<Self> {
         let fields = [
             Some(&s.auth_id),
             Some(&s.auth_pass),
@@ -23,12 +23,41 @@ impl Credential {
         ]
         .map(|v| v.map(SecretString::expose_secret));
         let mut bytes = Zeroizing::new(Vec::new());
-        serde_json::to_writer(&mut *bytes, &fields).map_err(|_| HostError::Storage)?;
+        serde_json::to_writer(&mut *bytes, &(fields, settings)).map_err(|_| HostError::Storage)?;
         Ok(Self(bytes))
     }
+    fn decode(&self) -> Result<([Option<String>; 5], Option<core_account::Settings>)> {
+        // Legacy five-field records remain usable for SIP, but lack enough
+        // routing information to resume an AppTunnel without reprovisioning.
+        if let Ok((fields, settings)) = serde_json::from_slice(self.bytes()) {
+            return Ok((fields, Some(settings)));
+        }
+        Ok((
+            serde_json::from_slice(self.bytes()).map_err(|_| HostError::Storage)?,
+            None,
+        ))
+    }
+    pub fn transport_account(
+        &self,
+        preview: core_model::AccountPreview,
+        guid: Option<String>,
+    ) -> Result<Option<core_account::StagedImport>> {
+        let (fields, settings) = self.decode()?;
+        let [id, pass, tunnel, ..] = fields.map(|s| s.map(SecretString::new));
+        let Some(settings) = settings else {
+            return Ok(None);
+        };
+        Ok(Some(core_account::StagedImport::from_vault(
+            preview,
+            guid,
+            settings,
+            id.ok_or(HostError::Storage)?,
+            pass.ok_or(HostError::Storage)?,
+            tunnel,
+        )))
+    }
     pub(crate) fn sip(&self) -> Result<core_sip::Credentials> {
-        let fields: [Option<String>; 5] =
-            serde_json::from_slice(self.bytes()).map_err(|_| HostError::Storage)?;
+        let fields = self.decode()?.0;
         let [id, pass, ..] = fields.map(|s| s.map(SecretString::new));
         Ok(core_sip::Credentials {
             auth_id: id.ok_or(HostError::Storage)?,
@@ -73,9 +102,15 @@ pub(crate) fn persist(
             state,
             ext_guid,
             secrets,
+            settings,
             ..
         } => {
-            store.replace_account(previous, state, ext_guid, Credential::encode(secrets)?)?;
+            store.replace_account(
+                previous,
+                state,
+                ext_guid,
+                Credential::encode(secrets, settings)?,
+            )?;
             Ok(None)
         }
         CredentialChange::Remove(id) => {

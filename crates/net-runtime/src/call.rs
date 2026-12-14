@@ -32,7 +32,7 @@ pub struct CallPlan {
     pub hold_duration: Duration,
 }
 
-enum CallIo {
+pub(super) enum CallIo {
     Loopback(LoopbackAudioIo),
     #[cfg(feature = "device-audio")]
     Hardware(audio_engine::CpalAudioIo),
@@ -50,6 +50,13 @@ impl AudioIo for CallIo {
             Self::Loopback(io) => io.available(),
             #[cfg(feature = "device-audio")]
             Self::Hardware(io) => io.available(),
+        }
+    }
+    fn discard_capture(&mut self) {
+        match self {
+            Self::Loopback(io) => io.discard_capture(),
+            #[cfg(feature = "device-audio")]
+            Self::Hardware(io) => io.discard_capture(),
         }
     }
     fn capture(&mut self, block: &mut [i16]) -> audio_engine::Result<()> {
@@ -88,13 +95,13 @@ pub struct CallSummary {
     pub hold_cycles: u32,
 }
 
-fn rand_hex() -> Result<String> {
+pub(super) fn rand_hex() -> Result<String> {
     getrandom::u64()
         .map(|n| format!("{n:016x}"))
         .map_err(|_| Error::Control)
 }
 
-fn parse_sdp_media_endpoint(sdp: &str) -> Option<SocketAddrV4> {
+pub(super) fn parse_sdp_media_endpoint(sdp: &str) -> Option<SocketAddrV4> {
     let mut ip: Option<Ipv4Addr> = None;
     let mut port: Option<u16> = None;
     for line in sdp.lines().map(str::trim) {
@@ -108,7 +115,7 @@ fn parse_sdp_media_endpoint(sdp: &str) -> Option<SocketAddrV4> {
     Some(SocketAddrV4::new(ip?, port?))
 }
 
-fn parse_contact_uri(msg: &Message) -> Option<String> {
+pub(super) fn parse_contact_uri(msg: &Message) -> Option<String> {
     let contact = msg.get("Contact")?;
     if let Some((_, rest)) = contact.split_once('<') {
         let (uri, _) = rest.split_once('>')?;
@@ -128,7 +135,7 @@ fn build_tone_block() -> Vec<i16> {
         .collect()
 }
 
-fn valid_target(target: &str) -> bool {
+pub(super) fn valid_target(target: &str) -> bool {
     !target.is_empty()
         && target.len() <= 64
         && target
@@ -880,7 +887,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
         }
     }
 
-    fn next_frame(
+    pub(super) fn next_frame(
         &mut self,
         buf: &mut Zeroizing<Vec<u8>>,
         queue: &mut VecDeque<core_transport::framing::Frame>,

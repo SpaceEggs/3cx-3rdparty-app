@@ -277,6 +277,16 @@ impl<
     fn account(&self) -> Result<AccountState> {
         self.snapshot().account.ok_or(HostError::Rejected)
     }
+    pub fn caller_identity(
+        &self,
+        generation: u64,
+        id: &CallId,
+        name: Option<String>,
+        number: Option<String>,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().caller_identity(id, name, number)?)
+    }
     pub fn callback(&mut self, generation: u64, input: Input) -> Result<()> {
         self.current(generation)?;
         let account = self.account()?.account_id;

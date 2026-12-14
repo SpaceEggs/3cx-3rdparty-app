@@ -1,4 +1,5 @@
 use crate::vault::Shared;
+mod live;
 use audio_engine::AudioIo;
 use core_account::{
     parse_3cxconfig, parse_official_qr, PreviewId, SecretString, StagedImport,
@@ -7,9 +8,12 @@ use core_account::{
 use core_media::{AudioDeviceManager, Route};
 use core_model::{AccountId, CallHistoryItem, Platform};
 use core_nshm_bridge::{AudioRoute, UiCommand, UiResponse};
+use host_desktop::SecureCredentialStore;
 use host_desktop::{
     Backend, Desktop, DesktopHost, HostError, NativeAdapter, PreparedSource, Quit, SystemVault,
 };
+pub use live::LiveTransportConfig;
+use live::{Connection, Link};
 use secure_store::{write_private_atomic, PersistentDesktop};
 use sha2::{Digest, Sha256};
 use std::{
@@ -81,6 +85,8 @@ struct Control {
     report: Option<String>,
     stopped: bool,
     _lease: File,
+    effects: mpsc::Receiver<core_call::Effect>,
+    live: Option<Link>,
 }
 impl Control {
     fn persist(&self) -> Result<()> {
@@ -93,7 +99,8 @@ impl Control {
     }
 }
 pub struct SoftphoneDesktopRuntime {
-    control: Mutex<Control>,
+    control: Arc<Mutex<Control>>,
+    config: Option<LiveTransportConfig>,
     services: Arc<dyn NativeServices>,
     testing: Arc<AtomicBool>,
     dir: PathBuf,
@@ -105,6 +112,16 @@ impl SoftphoneDesktopRuntime {
         vault: impl SystemVault + Send + 'static,
         native: NativeAdapter,
         services: Arc<dyn NativeServices>,
+    ) -> Result<Self> {
+        Self::new_with_transport(dir, desktop, vault, native, services, None)
+    }
+    pub fn new_with_transport(
+        dir: &Path,
+        desktop: Desktop,
+        vault: impl SystemVault + Send + 'static,
+        native: NativeAdapter,
+        services: Arc<dyn NativeServices>,
+        config: Option<LiveTransportConfig>,
     ) -> Result<Self> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -140,15 +157,24 @@ impl SoftphoneDesktopRuntime {
             Shared(Arc::new(Mutex::new(Box::new(vault)))),
             backend,
         )?;
+        let (tx, effects) = mpsc::channel();
+        let native = if config.is_some() {
+            native.observe_calls(tx)
+        } else {
+            native
+        };
         let host = DesktopHost::new(desktop, persistent, native)?;
         let runtime = Self {
-            control: Mutex::new(Control {
+            control: Arc::new(Mutex::new(Control {
                 host,
                 devices: AudioDeviceManager::new(platform),
                 report: None,
                 stopped: false,
                 _lease: lease,
-            }),
+                effects,
+                live: None,
+            })),
+            config,
             services,
             testing: Arc::default(),
             dir,
@@ -169,7 +195,19 @@ impl SoftphoneDesktopRuntime {
             return Ok(true);
         }
         if let Some((state, guid, cache)) = c.host.vault().hydrate()? {
+            let resumed = if let Some(config) = &self.config {
+                let credential = c.host.vault().load(&state.account_id)?.ok_or(Storage)?;
+                credential
+                    .transport_account(state.preview.clone(), guid.clone())?
+                    .map(|account| Connection::start(config, account))
+                    .transpose()?
+            } else {
+                None
+            };
             c.host.restore_desktop(state, guid, cache)?;
+            if let Some(conn) = resumed {
+                self.attach(&mut c, conn)?;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -227,7 +265,7 @@ impl SoftphoneDesktopRuntime {
             .stage(generation, PreparedSource::from_staged(staged))
             .map_err(Into::into)
     }
-    fn verify(&self, c: &mut Control, id: &PreviewId) -> Result<()> {
+    fn verify(&self, c: &mut Control, id: &PreviewId) -> Result<Option<Connection>> {
         // Already committed requests must still reach the bridge's replay table.
         if !c
             .host
@@ -235,15 +273,24 @@ impl SoftphoneDesktopRuntime {
             .preview
             .is_some_and(|p| &p.preview_id == id)
         {
-            return Ok(());
+            return Ok(None);
         }
         let generation = c.host.generation();
-        let verified = c
-            .host
-            .verification_job(id, |account| self.services.verify(account))?;
+        let mut pending = None;
+        let verified = if let Some(config) = &self.config {
+            let account = c.host.verification_job(id, StagedImport::transport_copy)?;
+            let conn = Connection::start(config, account)?;
+            conn.wait_registered()?;
+            pending = Some(conn);
+            true
+        } else {
+            c.host
+                .verification_job(id, |account| self.services.verify(account))?
+        };
         c.host
             .verified(generation, id, verified)
-            .map_err(|_| Verification)
+            .map_err(|_| Verification)?;
+        Ok(pending)
     }
     pub fn verify_preview_and_commit(&self, command: UiCommand) -> Result<UiResponse> {
         if !matches!(command, UiCommand::CommitImport { .. }) {
@@ -253,15 +300,25 @@ impl SoftphoneDesktopRuntime {
     }
     fn dispatch(&self, command: UiCommand) -> Result<UiResponse> {
         let mut c = self.lock()?;
-        if let UiCommand::CommitImport { preview_id, .. } = &command {
-            self.verify(&mut c, preview_id)?;
-        }
+        let pending = if let UiCommand::CommitImport { preview_id, .. } = &command {
+            self.verify(&mut c, preview_id)?
+        } else {
+            None
+        };
         let generation = c.host.generation();
         let response = c.host.dispatch(command)?;
         if generation != c.host.generation() {
             c.report = None;
             c.devices.select_route(Route::Default);
+            if let Some(link) = c.live.take() {
+                let _ = link.session.shutdown();
+            }
+            if let Some(conn) = pending {
+                self.attach(&mut c, conn)?;
+                c.apply_update(net_runtime::SessionUpdate::Registered)?;
+            }
         }
+        c.forward()?;
         match &response {
             UiResponse::Diagnostics { json } => c.report = Some(json.clone()),
             UiResponse::DiagnosticScopePreview { .. } => c.report = None,
@@ -329,7 +386,13 @@ impl SoftphoneDesktopRuntime {
             }
             _ => return None,
         };
-        self.lock().ok()?.devices.select_route(local);
+        let mut c = self.lock().ok()?;
+        if let Some(link) = &c.live {
+            link.session
+                .send(net_runtime::SessionCommand::SelectRoute(local.clone()))
+                .ok()?;
+        }
+        c.devices.select_route(local);
         Some(route)
     }
     pub fn save_diagnostics(&self, target: &Path, json: &str) -> Result<bool> {
@@ -375,6 +438,10 @@ impl SoftphoneDesktopRuntime {
             return Ok(false);
         }
         c.host.finish_calls();
+        c.forward()?;
+        if let Some(link) = c.live.take() {
+            link.session.shutdown().map_err(|_| Unavailable)?;
+        }
         c.persist()?;
         c.stopped = c.host.quit(force) == Quit::Stopped;
         c.report = None;
@@ -382,6 +449,8 @@ impl SoftphoneDesktopRuntime {
     }
 }
 
+#[cfg(test)]
+static TEST_HOST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +487,7 @@ mod tests {
 
     #[test]
     fn single_instance_lock_mic_output_and_diagnostics_guard() {
+        let _guard = TEST_HOST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("guard");
         let export_dir = temp_dir("export");
         fs::create_dir_all(&export_dir).unwrap();

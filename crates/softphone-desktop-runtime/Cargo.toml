@@ -6,9 +6,11 @@ publish = false
 
 [features]
 default = []
-device-audio = ["audio-engine/device-audio"]
+device-audio = ["audio-engine/device-audio","net-runtime/device-audio"]
 
 [dependencies]
+net-runtime = { path = "../net-runtime" }
+core-call = { path = "../core-call" }
 host-desktop = { path = "../host-desktop" }
 secure-store = { path = "../secure-store" }
 core-nshm-bridge = { path = "../core-nshm-bridge" }

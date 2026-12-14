@@ -93,6 +93,17 @@ pub struct NativeAdapter {
     post: Box<dyn FnMut(NativeAction) + Send>,
 }
 impl NativeAdapter {
+    pub fn observe_calls(mut self, sender: std::sync::mpsc::Sender<Effect>) -> Self {
+        let mut post = self.post;
+        self.post = Box::new(move |action| {
+            if let NativeAction::Call(effect) = &action {
+                let _ = sender.send(effect.clone());
+            }
+            post(action)
+        });
+        self
+    }
+
     pub fn new(
         status: impl Fn() -> Permission + Send + 'static,
         post: impl FnMut(NativeAction) + Send + 'static,

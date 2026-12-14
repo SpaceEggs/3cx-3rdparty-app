@@ -229,7 +229,13 @@ impl Datagram for UnixDatagram {
     }
 }
 
-fn serve(case: Case, server: ServerConfig, mut socket: impl Control, udp: impl Datagram) {
+fn serve(
+    case: Case,
+    server: ServerConfig,
+    mut socket: impl Control,
+    udp: impl Datagram,
+    live: bool,
+) {
     socket.timeout(Duration::from_secs(5)).unwrap();
     let hello = recv(&mut socket);
     let challenge = if matches!(case, Case::AppEarly | Case::AppAuth) {
@@ -341,6 +347,9 @@ fn serve(case: Case, server: ServerConfig, mut socket: impl Control, udp: impl D
         }
         last = Instant::now();
         send(&mut s, ok.frame().unwrap().payload());
+        if live && i == 0 {
+            serve_dialog(&mut s);
+        }
     }
 }
 
@@ -369,7 +378,7 @@ fn exercise(case: Case) -> (Result<(), Error>, Vec<Event>) {
             (
                 addr.port(),
                 std::thread::spawn(move || {
-                    serve(case, server, tcp.accept().unwrap().0, ServerUdp(udp))
+                    serve(case, server, tcp.accept().unwrap().0, ServerUdp(udp), false)
                 }),
             )
         }
@@ -385,7 +394,7 @@ fn exercise(case: Case) -> (Result<(), Error>, Vec<Event>) {
             pair = Some((client, out));
             (
                 5090,
-                std::thread::spawn(move || serve(case, server, stream, udp)),
+                std::thread::spawn(move || serve(case, server, stream, udp, false)),
             )
         }
         Err(e) => panic!("loopback: {e}"),
@@ -542,4 +551,280 @@ fn prelude_stops_at_tls_and_rejects_bad_headers() {
     crate::read_prelude(&mut session, &mut input).unwrap();
     assert_eq!(session.phase(), Phase::Tls);
     assert_eq!(input, b"\x16\x03\x03");
+}
+
+#[cfg(unix)]
+#[test]
+fn live_session_duplex_dialog_and_contact_logout() {
+    use crate::{LiveSession, SessionCommand as C, SessionUpdate as U};
+    let (server, id) = certificates(Case::AppAuth);
+    let (client, stream) = UnixStream::pair().unwrap();
+    let (out, udp) = UnixDatagram::pair().unwrap();
+    out.set_nonblocking(true).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let remote = std::thread::spawn(move || serve(Case::AppAuth, server, stream, udp, true));
+    let account=parse_3cxconfig("<tconfig><ConfigVersion>2</ConfigVersion><PbxVersion>20</PbxVersion><CryptoVersion>0</CryptoVersion><Extension>101</Extension><AuthID>test-id</AuthID><AuthPass>test-pass</AuthPass><PBXPublicAddr>127.0.0.1</PBXPublicAddr><PBXSipPort>5060</PBXSipPort><UseTunnel>1</UseTunnel><TunnelPort>5090</TunnelPort><TunnelPass>synthetic</TunnelPass><EXTGUID>01234567-89ab-cdef-0123-456789abcdef</EXTGUID></tconfig>").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = LiveSession::spawn(
+        account,
+        id,
+        false,
+        move |u| {
+            let _ = tx.send(u);
+        },
+        move |_| Ok((std::net::Ipv4Addr::LOCALHOST, client, Some(out))),
+    )
+    .unwrap();
+    let next = || rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(matches!(next(), U::Connecting));
+    assert!(matches!(next(), U::Registered));
+    let id = || "local-id".to_owned();
+    worker
+        .send(C::Dial {
+            call_id: id(),
+            target: "202".into(),
+        })
+        .unwrap();
+    assert!(matches!(next(), U::CallRinging { .. }));
+    assert!(matches!(
+        next(),
+        U::CallConnected {
+            codec: core_media::Codec::PCMA,
+            ..
+        }
+    ));
+    for held in [true, false] {
+        worker
+            .send(C::SetHold {
+                call_id: id(),
+                held,
+            })
+            .unwrap();
+        loop {
+            match next() {
+                U::CallHeld { held: h, .. } => {
+                    assert_eq!(h, held);
+                    break;
+                }
+                U::CallMedia { .. } => {}
+                _ => panic!("hold failed"),
+            }
+        }
+    }
+    worker
+        .send(C::SetMute {
+            call_id: id(),
+            muted: true,
+        })
+        .unwrap();
+    worker
+        .send(C::SendDtmf {
+            call_id: id(),
+            digit: '#',
+        })
+        .unwrap();
+    loop {
+        match next() {
+            U::CallMedia {
+                status: core_media::AudioStatus::Silence,
+                ..
+            } => break,
+            U::CallMedia { .. } => {}
+            _ => panic!("media failed"),
+        }
+    }
+    worker.send(C::Hangup { call_id: id() }).unwrap();
+    assert!(matches!(next(), U::CallEnded { .. }));
+    let U::IncomingCall {
+        call_id,
+        remote_uri,
+        display,
+    } = next()
+    else {
+        panic!("missing incoming call")
+    };
+    assert!(remote_uri.starts_with("sip:303@") && display.as_deref() == Some("Fixture"));
+    worker
+        .send(C::Answer {
+            call_id: call_id.clone(),
+        })
+        .unwrap();
+    assert!(matches!(next(), U::CallConnected { .. }));
+    worker
+        .send(C::BlindTransfer {
+            call_id,
+            target: "404".into(),
+        })
+        .unwrap();
+    let mut progress = vec![];
+    loop {
+        match next() {
+            U::TransferProgress { code, .. } => progress.push(code),
+            U::CallMedia { .. } => {}
+            U::CallEnded { .. } => break,
+            _ => panic!("transfer failed"),
+        }
+    }
+    assert_eq!(progress, [202, 200]);
+    let U::IncomingCall { call_id, .. } = next() else {
+        panic!("missing second incoming call")
+    };
+    worker.send(C::Reject { call_id, code: 486 }).unwrap();
+    assert!(matches!(next(), U::CallEnded { .. }));
+    worker.shutdown().unwrap();
+    assert!(matches!(next(), U::Offline { reason: None }));
+    remote.join().unwrap();
+}
+
+fn serve_dialog(s: &mut (impl Read + Write)) {
+    use audio_engine::rtp::RtpPacket;
+    use core_transport::sbc::unwrap_tunnel_rtp0;
+    let sdp=b"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=call\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40002 RTP/AVP 8 101\r\na=rtpmap:101 telephone-event/8000\r\na=sendrecv\r\n";
+    send(s, b"FWLP");
+    send(s, b"MSC0");
+    let registered = Instant::now();
+    let mut renewed = false;
+    let mut ends = 0;
+    let mut invites = 0;
+    let mut acks = 0;
+    loop {
+        let f = recv(s);
+        if let Ok((_, data)) = unwrap_tunnel_rtp0(f.payload()) {
+            let p = RtpPacket::parse(data).unwrap();
+            if p.payload_type == 101 {
+                assert_eq!(p.payload[0], 11);
+                if p.payload[1] & 128 != 0 {
+                    ends += 1;
+                }
+            } else if ends == 3 && renewed {
+                send(s, f.payload());
+            }
+            continue;
+        }
+        let m = Message::from_frame(&f).unwrap();
+        match m.method() {
+            Some("INVITE") => {
+                invites += 1;
+                if invites == 1 {
+                    let challenge = m
+                        .reply(407, "Challenge")
+                        .unwrap()
+                        .header(
+                            "Proxy-Authenticate",
+                            r#"Digest realm="pbx.invalid", nonce="xyz", algorithm=MD5"#,
+                        )
+                        .unwrap();
+                    send(s, challenge.frame().unwrap().payload());
+                    continue;
+                }
+                if invites == 2 {
+                    assert!(m.get("Proxy-Authorization").is_some());
+                    send(
+                        s,
+                        m.reply(180, "Ringing").unwrap().frame().unwrap().payload(),
+                    );
+                }
+                if invites >= 3 {
+                    assert!(std::str::from_utf8(m.body())
+                        .unwrap()
+                        .contains(if invites == 3 {
+                            "a=sendonly"
+                        } else {
+                            "a=sendrecv"
+                        }));
+                }
+                let response = m
+                    .reply(200, "OK")
+                    .unwrap()
+                    .header("Contact", "<sip:202@127.0.0.1>")
+                    .unwrap()
+                    .with_body("application/sdp", sdp)
+                    .unwrap();
+                send(s, response.frame().unwrap().payload());
+            }
+            Some("REGISTER") => {
+                assert!(!renewed && registered.elapsed() >= Duration::from_millis(750));
+                assert_eq!(m.get("Expires"), Some("120"));
+                let ok = m
+                    .reply(200, "OK")
+                    .unwrap()
+                    .header("Contact", "<sip:101@127.0.0.1:5060>;expires=120")
+                    .unwrap();
+                send(s, ok.frame().unwrap().payload());
+                renewed = true;
+            }
+            Some("ACK") => acks += 1,
+            Some("BYE") => {
+                assert_eq!((invites, acks, ends), (4, 4, 3));
+                send(s, m.reply(200, "OK").unwrap().frame().unwrap().payload());
+                break;
+            }
+            _ => panic!("unexpected dialog request"),
+        }
+    }
+
+    let read_sip = |socket: &mut _| loop {
+        let f = recv(socket);
+        if f.tag() == core_transport::framing::Tag::Sip0 {
+            break Message::from_frame(&f).unwrap();
+        }
+    };
+    for wire_id in ["in-one", "in-two"] {
+        let build = |verb: &str, n: u32, to: &str| {
+            Message::request(verb, "sip:101@127.0.0.1")
+                .unwrap()
+                .header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-fixture")
+                .unwrap()
+                .header("Max-Forwards", "70")
+                .unwrap()
+                .header("Call-ID", wire_id)
+                .unwrap()
+                .header("From", "Fixture <sip:303@127.0.0.1>;tag=fixture")
+                .unwrap()
+                .header("To", to)
+                .unwrap()
+                .header("Contact", "<sip:303@127.0.0.1>")
+                .unwrap()
+                .header("CSeq", format!("{n} {verb}"))
+                .unwrap()
+        };
+        let invite = build("INVITE", 1, "<sip:101@127.0.0.1>")
+            .with_body("application/sdp", sdp)
+            .unwrap();
+        send(s, invite.frame().unwrap().payload());
+        assert_eq!(read_sip(s).status(), Some(100));
+        assert_eq!(read_sip(s).status(), Some(180));
+        let answer = read_sip(s);
+        if wire_id == "in-two" {
+            assert_eq!(answer.status(), Some(486));
+            break;
+        }
+        assert_eq!(answer.status(), Some(200));
+        let to = answer.get("To").unwrap();
+        send(s, build("ACK", 1, to).frame().unwrap().payload());
+        let refer = read_sip(s);
+        assert_eq!(refer.method(), Some("REFER"));
+        assert!(refer.get("Refer-To").unwrap().contains("sip:404@"));
+        send(
+            s,
+            refer
+                .reply(202, "Accepted")
+                .unwrap()
+                .frame()
+                .unwrap()
+                .payload(),
+        );
+        let notify = build("NOTIFY", 2, to)
+            .header("Event", "refer")
+            .unwrap()
+            .header("Subscription-State", "terminated")
+            .unwrap()
+            .with_body("message/sipfrag", b"SIP/2.0 200 OK\r\n")
+            .unwrap();
+        send(s, notify.frame().unwrap().payload());
+        assert_eq!(read_sip(s).status(), Some(200));
+        let bye = read_sip(s);
+        assert_eq!(bye.method(), Some("BYE"));
+        send(s, bye.reply(200, "OK").unwrap().frame().unwrap().payload());
+    }
 }

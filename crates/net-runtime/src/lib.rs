@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! One AppTunnel or SBC connection. Never switch modes on failure.
 mod call;
+pub mod session;
+pub use session::{LiveSession, SessionCommand, SessionUpdate};
 pub mod call_control;
 #[cfg(test)]
 mod loopback;
@@ -216,6 +218,7 @@ pub fn probe_incoming_app_tunnel(
 }
 
 enum SessionAction<'a> {
+    Live(&'a mut session::Driver),
     None,
     Outbound(&'a CallPlan),
     Incoming(&'a IncomingPlan),
@@ -541,6 +544,11 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                             ) {
                                 Ok(s) => summary = s,
                                 Err(e) => failure = Some(e),
+                            }
+                        }
+                        SessionAction::Live(driver) => {
+                            if let Err(e) = driver.online(self, sip, ctx, &mut buf, &mut queue) {
+                                failure = Some(e);
                             }
                         }
                         SessionAction::None => {}

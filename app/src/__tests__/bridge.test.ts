@@ -1,0 +1,130 @@
+import { expect, test } from "bun:test";
+import { SoftphoneBridgeClient } from "../bridge/client";
+import type { UiSnapshot, UiCommand, UiEvent, EngineEvent } from "../bridge/contracts";
+
+function snapshot(revision: number): UiSnapshot {
+  return {
+    revision,
+    profile: "Available",
+    account: null,
+    health: {
+      network: "Offline",
+      registration: "Unregistered",
+      tunnel: "Disabled",
+      media: "Unknown",
+      push: "Pending",
+      generation: 0,
+    },
+    status: { readiness: "Offline", indicator: "Offline", foreground_only: false },
+    preview: null,
+    calls: [],
+    route: "Default",
+    missed_count: 0,
+  };
+}
+const event = (
+  revision: number,
+  payload: EngineEvent = { type: "historyChanged", missed_count: revision },
+): UiEvent => ({ revision, payload, request_id: null });
+function setup() {
+  const commands: UiCommand[] = [],
+    states: UiSnapshot[] = [];
+  let engine = snapshot(1);
+  const client = new SoftphoneBridgeClient(
+    {
+      dispatch_ui_json(json) {
+        const cmd: UiCommand = JSON.parse(json);
+        commands.push(cmd);
+        return JSON.stringify(
+          cmd.type === "getSnapshot" ? { type: "snapshot", snapshot: engine } : { type: "ok" },
+        );
+      },
+      async events_since() {
+        throw Error("revision_gap");
+      },
+    },
+    (s) => states.push(s),
+  );
+  return {
+    client,
+    commands,
+    states,
+    advance: (revision: number) => {
+      engine = snapshot(revision);
+    },
+  };
+}
+test("concurrent writes generate unique engine-safe IDs, reads stay unmodified", async () => {
+  const { client, commands } = setup();
+  await Promise.all(
+    Array.from({ length: 100 }, () => client.dispatch({ type: "hold", call_id: "c", held: true })),
+  );
+  const ids = commands.map((c) => ("request_id" in c ? c.request_id : ""));
+  expect(new Set(ids).size).toBe(100);
+  expect(ids.every((id) => /^[a-zA-Z0-9._-]{1,128}$/.test(id))).toBe(true);
+  await client.getSnapshot();
+  expect(commands.at(-1)).toEqual({ type: "getSnapshot" });
+});
+test("gap snapshot supersedes buffered and duplicate events", async () => {
+  const { client, advance, states, commands } = setup();
+  await client.getSnapshot();
+  advance(7);
+  await Promise.all([client.receive(event(5)), client.receive(event(6))]);
+  await client.receive(event(7));
+  await client.receive(event(2));
+  expect(commands.length).toBe(2);
+  expect(states.map((s) => s.revision)).toEqual([1, 7]);
+  expect(states.at(-1)?.missed_count).toBe(0);
+});
+test("apply contiguous tail after snapshot and refuse stale snapshots", async () => {
+  const { client, advance, states } = setup();
+  await client.getSnapshot();
+  advance(3);
+  await client.receive(event(4));
+  advance(1);
+  await client.getSnapshot();
+  expect(client.revision).toBe(4);
+  expect(states.map((s) => s.revision)).toEqual([1, 3, 4]);
+  expect(states.at(-1)?.missed_count).toBe(4);
+});
+test("unresolved gaps cannot advance revision, poll recovers from native gap", async () => {
+  const { client, advance } = setup();
+  await client.getSnapshot();
+  await expect(client.receive(event(8))).rejects.toThrow("Revision gap");
+  expect(client.revision).toBe(1);
+  advance(10);
+  await client.poll();
+  expect(client.revision).toBe(10);
+});
+test("terminal transfer before callEnded keeps the consultation leg", async () => {
+  const { client, states } = setup();
+  await client.getSnapshot();
+  for (const [i, id] of ["b", "c"].entries())
+    await client.receive(
+      event(i + 2, {
+        type: "callChanged",
+        call: {
+          peer_name: null,
+          peer_number: null,
+          duration_ms: 0,
+          summary: {
+            account_id: "a",
+            call_id: id,
+            direction: "Incoming",
+            phase: "Connected",
+            hold: i ? "Active" : "Held",
+            muted: false,
+            transfer_mode: i ? null : "Consultative",
+            transfer_state: i ? "Idle" : "Consulting",
+            consult_call_id: i ? null : "c",
+          },
+        },
+      }),
+    );
+  await client.receive(
+    event(4, { type: "transferChanged", orig_call_id: "b", consult_call_id: "c", state: "Failed" }),
+  );
+  expect(states.at(-1)?.calls[0].summary.consult_call_id).toBeNull();
+  await client.receive(event(5, { type: "callEnded", call_id: "b" }));
+  expect(states.at(-1)?.calls.map((c) => c.summary.call_id)).toEqual(["c"]);
+});

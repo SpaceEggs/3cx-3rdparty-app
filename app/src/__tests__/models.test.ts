@@ -1,0 +1,165 @@
+/// <reference types="bun-types/test" />
+import { expect, test } from "bun:test";
+import type { CallHistoryItem, LiveCall } from "../bridge/contracts";
+import { historyRow, presence, sanitizeDial, dialModel, canComplete } from "../state/models";
+import { columns, platformTheme } from "../theme/platformTheme";
+
+const now = new Date(2026, 0, 1, 16, 30);
+const item: CallHistoryItem = {
+  account_id: "a",
+  call_id: null,
+  server_id: null,
+  direction: "Incoming",
+  peer_name: "陈",
+  peer_number: "001",
+  anonymous: false,
+  result: "Answered",
+  started_at_utc: new Date(2026, 0, 1, 8, 2).getTime() / 1000,
+  answered_at_utc: null,
+  ended_at_utc: null,
+  duration_sec: 62,
+  source: "Server",
+  sync_status: "Synced",
+};
+test("history projects one identity, connected duration and local clock only", () => {
+  expect(historyRow(item, now)).toEqual({
+    title: "陈",
+    subtitle: "接通 01:02",
+    time: "08:02",
+    redial: true,
+  });
+  expect(historyRow({ ...item, peer_name: "  ", duration_sec: 0 }, now)).toEqual({
+    title: "001",
+    subtitle: "接通",
+    time: "08:02",
+    redial: true,
+  });
+});
+test("unanswered rows use direction even with an unknown result", () => {
+  expect(historyRow({ ...item, result: "Missed" }, now).subtitle).toBe("呼入");
+  expect(historyRow({ ...item, result: "Unknown", direction: "Outgoing" }, now).subtitle).toBe("呼出");
+  expect(
+    historyRow({ ...item, result: "Unknown", answered_at_utc: item.started_at_utc }, now).subtitle,
+  ).toBe("接通 01:02");
+});
+test("anonymous detail cannot redial", () => {
+  expect(historyRow({ ...item, anonymous: true, peer_name: null }, now)).toMatchObject({
+    title: "匿名来电",
+    redial: false,
+  });
+});
+test("calendar boundaries use local yesterday and MM/DD", () => {
+  expect(
+    historyRow({ ...item, started_at_utc: new Date(2025, 11, 31, 1).getTime() / 1000 }, now).time,
+  ).toBe("昨天");
+  expect(historyRow({ ...item, started_at_utc: new Date(2025, 0, 2).getTime() / 1000 }, now).time).toBe(
+    "01/02",
+  );
+});
+for (const [indicator, title, color] of [
+  ["Available", "可用", "#23b466"],
+  ["Dnd", "请勿打扰", "#eb4148"],
+  ["Away", "离开", "#e8b20d"],
+  ["Lunch", "外出", "#f78430"],
+] as const) {
+  test(indicator + " has a second readiness line", () => {
+    expect(presence({ indicator, readiness: "ReadyToCall", foreground_only: false })).toEqual({
+      title,
+      subtitle: "准备通话",
+      color,
+    });
+  });
+}
+test("offline and uncallable have the same gray dot", () => {
+  const offline = presence({ indicator: "Offline", readiness: "Offline", foreground_only: false });
+  expect(offline.title).toBe("离线");
+  expect(
+    presence({ indicator: "Available", readiness: "MediaUnavailable", foreground_only: true }),
+  ).toEqual({ ...offline, subtitle: "媒体不可用" });
+});
+test("dial targets preserve international, service, and external prefixes", () => {
+  for (const [raw, target] of [
+    ["001", "001"],
+    ["+1 (212) 555-0199", "+12125550199"],
+    ["*0#", "*0#"],
+    ["(020) 1234 5678", "02012345678"],
+  ])
+    expect(sanitizeDial(raw)).toBe(target);
+});
+test("multi-target, control characters, empty and malformed targets never dial", () => {
+  for (const bad of [
+    "",
+    "+",
+    "1+2",
+    "123 456",
+    "12  34",
+    "1\n2",
+    "1\u007f2",
+    "12;34",
+    "12,34",
+    "10a",
+    "(10",
+    "()1",
+    "1\u20282",
+  ])
+    expect(sanitizeDial(bad)).toBeNull();
+});
+test("no predictive chips or spurious inline error during entry", () => {
+  for (const input of ["", "0", "+", "001", "*1#"])
+    expect(dialModel(input)).toMatchObject({ suggestions: [], error: "" });
+  expect(dialModel("1,2").error).toBeTruthy();
+});
+const leg = (id: string): LiveCall => ({
+  peer_name: null,
+  peer_number: null,
+  duration_ms: 0,
+  summary: {
+    account_id: "a",
+    call_id: id,
+    phase: "Connected",
+    hold: "Active",
+    direction: "Outgoing",
+    muted: false,
+    transfer_mode: null,
+    transfer_state: "Idle",
+    consult_call_id: null,
+  },
+});
+test("only connected, paired, held original plus active consult can complete", () => {
+  const b = leg("b"),
+    c = leg("c");
+  Object.assign(b.summary, {
+    transfer_state: "Consulting",
+    transfer_mode: "Consultative",
+    consult_call_id: "c",
+    hold: "Held",
+  });
+  expect(canComplete(b, c)).toBe(true);
+  expect(canComplete(b, leg("other"))).toBe(false);
+  expect(canComplete(undefined, c)).toBe(false);
+  expect(canComplete(b, undefined)).toBe(false);
+  b.summary.phase = "Ended";
+  expect(canComplete(b, c)).toBe(false);
+  b.summary.phase = "Connected";
+  b.summary.transfer_state = "Completing";
+  expect(canComplete(b, c)).toBe(false);
+  b.summary.transfer_state = "Consulting";
+  c.summary.phase = "Dialing";
+  expect(canComplete(b, c)).toBe(false);
+});
+test("desktop columns adapt to width, tablets stay single-column", () => {
+  for (const os of ["windows", "macos"] as const) {
+    expect(columns(os, 1024)).toBe(2);
+    expect(columns(os, 779)).toBe(1);
+  }
+  for (const os of ["ios", "android"] as const) expect(columns(os, 1200)).toBe(1);
+});
+test("theme changes preserve platform-specific materials", () => {
+  for (const dark of [true, false]) {
+    expect(platformTheme("ios", dark).capsule.glassEffect).toBe("clear");
+    expect(platformTheme("macos", dark).panel.glassEffect).toBe("regular");
+    expect(platformTheme("windows", dark).radius).toBe(8);
+    expect(platformTheme("android", dark).capsule.borderRadius).toBe(40);
+  }
+  expect(platformTheme("android", true).ink).not.toBe(platformTheme("android", false).ink);
+});

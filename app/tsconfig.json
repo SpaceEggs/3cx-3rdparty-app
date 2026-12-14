@@ -1,0 +1,4 @@
+{
+  "extends": "../GlassPhone/.nsh/tsconfig.json",
+  "include": ["App.tsx", "src"]
+}

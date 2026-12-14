@@ -1,0 +1,223 @@
+import { mount, View, Text, cleanup, effect, lifecycle, safeArea, untracked, signal } from "nsh";
+import { Window, Application, type WindowRef } from "nsh/desktop";
+import {
+  theme as t,
+  state,
+  tab,
+  phone,
+  wide,
+  current,
+  collapsed,
+  modal,
+  notice,
+  refresh,
+  start,
+  os,
+  incoming,
+} from "./state/store";
+import { row, Button, Label, Sheet, dismiss } from "./components/Common";
+import { PresenceControl } from "./components/PresenceControl";
+import { HistoryPanel } from "./components/HistoryPanel";
+import { DialpadPanel } from "./components/DialpadPanel";
+import { AudioSheet, CallPanel, CallBar } from "./components/CallPanel";
+import { SettingsPanel, Removal } from "./components/SettingsPanel";
+import { Welcome, OnboardingModal } from "./components/OnboardingModal";
+import { DiagnosticsModal } from "./components/DiagnosticsModal";
+
+let main: WindowRef | undefined;
+let explainedClose = false;
+function Tabs() {
+  return (
+    <View
+      style={{
+        ...t().capsule,
+        ...row,
+        alignSelf: "center",
+        padding: 6,
+        gap: 4,
+        marginBottom: phone ? 6 : 0,
+      }}
+    >
+      <Each of={["拨号", "通话记录", "设置"] as const}>
+        {(name) => <Button label={name()} selected={tab() === name()} action={() => tab.set(name())} />}
+      </Each>
+    </View>
+  );
+}
+const expanded = () => !!current() && !collapsed();
+function Workspace() {
+  return (
+    <View style={{ flex: 1, gap: 12 }}>
+      <If when={!wide() && !phone}>
+        <Tabs />
+      </If>
+      <If
+        when={tab() === "设置" && !expanded()}
+        else={
+          <View style={{ flex: 1, flexDirection: "row", gap: 16 }}>
+            <If when={wide() || tab() === "通话记录"}>
+              <View style={wide() ? { width: "40%" } : { flex: 1 }}>
+                <HistoryPanel />
+              </View>
+            </If>
+            <If when={wide() || tab() !== "通话记录"}>
+              <View style={{ ...t().panel, flex: 1 }}>
+                <If when={expanded()} else={<DialpadPanel />}>
+                  <CallPanel />
+                </If>
+              </View>
+            </If>
+          </View>
+        }
+      >
+        <SettingsPanel />
+      </If>
+      <If when={phone}>
+        <Tabs />
+      </If>
+    </View>
+  );
+}
+function App() {
+  const initialized = signal(false);
+  effect(() => {
+    if (lifecycle() === "active")
+      untracked(() => {
+        if (initialized()) void refresh();
+        initialized.set(true);
+      });
+  });
+  return (
+    <View
+      style={{
+        ...t().canvas,
+        flex: 1,
+        gap: 12,
+        paddingHorizontal: phone ? 12 : 18,
+        paddingTop: safeArea().top + 12,
+        paddingBottom: safeArea().bottom + 12,
+      }}
+    >
+      <If when={notice()}>
+        <View style={row}>
+          <View style={{ flex: 1 }} accessibilityLiveRegion="polite">
+            <Label small>{notice()}</Label>
+          </View>
+          <Button label="知道了" action={() => notice.set("")} />
+        </View>
+      </If>
+      <If
+        when={expanded() && !wide()}
+        else={
+          <View style={{ flex: 1, gap: 12 }}>
+            <View style={row}>
+              <View
+                style={{
+                  width: 42,
+                  height: 42,
+                  borderRadius: 22,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  backgroundColor: t().selected,
+                }}
+              >
+                <Text style={{ color: t().accent, fontSize: 19 }}>
+                  {state()?.account?.preview.account_name?.slice(0, 1) || "☎"}
+                </Text>
+              </View>
+              <View style={{ flex: 1, gap: 3 }}>
+                <Label>{state()?.account?.preview.account_name || "分机"}</Label>
+                <Label small>{state()?.account?.preview.extension || "未登录"}</Label>
+              </View>
+              <PresenceControl />
+              <If when={wide() && state()?.account}>
+                <Button
+                  label={tab() === "设置" && !expanded() ? "返回" : "设置"}
+                  action={() => {
+                    if (expanded()) {
+                      collapsed.set(true);
+                      tab.set("设置");
+                    } else tab.set(tab() === "设置" ? "拨号" : "设置");
+                  }}
+                />
+              </If>
+            </View>
+            <If when={current() && collapsed()}>
+              <CallBar />
+            </If>
+            <If when={state()?.status.foreground_only}>
+              <Label small>仅前台可接听来电</Label>
+            </If>
+            <If when={state()?.account || current()} else={<Welcome />}>
+              <Workspace />
+            </If>
+          </View>
+        }
+      >
+        <CallPanel />
+      </If>
+      <If when={modal() === "驻留"}>
+        <Sheet title="关闭后仍可接听">
+          <Label>
+            关闭窗口后，应用会在后台运行。重新打开应用即可返回。若要彻底退出，请从应用菜单退出，退出后将无法接听来电。
+          </Label>
+          <Button
+            label="关闭窗口并保持运行"
+            tone="primary"
+            action={() => {
+              explainedClose = true;
+              dismiss();
+              main?.hide();
+            }}
+          />
+        </Sheet>
+      </If>
+      <If when={modal() === "导入"}>
+        <OnboardingModal />
+      </If>
+      <If when={modal() === "诊断"}>
+        <DiagnosticsModal />
+      </If>
+      <If when={modal() === "移除"}>
+        <Removal />
+      </If>
+      <If when={modal() === "音频"}>
+        <AudioSheet />
+      </If>
+    </View>
+  );
+}
+mount(() => {
+  cleanup(start());
+  if (phone) return <App />;
+  const reveal = () => {
+    main?.show();
+    main?.focus();
+  };
+  cleanup(Application.on("reopen", reveal));
+  let ringing: string | undefined;
+  effect(() => {
+    const c = current();
+    const next = c && incoming(c) ? c.summary.call_id : undefined;
+    if (next && next !== ringing) reveal();
+    ringing = next;
+  });
+  return (
+    <Window
+      id="main"
+      title="3CX 分机"
+      defaultSize={{ width: 1024, height: 780 }}
+      backdrop={os === "windows" ? "window" : "none"}
+      ref={(ref) => {
+        main = ref;
+      }}
+      closeOnPress={false}
+      onClosePress={() => {
+        if (explainedClose || current() || modal()) main?.hide();
+        else modal.set("驻留");
+      }}
+    >
+      {App}
+    </Window>
+  );
+});

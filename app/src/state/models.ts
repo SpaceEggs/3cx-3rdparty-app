@@ -1,0 +1,128 @@
+import type { CallHistoryItem, LiveCall, PresenceProfile, PrimaryStatus } from "../bridge/contracts";
+
+export const profiles: Record<PresenceProfile, [string, string]> = {
+  Available: ["可用", "#23b466"],
+  Away: ["离开", "#e8b20d"],
+  Dnd: ["请勿打扰", "#eb4148"],
+  Lunch: ["外出", "#f78430"],
+};
+export function presence(s?: PrimaryStatus) {
+  if (s && s.indicator !== "Offline" && (s.readiness === "ReadyToCall" || s.readiness === "InCall")) {
+    const [title, color] = profiles[s.indicator];
+    return { title, color, subtitle: s.readiness === "InCall" ? "通话中" : "准备通话" };
+  }
+  return {
+    title: "离线",
+    color: "#9096a0",
+    subtitle: s
+      ? {
+          Offline: "",
+          Checking: "检查中",
+          MediaUnavailable: "媒体不可用",
+          CheckCertificate: "检查证书",
+          Reconfigure: "重新配置",
+          ReadyToCall: "",
+          InCall: "",
+        }[s.readiness]
+      : "",
+  };
+}
+const two = (n: number) => String(n).padStart(2, "0");
+export const duration = (seconds: number) =>
+  two(Math.floor(seconds / 60)) + ":" + two(Math.floor(seconds % 60));
+export const direction = (h: CallHistoryItem) => (h.direction === "Incoming" ? "呼入" : "呼出");
+export const resultName = {
+  Answered: "接通",
+  Missed: "未接",
+  Declined: "已拒接",
+  Busy: "忙线",
+  NoAnswer: "无应答",
+  Cancelled: "已取消",
+  Failed: "失败",
+  Unknown: "未知",
+};
+export function historyRow(h: CallHistoryItem, now = new Date()) {
+  const date = new Date(h.started_at_utc * 1000);
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const day = date.toDateString();
+  return {
+    title: h.peer_name?.trim() || (h.anonymous ? "匿名来电" : h.peer_number),
+    subtitle:
+      h.result === "Answered" || h.answered_at_utc !== null
+        ? h.duration_sec > 0
+          ? "接通 " + duration(h.duration_sec)
+          : "接通"
+        : direction(h),
+    time:
+      day === now.toDateString()
+        ? two(date.getHours()) + ":" + two(date.getMinutes())
+        : day === yesterday.toDateString()
+          ? "昨天"
+          : two(date.getMonth() + 1) + "/" + two(date.getDate()),
+    redial: !h.anonymous && !!h.peer_number,
+  };
+}
+
+// Match core-call's ambiguous whitespace rule before stripping separators.
+export function sanitizeDial(raw: string): string | null {
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(raw) || /\s{2,}/.test(raw.trim())) return null;
+  const groups = raw
+    .trim()
+    .split(/[\s-]+/)
+    .map((x) => x.replace(/\D/g, "").length);
+  const grouped =
+    (groups.length === 2 && groups[0] === 3 && groups[1] === 4) ||
+    ((groups.length === 3 || (groups.length === 4 && groups[0] >= 1 && groups[0] <= 3)) &&
+      groups.at(-3)! >= 1 &&
+      groups.at(-3)! <= 4 &&
+      [3, 4].includes(groups.at(-2)!) &&
+      groups.at(-1) === 4);
+  if (/\s/.test(raw.trim()) && !grouped && groups.some((n, i) => n >= 3 && groups[i + 1] >= 3))
+    return null;
+  const compact = raw.replace(/[\s-]/g, "").replace(/\(([0-9*#]+)\)/g, "$1");
+  return /^\+?[0-9*#]+$/.test(compact) ? compact : null;
+}
+export function dialModel(raw: string) {
+  const target = sanitizeDial(raw);
+  return {
+    target,
+    error: raw && !target && raw !== "+" ? "请输入单个有效号码" : "",
+    suggestions: [] as never[],
+  };
+}
+export const peer = (c: LiveCall) => c.peer_name?.trim() || c.peer_number || "匿名来电";
+export const phase = {
+  Dialing: "正在拨号",
+  Ringing: "振铃中",
+  EarlyMedia: "早期媒体",
+  Answering: "正在接听",
+  Connected: "通话中",
+  Recovering: "正在恢复连接",
+  Ending: "正在结束",
+  Ended: "已结束",
+};
+export const hold = {
+  Active: "通话中",
+  Holding: "正在保持",
+  Held: "已保持",
+  Resuming: "正在恢复",
+  RemoteHeld: "对端保持",
+  BothHeld: "双方保持",
+};
+export function canComplete(original?: LiveCall, consult?: LiveCall) {
+  const b = original?.summary,
+    c = consult?.summary;
+  return (
+    !!b &&
+    !!c &&
+    b.account_id === c.account_id &&
+    b.call_id !== c.call_id &&
+    b.consult_call_id === c.call_id &&
+    b.transfer_state === "Consulting" &&
+    b.phase === "Connected" &&
+    (b.hold === "Held" || b.hold === "BothHeld") &&
+    c.phase === "Connected" &&
+    c.hold === "Active"
+  );
+}

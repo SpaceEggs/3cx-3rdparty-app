@@ -1,0 +1,12 @@
+{
+  "name": "softphone-ui",
+  "private": true,
+  "scripts": {
+    "test": "bun test src/__tests__",
+    "typecheck": "tsc --strict --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "bun-types": "1.3.14"
+  }
+}

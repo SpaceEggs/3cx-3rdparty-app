@@ -1,0 +1,128 @@
+import { signal, View } from "nsh";
+import {
+  attempt,
+  host,
+  phone,
+  state,
+  send,
+  notice,
+  current,
+  tab,
+  modal,
+  refresh,
+  type Host,
+} from "../state/store";
+import { Button, Label, Sheet, dismiss } from "./Common";
+
+export function Welcome() {
+  return (
+    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 18, padding: 24 }}>
+      <Label title>添加分机</Label>
+      <Label small>扫描二维码或选择配置文件，确认分机信息后注册。</Label>
+      <Button
+        tone="primary"
+        label={state()?.preview ? "查看分机预览" : "添加分机"}
+        disabled={!state()}
+        action={() => modal.set("导入")}
+      />
+      <If when={!state()}>
+        <Button label="重试连接" action={refresh} />
+      </If>
+    </View>
+  );
+}
+export function OnboardingModal() {
+  const confirmed = signal<string | null>(null),
+    busy = signal(false);
+  async function pick(method: Parameters<Host["pickSource"]>[0]) {
+    if (busy()) return;
+    busy.set(true);
+    notice.set("");
+    confirmed.set(null);
+    const handle = await attempt(() => host().pickSource(method));
+    if (handle) await send({ type: "previewImport", source_handle: handle });
+    busy.set(false);
+  }
+  async function cancel() {
+    const preview = state()?.preview;
+    if (preview) await send({ type: "cancelPreview", preview_id: preview.preview_id });
+    dismiss();
+  }
+  async function commit() {
+    const preview = state()?.preview;
+    if (
+      !preview ||
+      busy() ||
+      current() ||
+      (preview.preview.requires_identity_confirmation && confirmed() !== preview.preview_id)
+    )
+      return;
+    busy.set(true);
+    const result = await send({
+      type: "commitImport",
+      preview_id: preview.preview_id,
+      options: {
+        confirm_extension_identity: confirmed() === preview.preview_id,
+        replace: state()?.account?.account_id ?? null,
+      },
+    });
+    busy.set(false);
+    if (result?.type === "accountState") {
+      dismiss();
+      tab.set("设置");
+      notice.set("请测试麦克风和拨号，再锁屏并从另一分机试呼。");
+    } else await refresh();
+  }
+  return (
+    <Sheet title="添加分机" close={cancel}>
+      <If
+        when={state()?.preview}
+        else={
+          <View style={{ gap: 12 }}>
+            <Label small>配置仅由本机处理。相机不可用时可选择文件。</Label>
+            <Button label="选择配置文件" tone="primary" disabled={busy()} action={() => pick("file")} />
+            <Button label="扫描二维码" disabled={busy()} action={() => pick("camera")} />
+            <If
+              when={phone}
+              else={
+                <View style={{ gap: 12 }}>
+                  <Button label="从图片识别二维码" disabled={busy()} action={() => pick("image")} />
+                  <Button label="接收拖入的配置" disabled={busy()} action={() => pick("drop")} />
+                </View>
+              }
+            >
+              <Button label="从系统分享导入" disabled={busy()} action={() => pick("share")} />
+            </If>
+            <Button label="打开系统设置" action={() => attempt(() => host().openSettings())} />
+          </View>
+        }
+      >
+        {(p) => (
+          <View style={{ gap: 14 }}>
+            <Label>{"服务器  " + p().preview.pbx_host}</Label>
+            <Label>{"分机  " + p().preview.extension}</Label>
+            <Label>{"显示名  " + (p().preview.account_name || "未提供")}</Label>
+            <If when={p().preview.requires_identity_confirmation}>
+              <Button
+                label={confirmed() === p().preview_id ? "已核对分机身份" : "确认这是我的分机"}
+                selected={confirmed() === p().preview_id}
+                action={() => confirmed.set(confirmed() === p().preview_id ? null : p().preview_id)}
+              />
+            </If>
+            <Button
+              label={state()?.account ? "确认替换当前分机" : "确认并注册"}
+              tone="primary"
+              disabled={
+                busy() ||
+                !!current() ||
+                (p().preview.requires_identity_confirmation && confirmed() !== p().preview_id)
+              }
+              action={commit}
+            />
+            <Button label="取消导入" disabled={busy()} action={cancel} />
+          </View>
+        )}
+      </If>
+    </Sheet>
+  );
+}

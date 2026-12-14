@@ -1,0 +1,227 @@
+import { View, Scroll, Text, signal } from "nsh";
+import {
+  current,
+  original,
+  calls,
+  orphan,
+  state,
+  theme as t,
+  collapsed,
+  keypad,
+  modal,
+  callStatus,
+  incoming,
+  send,
+  routeName,
+  host,
+  attempt,
+  phone,
+  selectedCall,
+  transferTarget,
+} from "../state/store";
+import type { AudioRoute } from "../bridge/contracts";
+import { peer } from "../state/models";
+import { Button, Label, Sheet, dismiss, row } from "./Common";
+import { Pad } from "./DialpadPanel";
+import { ConsultControls, TransferSheet } from "./TransferSheet";
+
+export function AudioSheet() {
+  async function choose(route: AudioRoute) {
+    const c = current();
+    if (!c || (await send({ type: "selectRoute", route, call_id: c.summary.call_id }))) dismiss();
+  }
+  return (
+    <Sheet title="音频路线">
+      <If when={current()}>
+        <Each
+          of={
+            (phone
+              ? ["Default", "Earpiece", "Speaker", "Bluetooth"]
+              : ["Default", "Bluetooth"]) as AudioRoute[]
+          }
+        >
+          {(r) => (
+            <Button
+              label={routeName(r())}
+              selected={state()?.route === r()}
+              action={() => choose(r())}
+            />
+          )}
+        </Each>
+      </If>
+      <Button
+        label="选择系统音频设备"
+        action={async () => {
+          const r = await attempt(() => host().chooseOutput());
+          if (r) await choose(r);
+        }}
+      />
+    </Sheet>
+  );
+}
+export function CallBar() {
+  return (
+    <If when={current()}>
+      {(c) => (
+        <View
+          role="button"
+          focusable
+          accessibilityLabel="返回通话"
+          onPress={() => collapsed.set(false)}
+          style={{ ...row, backgroundColor: "#087749", padding: 14, borderRadius: t().radius }}
+        >
+          <Text style={{ flex: 1, color: "white" }}>{peer(c()) + " · " + callStatus(c())}</Text>
+          <Text style={{ color: "white" }}>返回通话</Text>
+        </View>
+      )}
+    </If>
+  );
+}
+export function CallPanel() {
+  const holding = signal(false);
+  return (
+    <If when={current()}>
+      {(c) => {
+        const s = () => c().summary,
+          id = () => s().call_id,
+          connected = () => s().phase === "Connected",
+          active = () => connected() && s().hold === "Active";
+        const held = () => s().hold === "Held" || s().hold === "BothHeld";
+        const pending = () => s().transfer_state === "Pending" || s().transfer_state === "Completing";
+        async function toggleHold() {
+          if (holding()) return;
+          holding.set(true);
+          await send({ type: "hold", call_id: id(), held: !held() });
+          holding.set(false);
+        }
+        return (
+          <Scroll
+            style={{ flex: 1 }}
+            contentStyle={{ flexGrow: 1, padding: 18, gap: 18, alignItems: "center" }}
+          >
+            <View style={{ ...row, width: "100%", justifyContent: "space-between" }}>
+              <Label small>{"分机 " + (state()?.account?.preview.extension ?? "")}</Label>
+              <Button label="收起" action={() => collapsed.set(true)} />
+            </View>
+            <View style={{ flexGrow: 1, alignItems: "center", justifyContent: "center", gap: 10 }}>
+              <View
+                style={{
+                  width: 78,
+                  height: 78,
+                  borderRadius: 39,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: t().selected,
+                }}
+              >
+                <Text style={{ color: t().accent, fontSize: 32 }}>
+                  {c().peer_name?.slice(0, 1) || "☎"}
+                </Text>
+              </View>
+              <Label title>{peer(c())}</Label>
+              <If when={c().peer_name && c().peer_number}>
+                <Label small>{c().peer_number}</Label>
+              </If>
+              <Label>{callStatus(c())}</Label>
+              <If when={pending()}>
+                <Label>
+                  {"等待转接结果" +
+                    (transferTarget()?.id === id() ? " · " + transferTarget()?.target : "")}
+                </Label>
+              </If>
+            </View>
+            <If when={original() || orphan()?.id === id()}>
+              <ConsultControls />
+            </If>
+            <If when={!original() && calls().length > 1}>
+              <Each of={calls().filter((x) => x.summary.call_id !== id())}>
+                {(other) => (
+                  <Button
+                    label={peer(other()) + " · " + callStatus(other())}
+                    disabled={incoming(c())}
+                    action={() => selectedCall.set(other().summary.call_id)}
+                  />
+                )}
+              </Each>
+            </If>
+            <If when={connected()}>
+              <View style={row}>
+                <Button
+                  selected={s().muted}
+                  label={s().muted ? "取消静音" : "静音"}
+                  action={() => send({ type: "mute", call_id: id(), muted: !s().muted })}
+                />
+                <Button
+                  label={
+                    held()
+                      ? "恢复"
+                      : s().hold === "Holding"
+                        ? "保持中"
+                        : s().hold === "Resuming"
+                          ? "恢复中"
+                          : "保持"
+                  }
+                  disabled={
+                    holding() ||
+                    pending() ||
+                    s().transfer_state === "Consulting" ||
+                    (!active() && !held())
+                  }
+                  action={toggleHold}
+                />
+                <Button
+                  label="键盘"
+                  selected={keypad()}
+                  disabled={!active()}
+                  action={() => keypad.set(!keypad())}
+                />
+              </View>
+              <If when={keypad() && active()}>
+                <Pad press={(digit) => send({ type: "sendDtmf", call_id: id(), digit })} />
+              </If>
+              <View style={row}>
+                <Button
+                  disabled={!active()}
+                  label={"音频 · " + routeName(state()?.route ?? "Default")}
+                  action={() => modal.set("音频")}
+                />
+                <Button
+                  label="转接"
+                  disabled={!active() || pending() || calls().length !== 1}
+                  action={() => modal.set("转接")}
+                />
+              </View>
+            </If>
+            <View style={{ ...row, marginTop: 22, gap: 32 }}>
+              <If
+                when={incoming(c())}
+                else={
+                  <Button
+                    label="挂断"
+                    tone="danger"
+                    disabled={s().phase === "Ending"}
+                    action={() => send({ type: "end", call_id: id() })}
+                  />
+                }
+              >
+                <Button
+                  label="拒接"
+                  tone="danger"
+                  action={() => send({ type: "decline", call_id: id() })}
+                />
+                <Button
+                  label="接听"
+                  tone="positive"
+                  action={() => send({ type: "answer", call_id: id() })}
+                />
+              </If>
+            </View>
+            <If when={modal() === "转接"}>
+              <TransferSheet />
+            </If>
+          </Scroll>
+        );
+      }}
+    </If>
+  );
+}

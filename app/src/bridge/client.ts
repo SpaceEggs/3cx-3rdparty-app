@@ -1,0 +1,117 @@
+import type { UiCommand, UiResponse, UiEvent, UiSnapshot, EngineEvent } from "./contracts";
+
+type WithoutId<T> = T extends unknown ? Omit<T, "request_id"> : never;
+export type Command = WithoutId<UiCommand>;
+export interface Transport {
+  dispatch_ui_json(json: string): string | Promise<string>;
+  events_since(revision: number): Promise<UiEvent[]>;
+}
+
+let sequence = 0;
+const session = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+function wire(command: Command): UiCommand {
+  switch (command.type) {
+    case "listHistory":
+    case "getSnapshot":
+    case "previewDiagnostics":
+    case "exportDiagnostics":
+      return command;
+    default:
+      return { ...command, request_id: session + "-" + ++sequence };
+  }
+}
+
+export function reduceEvent(s: UiSnapshot, { revision, payload: e }: UiEvent): UiSnapshot {
+  const next = { ...s, revision };
+  switch (e.type) {
+    case "accountChanged":
+      return { ...next, account: e.account };
+    case "previewChanged":
+      return { ...next, preview: e.preview };
+    case "reachabilityChanged":
+      return { ...next, health: e.health, profile: e.profile, status: e.status };
+    case "callChanged":
+      return {
+        ...next,
+        calls: [...s.calls.filter((c) => c.summary.call_id !== e.call.summary.call_id), e.call],
+      };
+    case "callEnded":
+      return { ...next, calls: s.calls.filter((c) => c.summary.call_id !== e.call_id) };
+    case "mediaChanged":
+      return { ...next, route: e.route };
+    case "historyChanged":
+      return { ...next, missed_count: e.missed_count };
+    case "transferChanged":
+      return {
+        ...next,
+        calls: s.calls.map((c) =>
+          c.summary.call_id !== e.orig_call_id
+            ? c
+            : {
+                ...c,
+                summary: {
+                  ...c.summary,
+                  transfer_state: e.state,
+                  consult_call_id:
+                    e.state === "Consulting" || e.state === "Completing" ? e.consult_call_id : null,
+                },
+              },
+        ),
+      };
+    case "actionFailed":
+      return next;
+  }
+}
+
+export class SoftphoneBridgeClient {
+  private current?: UiSnapshot;
+  private recovery?: Promise<UiSnapshot>;
+  constructor(
+    private transport: Transport,
+    private publish: (s: UiSnapshot, e?: EngineEvent) => void = () => {},
+  ) {}
+  get revision() {
+    return this.current?.revision ?? 0;
+  }
+  async dispatch(command: Command): Promise<UiResponse> {
+    const result: UiResponse = JSON.parse(
+      await this.transport.dispatch_ui_json(JSON.stringify(wire(command))),
+    );
+    if (result.type === "snapshot" && result.snapshot.revision >= this.revision) {
+      this.current = result.snapshot;
+      this.publish(result.snapshot);
+    }
+    return result;
+  }
+  getSnapshot(): Promise<UiSnapshot> {
+    return (this.recovery ??= this.dispatch({ type: "getSnapshot" })
+      .then((r) => {
+        if (r.type !== "snapshot" || !this.current) throw Error("Snapshot unavailable");
+        return this.current;
+      })
+      .finally(() => {
+        this.recovery = undefined;
+      }));
+  }
+  async receive(event: UiEvent) {
+    if (event.revision <= this.revision) return;
+    if (!this.current || event.revision !== this.revision + 1 || event.payload.type === "accountChanged")
+      await this.getSnapshot();
+    if (event.revision <= this.revision) return;
+    if (!this.current || event.revision !== this.revision + 1) throw Error("Revision gap");
+    this.current = reduceEvent(this.current, event);
+    this.publish(this.current, event.payload);
+  }
+  async poll() {
+    if (!this.current) {
+      await this.getSnapshot();
+      return;
+    }
+    try {
+      const events = await this.transport.events_since(this.revision);
+      for (const event of events) await this.receive(event);
+    } catch {
+      await this.getSnapshot();
+    }
+  }
+}

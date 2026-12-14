@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 //! One AppTunnel or SBC connection. Never switch modes on failure.
+mod call;
 #[cfg(test)]
 mod loopback;
 mod tls;
+pub use call::{CallPlan, CallSummary};
 pub use tls::Identity;
 
 use core_account::{SecretString, StagedImport};
@@ -58,6 +60,12 @@ pub enum Event {
     UdpBlocked,
     Registering,
     Registered,
+    Calling,
+    Ringing,
+    Answered,
+    MediaAudible,
+    HangingUp,
+    CallEnded,
     Renewed,
     Deregistering,
     Offline,
@@ -138,10 +146,12 @@ pub fn probe(
         Some(config),
         identity,
         renewals,
+        None,
         stop,
         report,
         connect,
     )
+    .map(|_| ())
 }
 
 /// Use only the staged extension's tunnel configuration and the deployment identity.
@@ -152,7 +162,53 @@ pub fn probe_app_tunnel(
     stop: &AtomicBool,
     report: impl FnMut(Event),
 ) -> Result<()> {
-    run_with(account, None, identity, renewals, stop, report, connect)
+    run_with(
+        account, None, identity, renewals, None, stop, report, connect,
+    )
+    .map(|_| ())
+}
+
+/// Register via AppTunnel, place one outbound voice call over TLS RTP0, hang up, and deregister.
+pub fn probe_call_app_tunnel(
+    account: &StagedImport,
+    identity: Identity,
+    plan: &CallPlan,
+    stop: &AtomicBool,
+    report: impl FnMut(Event),
+) -> Result<CallSummary> {
+    run_with(
+        account,
+        None,
+        identity,
+        0,
+        Some(plan),
+        stop,
+        report,
+        connect,
+    )?
+    .ok_or(Error::Control)
+}
+
+/// Register via SBC reference bridge, place one outbound voice call, hang up, and deregister.
+pub fn probe_call_sbc(
+    account: &StagedImport,
+    config: SbcConfig,
+    identity: Identity,
+    plan: &CallPlan,
+    stop: &AtomicBool,
+    report: impl FnMut(Event),
+) -> Result<CallSummary> {
+    run_with(
+        account,
+        Some(config),
+        identity,
+        0,
+        Some(plan),
+        stop,
+        report,
+        connect,
+    )?
+    .ok_or(Error::Control)
 }
 
 fn connect(endpoint: (&str, u16)) -> Result<(Ipv4Addr, TcpStream, Option<UdpSocket>)> {
@@ -179,15 +235,17 @@ fn connect(endpoint: (&str, u16)) -> Result<(Ipv4Addr, TcpStream, Option<UdpSock
 }
 
 /// The stop flag requests a Contact-specific deregistration, including during renewal.
+#[allow(clippy::too_many_arguments)]
 fn run_with<C: Control, U: Datagram>(
     account: &StagedImport,
     config: Option<SbcConfig>,
     identity: Identity,
     renewals: u32,
+    call: Option<&CallPlan>,
     stop: &AtomicBool,
     mut report: impl FnMut(Event),
     open: impl FnOnce((&str, u16)) -> Result<(Ipv4Addr, C, Option<U>)>,
-) -> Result<()> {
+) -> Result<Option<CallSummary>> {
     if stop.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -214,6 +272,10 @@ fn run_with<C: Control, U: Datagram>(
     let (local, mut tcp, udp) = open(endpoint)?;
     report(Event::Connected);
     let secrets = account.secrets();
+    let call_creds = Credentials {
+        auth_id: SecretString::new(secrets.auth_id.expose_secret().into()),
+        auth_pass: SecretString::new(secrets.auth_pass.expose_secret().into()),
+    };
     let mut sip = RegistrationMachine::new(
         &domain,
         &account.preview().extension,
@@ -258,7 +320,13 @@ fn run_with<C: Control, U: Datagram>(
         .settings()
         .registration_time
         .map_or(120, |s| s.get());
-    tunnel.run(&mut sip, seconds, renewals, stop)
+    tunnel.run(
+        &mut sip,
+        seconds,
+        renewals,
+        call.map(|plan| (account, domain.as_str(), port, local, &call_creds, plan)),
+        stop,
+    )
 }
 
 struct Tunnel<'a, F, C: Control, U> {
@@ -319,6 +387,10 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
     }
     fn dispatch(&mut self, frame: Frame, sip: &mut RegistrationMachine) -> Result<Action> {
         let now = self.start.elapsed();
+        if frame.tag() == Tag::Rtp0 && self.session.phase() == Phase::Ready {
+            self.session.note_activity(now);
+            return Ok(Action::Ignored);
+        }
         if frame.tag() == Tag::Sip0 && self.session.phase() == Phase::Ready {
             self.session.note_activity(now);
             let msg = Message::from_frame(&frame)?;
@@ -354,13 +426,15 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
             self.blocked()
         }
     }
+    #[allow(clippy::type_complexity)]
     fn run(
         &mut self,
         sip: &mut RegistrationMachine,
         seconds: u32,
         mut remaining: u32,
+        mut call: Option<(&StagedImport, &str, u16, Ipv4Addr, &Credentials, &CallPlan)>,
         stop: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<Option<CallSummary>> {
         enum Stage {
             Auth,
             Activation(Duration),
@@ -371,6 +445,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
         let mut stage = Stage::Auth;
         let mut deadline = Some(LIMIT);
         let mut failure = None;
+        let mut summary = None;
         let mut buf = Zeroizing::new(vec![0; 65536]);
         let mut queue = std::collections::VecDeque::new();
         loop {
@@ -386,7 +461,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                 Stage::Register | Stage::Online
                     if stopping
                         || timeout
-                        || (remaining == 0 && matches!(stage, Stage::Online)) =>
+                        || (remaining == 0 && call.is_none() && matches!(stage, Stage::Online)) =>
                 {
                     if timeout {
                         failure = Some(Error::Timeout)
@@ -394,6 +469,16 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                     stage = Stage::Logout;
                     (self.report)(Event::Deregistering);
                     sip.deregister()?
+                }
+                Stage::Online if call.is_some() => {
+                    let (account, domain, port, local, creds, plan) = call.take().unwrap();
+                    match self.run_call(
+                        account, domain, port, local, creds, plan, stop, &mut buf, &mut queue,
+                    ) {
+                        Ok(s) => summary = Some(s),
+                        Err(e) => failure = Some(e),
+                    }
+                    continue;
                 }
                 _ if timeout => return Err(Error::Timeout),
                 Stage::Auth if self.session.phase() == Phase::Ready => {
@@ -451,7 +536,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                     (self.report)(Event::Offline);
                     self.stream.conn.send_close_notify();
                     let _ = self.stream.flush();
-                    return failure.map_or(Ok(()), Err);
+                    return failure.map_or(Ok(summary), Err);
                 }
                 Action::Reconfigure => return Err(Error::Reconfigure),
                 Action::Failed(code) => return Err(Error::Rejected(code)),

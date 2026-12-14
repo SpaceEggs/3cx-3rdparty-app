@@ -482,3 +482,31 @@ fn reject_malformed_or_repeated_plaintext_apdu() {
         assert!(session.pending_datagram().is_none());
     }
 }
+
+#[test]
+fn tunnel_rtp0_mux_and_media_control_frames() {
+    let dest = std::net::SocketAddrV4::new(Ipv4Addr::new(127, 1, 2, 3), 454);
+    let rtp = vec![0x80, 0x08, 0x00, 0x01, 0, 0, 0, 160, 1, 2, 3, 4, 0xd5];
+    let wrapped = wrap_tunnel_rtp0(dest, &rtp).unwrap();
+    assert_eq!(wrapped.tag(), Tag::Rtp0);
+    assert_eq!(wrapped.payload().len(), 4 + 8 + rtp.len());
+    let (decoded_dest, decoded_rtp) = unwrap_tunnel_rtp0(wrapped.payload()).unwrap();
+    assert_eq!(decoded_dest, dest);
+    assert_eq!(decoded_rtp, rtp.as_slice());
+
+    // Tampered declared length must fail closed.
+    let mut bad = wrapped.payload().to_vec();
+    bad[4] ^= 0x01;
+    assert!(unwrap_tunnel_rtp0(&bad).is_err());
+
+    // FWLP and MSC0 frames are accepted as control frames in Ready state.
+    let mut a = adapter();
+    let (mut s, _) = prelude(&mut a);
+    s.handshake(&mut FakeTls(0, Ok(())), sec(0)).unwrap();
+    s.control(frame(b"AUTH\0\0\0\0\0\0\0\0"), sec(1)).unwrap();
+    assert!(s
+        .control(frame(&[b'F', b'W', b'L', b'P', 0, 0, 0, 0]), sec(2))
+        .unwrap()
+        .is_none());
+    assert!(s.control(frame(b"MSC0\0\0\0\0"), sec(3)).unwrap().is_none());
+}

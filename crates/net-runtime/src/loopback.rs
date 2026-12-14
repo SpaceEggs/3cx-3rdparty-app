@@ -409,10 +409,20 @@ fn exercise(case: Case) -> (Result<(), Error>, Vec<Event>) {
     };
     #[cfg(unix)]
     let result = if let Some((client, out)) = pair {
-        crate::run_with(&account, config, id, renewals, &stop, report, |endpoint| {
-            assert_eq!(endpoint, ("127.0.0.1", port));
-            Ok((std::net::Ipv4Addr::LOCALHOST, client, Some(out)))
-        })
+        crate::run_with(
+            &account,
+            config,
+            id,
+            renewals,
+            None,
+            &stop,
+            report,
+            |endpoint| {
+                assert_eq!(endpoint, ("127.0.0.1", port));
+                Ok((std::net::Ipv4Addr::LOCALHOST, client, Some(out)))
+            },
+        )
+        .map(|_| ())
     } else {
         network(config, id, report)
     };

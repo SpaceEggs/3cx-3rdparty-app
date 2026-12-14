@@ -194,7 +194,7 @@ fn hop_is_tunnel(hop: &str) -> bool {
         .filter_map(|s| s.trim().split_once('='))
         .any(|(k, _)| k.eq_ignore_ascii_case("tnlid"))
 }
-fn matches_branch(msg: &Message, expected: &str) -> bool {
+pub(crate) fn matches_branch(msg: &Message, expected: &str) -> bool {
     let mut hops = msg.values("Via").flat_map(|v| v.split(','));
     let Some(first) = hops.next() else {
         return false;

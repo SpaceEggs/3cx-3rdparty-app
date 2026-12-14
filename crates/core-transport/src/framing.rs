@@ -27,6 +27,8 @@ pub enum Tag {
     Salt,
     Conf,
     Updt,
+    Fwlp,
+    Msc0,
     Other([u8; 4]),
 }
 
@@ -48,6 +50,8 @@ impl Tag {
                 b"SALT" => Self::Salt,
                 b"CONF" => Self::Conf,
                 b"UPDT" => Self::Updt,
+                b"FWLP" => Self::Fwlp,
+                b"MSC0" => Self::Msc0,
                 bytes if bytes.iter().all(u8::is_ascii_graphic) => Self::Other(*bytes),
                 _ => return Err(FrameError::InvalidTag),
             },

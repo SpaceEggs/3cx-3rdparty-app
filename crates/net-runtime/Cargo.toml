@@ -5,9 +5,13 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+audio-engine = { path = "../audio-engine" }
 core-account = { path = "../core-account" }
+core-media = { path = "../core-media" }
+core-model = { path = "../core-model" }
 core-transport = { path = "../core-transport" }
 core-sip = { path = "../core-sip" }
+getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 sha2 = "0.11"
 subtle = "2"

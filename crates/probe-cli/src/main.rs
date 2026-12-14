@@ -4,7 +4,9 @@ use core_transport::{
     adapter::{AppTunnelAdapter, Policy},
     sbc::{AppTunnelConfig, SbcConfig, DEFAULT_TUNNEL_PORT},
 };
-use net_runtime::{probe, probe_app_tunnel, Identity};
+use net_runtime::{
+    probe, probe_app_tunnel, probe_call_app_tunnel, probe_call_sbc, CallPlan, Identity,
+};
 use std::{
     env,
     fs::File,
@@ -14,12 +16,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
 const USAGE: &str = concat!(
     "3cx-probe ACCOUNT [[--sbc CONFIG] --ca SERVER_CA --chain CLIENT_CHAIN ",
-    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N]]"
+    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N] [--dial TARGET [--duration SECS] [--dtmf DIGITS]]]"
 );
 fn read(path: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -46,7 +49,15 @@ fn run() -> Result<ExitCode, &'static str> {
         let [k, v] = pair else { return Err(USAGE) };
         if !matches!(
             k.as_str(),
-            "--sbc" | "--ca" | "--chain" | "--key" | "--pin-file" | "--renewals"
+            "--sbc"
+                | "--ca"
+                | "--chain"
+                | "--key"
+                | "--pin-file"
+                | "--renewals"
+                | "--dial"
+                | "--duration"
+                | "--dtmf"
         ) || flags.insert(k.as_str(), v.as_str()).is_some()
         {
             return Err(USAGE);
@@ -97,7 +108,46 @@ fn run() -> Result<ExitCode, &'static str> {
     let signal = stop.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed)).map_err(|_| "signal")?;
     let report = |event| println!("event={event:?}");
-    let result = if let Some(config) = config {
+    let call_plan = flags
+        .get("--dial")
+        .map(|target| -> Result<CallPlan, &'static str> {
+            let secs = flags
+                .get("--duration")
+                .unwrap_or(&"3")
+                .parse::<u64>()
+                .ok()
+                .filter(|s| (1..=60).contains(s))
+                .ok_or(USAGE)?;
+            Ok(CallPlan {
+                target: (*target).to_owned(),
+                duration: Duration::from_secs(secs),
+                dtmf: flags.get("--dtmf").map(|d| (*d).to_owned()),
+            })
+        })
+        .transpose()?;
+
+    let result = if let Some(plan) = call_plan {
+        let outcome = if let Some(config) = config {
+            println!("mode=sbc extra_sbc=true call=true");
+            probe_call_sbc(&account, config, identity, &plan, &stop, report)
+        } else {
+            println!("mode=app_tunnel extra_sbc=false independent=verified call=true");
+            probe_call_app_tunnel(&account, identity, &plan, &stop, report)
+        };
+        outcome.map(|summary| {
+            println!(
+                "call_summary codec={:?} tx_packets={} rx_packets={} rx_lost={} rx_jitter_ms={} rx_audible_frames={} rx_status={:?} dtmf_sent={}",
+                summary.codec,
+                summary.tx_packets,
+                summary.rx_packets,
+                summary.rx_lost,
+                summary.rx_jitter_ms,
+                summary.rx_audible_frames,
+                summary.rx_status,
+                summary.dtmf_sent,
+            );
+        })
+    } else if let Some(config) = config {
         println!("mode=sbc extra_sbc=true");
         probe(&account, config, identity, renewals, &stop, report)
     } else {

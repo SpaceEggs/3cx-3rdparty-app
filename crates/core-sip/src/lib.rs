@@ -181,6 +181,9 @@ impl Message {
     pub fn event(&self) -> Option<&str> {
         self.get("Event")?.split(';').next()
     }
+    pub fn matches_via_branch(&self, expected: &str) -> bool {
+        registration::matches_branch(self, expected)
+    }
     pub fn body(&self) -> &[u8] {
         &self.body
     }

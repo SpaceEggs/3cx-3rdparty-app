@@ -366,6 +366,33 @@ pub fn unwrap_sip(frame: &Frame) -> Result<&[u8], FrameError> {
         .ok_or(FrameError::WrongTag)
 }
 
+/// 3CX tunnel RTP0 payload layout (verified on 3CX V20 ClientTunnel):
+/// `"RTP0"` + `u16 LE (8 + rtp.len())` + `u16 BE dest_port` + `[u8; 4] dest_ipv4` + raw RTP v2 bytes.
+pub fn wrap_tunnel_rtp0(dest: std::net::SocketAddrV4, rtp: &[u8]) -> Result<Frame, FrameError> {
+    let body_len =
+        u16::try_from(8usize.saturating_add(rtp.len())).map_err(|_| FrameError::TooLarge)?;
+    let mut body = Vec::with_capacity(usize::from(body_len));
+    body.extend_from_slice(&body_len.to_le_bytes());
+    body.extend_from_slice(&dest.port().to_be_bytes());
+    body.extend_from_slice(&dest.ip().octets());
+    body.extend_from_slice(rtp);
+    Frame::from_parts(b"RTP0", &body)
+}
+
+pub fn unwrap_tunnel_rtp0(payload: &[u8]) -> Result<(std::net::SocketAddrV4, &[u8]), FrameError> {
+    let body = payload.strip_prefix(b"RTP0").ok_or(FrameError::WrongTag)?;
+    if body.len() < 8 {
+        return Err(FrameError::InvalidTag);
+    }
+    let declared = u16::from_le_bytes([body[0], body[1]]) as usize;
+    if declared != body.len() {
+        return Err(FrameError::InvalidTag);
+    }
+    let port = u16::from_be_bytes([body[2], body[3]]);
+    let ip = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
+    Ok((std::net::SocketAddrV4::new(ip, port), &body[8..]))
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Phase {
     AwaitLapk,
@@ -531,7 +558,7 @@ impl<'a> Session<'a> {
             Tag::Lapk if frame.payload().len() == 4 => {}
             Tag::Ping if frame.payload().len() == 4 => return Ok(Some(fixed(b"PONG"))),
             Tag::Apdu => self.accept_challenge(frame)?,
-            Tag::Conf | Tag::Updt => {}
+            Tag::Conf | Tag::Updt | Tag::Fwlp | Tag::Msc0 => {}
             _ => return self.stop(Error::UnexpectedMessage),
         }
         Ok(None)

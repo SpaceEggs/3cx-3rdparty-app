@@ -262,8 +262,8 @@ mount(() => {
     if (!next || !c) return;
     ringingId = next;
     if (!bannerWin) {
-      const width = 440;
-      const height = 92;
+      const width = 412;
+      const height = 86;
       const vb = untracked(() => displays()[0]?.visibleBounds);
       const defaultPosition = vb
         ? {

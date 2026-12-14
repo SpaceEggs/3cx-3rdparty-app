@@ -1,7 +1,77 @@
-import { signal, View, Text, Scroll, type JSX, windowSize } from "nsh";
+import { signal, View, Text, Image, Scroll, type JSX, windowSize } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { theme as t, modal, notice } from "../state/store";
 export const row = { flexDirection: "row", alignItems: "center", gap: 10 } as const;
+
+const svgIcon = (body: string) =>
+  `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`,
+  )}`;
+
+export const CALL_ICONS = {
+  mic: svgIcon(
+    '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>',
+  ),
+  micOff: svgIcon(
+    '<line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>',
+  ),
+  pause: svgIcon('<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'),
+  play: svgIcon('<polygon points="6 4 20 12 6 20 6 4"/>'),
+  grid: svgIcon(
+    '<circle cx="6" cy="6" r="1.5" fill="#000000"/><circle cx="12" cy="6" r="1.5" fill="#000000"/><circle cx="18" cy="6" r="1.5" fill="#000000"/><circle cx="6" cy="12" r="1.5" fill="#000000"/><circle cx="12" cy="12" r="1.5" fill="#000000"/><circle cx="18" cy="12" r="1.5" fill="#000000"/><circle cx="6" cy="18" r="1.5" fill="#000000"/><circle cx="12" cy="18" r="1.5" fill="#000000"/><circle cx="18" cy="18" r="1.5" fill="#000000"/>',
+  ),
+  volume: svgIcon(
+    '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  ),
+  transfer: svgIcon(
+    '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+  ),
+  phone: svgIcon(
+    '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
+  ),
+  phoneOff: svgIcon(
+    '<path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="23" y1="1" x2="1" y2="23"/>',
+  ),
+} as const;
+
+export function CallPrimaryPill(p: {
+  icon: keyof typeof CALL_ICONS;
+  label: string;
+  tone: "positive" | "danger";
+  disabled?: boolean;
+  wide?: boolean;
+  action: () => void;
+}) {
+  return (
+    <View
+      role="button"
+      accessibilityLabel={p.label}
+      accessibilityState={{ disabled: p.disabled }}
+      disabled={p.disabled}
+      focusable={!p.disabled}
+      onPress={() => {
+        if (!p.disabled) p.action();
+      }}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 8,
+        minWidth: p.wide ? 192 : 140,
+        height: 52,
+        paddingHorizontal: 22,
+        borderRadius: 26,
+        backgroundColor: p.tone === "danger" ? "#ca3044" : "#09864b",
+        opacity: p.disabled ? 0.46 : 1,
+      }}
+      activeStyle={{ opacity: 0.72 }}
+      focusVisibleStyle={{ borderWidth: 2, borderColor: t().accent }}
+    >
+      <Image src={CALL_ICONS[p.icon]} style={{ width: 20, height: 20, tintColor: "#ffffff" }} />
+      <Text style={{ color: "white", fontSize: 16, fontWeight: "600" }}>{p.label}</Text>
+    </View>
+  );
+}
 export function Label(p: { children: JSX.Element; small?: boolean; title?: boolean; danger?: boolean }) {
   return (
     <Text

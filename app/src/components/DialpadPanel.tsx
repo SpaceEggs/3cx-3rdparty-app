@@ -1,7 +1,7 @@
 import { View, Text, Scroll, windowSize } from "nsh";
 import { theme as t, number, ready, dial, dialing } from "../state/store";
 import { dialModel } from "../state/models";
-import { Field, Button, Label, row } from "./Common";
+import { Field, Button, CallPrimaryPill, Label, row } from "./Common";
 import type { Digit } from "../bridge/contracts";
 
 export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
@@ -67,9 +67,10 @@ export function DialpadPanel() {
         </If>
       </View>
       <Pad press={(key) => number.update((n) => n + key)} plus={() => number.update((n) => n + "+")} />
-      <View style={row}>
+      <View style={{ ...row, gap: 14 }}>
         <Button label="清空" disabled={!number()} action={() => number.set("")} />
-        <Button
+        <CallPrimaryPill
+          icon="phone"
           label="拨打"
           tone="positive"
           disabled={dialing() || !ready() || !model().target}

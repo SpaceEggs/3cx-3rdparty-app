@@ -1,18 +1,20 @@
 #![forbid(unsafe_code)]
-//! One SBC reference connection. No automatic reconnect or application-tunnel fallback.
+//! One AppTunnel or SBC connection. Never switch modes on failure.
+#[cfg(test)]
+mod loopback;
 mod tls;
 pub use tls::Identity;
 
 use core_account::{SecretString, StagedImport};
 use core_sip::{Credentials, Message, RegistrationEvent as Action, RegistrationMachine};
 use core_transport::{
-    adapter::SbcReferenceAdapter,
+    adapter::{AppTunnelAdapter, SbcReferenceAdapter},
     framing::{Frame, FrameDecoder, Tag},
-    sbc::{self, Phase, SbcConfig, Session, DEFAULT_BUILD},
+    sbc::{self, AppTunnelConfig, Phase, SbcConfig, Session, DEFAULT_BUILD},
 };
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -68,68 +70,164 @@ fn send(stream: &mut impl Write, frame: Frame) -> Result<()> {
     Ok(())
 }
 
-fn prelude(session: &mut Session<'_>, socket: &mut TcpStream, frames: [Frame; 2]) -> Result<()> {
+trait Control: Read + Write {
+    fn timeout(&self, limit: Duration) -> io::Result<()>;
+}
+impl Control for TcpStream {
+    fn timeout(&self, limit: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(limit))
+    }
+}
+trait Datagram {
+    fn send(&self, data: &[u8]) -> io::Result<usize>;
+    fn recv(&self, data: &mut [u8]) -> io::Result<usize>;
+}
+impl Datagram for UdpSocket {
+    fn send(&self, data: &[u8]) -> io::Result<usize> {
+        UdpSocket::send(self, data)
+    }
+    fn recv(&self, data: &mut [u8]) -> io::Result<usize> {
+        UdpSocket::recv(self, data)
+    }
+}
+fn prelude(session: &mut Session<'_>, socket: &mut impl Control, frames: [Frame; 2]) -> Result<()> {
     for frame in frames {
         send(socket, frame)?
     }
     // Never consume bytes from the next protocol when switching to TLS.
-    let mut decoder = FrameDecoder::new(5);
-    for size in [8, 9] {
-        let mut buf = [0; 9];
-        socket.read_exact(&mut buf[..size])?;
-        let frame = decoder
-            .feed(&buf[..size])
-            .ok()
-            .and_then(|mut v| v.pop())
-            .ok_or(Error::Prelude)?;
-        session.prelude(&frame).map_err(|_| Error::Prelude)?;
-    }
-    Ok(())
+    read_prelude(session, socket)
 }
 
-/// The stop flag requests a Contact-specific deregistration, including during renewal.
+fn read_prelude(session: &mut Session<'_>, socket: &mut impl Read) -> Result<()> {
+    let mut payload = Zeroizing::new([0; 512]);
+    for _ in 0..4 {
+        let mut header = [0; 4];
+        socket.read_exact(&mut header).map_err(|_| Error::Prelude)?;
+        let len = u16::from_le_bytes([header[0], header[1]]);
+        let inv = u16::from_le_bytes([header[2], header[3]]);
+        if len ^ inv != u16::MAX || !(4..=512).contains(&len) {
+            return Err(Error::Prelude);
+        }
+        let buf = &mut payload[..usize::from(len)];
+        socket.read_exact(buf).map_err(|_| Error::Prelude)?;
+        let frame = Frame::encode(buf).map_err(|_| Error::Prelude)?;
+        session.prelude(&frame).map_err(|_| Error::Prelude)?;
+        if session.phase() == Phase::Tls {
+            return Ok(());
+        }
+    }
+    Err(Error::Prelude)
+}
+
+enum Adapter {
+    App(AppTunnelAdapter),
+    Sbc(SbcReferenceAdapter),
+}
+
+/// Probe an independently provisioned SBC reference bridge.
 pub fn probe(
     account: &StagedImport,
     config: SbcConfig,
     identity: Identity,
     renewals: u32,
     stop: &AtomicBool,
-    mut report: impl FnMut(Event),
+    report: impl FnMut(Event),
 ) -> Result<()> {
-    if stop.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
-    let domain = config.pbx_sip_ip.clone();
-    let port = config.local_sip_port;
-    let mut adapter = SbcReferenceAdapter::new(config);
-    let peer = adapter
-        .endpoint()
+    run_with(
+        account,
+        Some(config),
+        identity,
+        renewals,
+        stop,
+        report,
+        connect,
+    )
+}
+
+/// Use only the staged extension's tunnel configuration and the deployment identity.
+pub fn probe_app_tunnel(
+    account: &StagedImport,
+    identity: Identity,
+    renewals: u32,
+    stop: &AtomicBool,
+    report: impl FnMut(Event),
+) -> Result<()> {
+    run_with(account, None, identity, renewals, stop, report, connect)
+}
+
+fn connect(endpoint: (&str, u16)) -> Result<(Ipv4Addr, TcpStream, Option<UdpSocket>)> {
+    let peer = endpoint
         .to_socket_addrs()
         .map_err(|_| Error::Endpoint)?
         .find(SocketAddr::is_ipv4)
         .ok_or(Error::Endpoint)?;
-    let mut tcp = TcpStream::connect_timeout(&peer, LIMIT).map_err(|_| Error::Connect)?;
-    report(Event::Connected);
+    let tcp = TcpStream::connect_timeout(&peer, LIMIT).map_err(|_| Error::Connect)?;
     tcp.set_read_timeout(Some(LIMIT))?;
     tcp.set_write_timeout(Some(Duration::from_secs(3)))?;
     tcp.set_nodelay(true)?;
     let SocketAddr::V4(local) = tcp.local_addr()? else {
         return Err(Error::Endpoint);
     };
+    let udp = UdpSocket::bind((*local.ip(), 0))
+        .and_then(|u| {
+            u.connect(peer)?;
+            u.set_nonblocking(true)?;
+            Ok(u)
+        })
+        .ok();
+    Ok((*local.ip(), tcp, udp))
+}
+
+/// The stop flag requests a Contact-specific deregistration, including during renewal.
+fn run_with<C: Control, U: Datagram>(
+    account: &StagedImport,
+    config: Option<SbcConfig>,
+    identity: Identity,
+    renewals: u32,
+    stop: &AtomicBool,
+    mut report: impl FnMut(Event),
+    open: impl FnOnce((&str, u16)) -> Result<(Ipv4Addr, C, Option<U>)>,
+) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    let (domain, port, mut adapter) = match config {
+        Some(c) => (
+            c.pbx_sip_ip.clone(),
+            c.local_sip_port,
+            Adapter::Sbc(SbcReferenceAdapter::new(c)),
+        ),
+        None => {
+            let c = AppTunnelConfig::try_from(account).map_err(|_| Error::Reconfigure)?;
+            (
+                c.pbx_sip_ip.clone(),
+                c.pbx_sip_port,
+                Adapter::App(AppTunnelAdapter::new(c)),
+            )
+        }
+    };
+    let endpoint = match &adapter {
+        Adapter::Sbc(a) => a.endpoint(),
+        Adapter::App(a) => a.endpoint(),
+    };
+    let host = endpoint.0.to_owned();
+    let (local, mut tcp, udp) = open(endpoint)?;
+    report(Event::Connected);
     let secrets = account.secrets();
     let mut sip = RegistrationMachine::new(
         &domain,
         &account.preview().extension,
-        SocketAddr::new((*local.ip()).into(), port),
+        SocketAddr::new(local.into(), port),
         Credentials {
             auth_id: SecretString::new(secrets.auth_id.expose_secret().into()),
             auth_pass: SecretString::new(secrets.auth_pass.expose_secret().into()),
         },
     )?;
-    let host = adapter.endpoint().0.to_owned();
-    let (mut session, frames) = adapter
-        .start(*local.ip(), DEFAULT_BUILD)
-        .map_err(|_| Error::Prelude)?;
+    let (mut session, frames) = match &mut adapter {
+        Adapter::App(a) => a.start(local),
+        Adapter::Sbc(a) => a.start(local, DEFAULT_BUILD),
+    }
+    .map_err(|_| Error::Prelude)?;
     prelude(&mut session, &mut tcp, frames).map_err(|_| Error::Prelude)?;
     report(Event::PreludeAccepted);
     let mut tls = identity.connect(&host, tcp)?;
@@ -140,20 +238,8 @@ pub fn probe(
             _ => Error::Tls,
         })?;
     report(Event::TlsVerified);
-    let mut stream = tls.stream;
-    stream
-        .sock
-        .set_read_timeout(Some(Duration::from_millis(50)))?;
-    for frame in frames {
-        send(&mut stream, frame)?
-    }
-    let udp = UdpSocket::bind((*local.ip(), 0))
-        .and_then(|u| {
-            u.connect(peer)?;
-            u.set_nonblocking(true)?;
-            Ok(u)
-        })
-        .ok();
+    let stream = tls.stream;
+    stream.sock.timeout(Duration::from_millis(50))?;
     let mut tunnel = Tunnel {
         session,
         stream,
@@ -164,6 +250,10 @@ pub fn probe(
         start: Instant::now(),
         report,
     };
+    tunnel.send_pending();
+    for frame in frames {
+        tunnel.write(frame)?
+    }
     let seconds = account
         .settings()
         .registration_time
@@ -171,17 +261,17 @@ pub fn probe(
     tunnel.run(&mut sip, seconds, renewals, stop)
 }
 
-struct Tunnel<'a, F> {
+struct Tunnel<'a, F, C: Control, U> {
     session: Session<'a>,
-    stream: tls::Stream,
-    udp: Option<UdpSocket>,
+    stream: tls::Stream<C>,
+    udp: Option<U>,
     challenge_until: Option<Duration>,
     udp_blocked: bool,
     decoder: FrameDecoder,
     start: Instant,
     report: F,
 }
-impl<F: FnMut(Event)> Tunnel<'_, F> {
+impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
     fn write(&mut self, frame: Frame) -> Result<()> {
         send(&mut self.stream, frame)?;
         self.session.note_activity(self.start.elapsed());
@@ -246,18 +336,23 @@ impl<F: FnMut(Event)> Tunnel<'_, F> {
             self.write(reply)?
         }
         if challenge {
-            let bytes = self.session.pending_datagram().ok_or(Error::Control)?;
-            if self
-                .udp
-                .as_ref()
-                .is_some_and(|s| s.send(bytes).ok() == Some(bytes.len()))
-            {
-                self.challenge_until = Some(now + Duration::from_secs(3));
-            } else {
-                self.blocked()
-            }
+            self.send_pending();
         }
         Ok(Action::Ignored)
+    }
+    fn send_pending(&mut self) {
+        let Some(bytes) = self.session.pending_datagram() else {
+            return;
+        };
+        if self
+            .udp
+            .as_ref()
+            .is_some_and(|s| s.send(bytes).ok() == Some(bytes.len()))
+        {
+            self.challenge_until = Some(self.start.elapsed() + Duration::from_secs(3));
+        } else {
+            self.blocked()
+        }
     }
     fn run(
         &mut self,

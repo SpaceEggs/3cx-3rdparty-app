@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
-use core_account::parse_3cxconfig;
+use core_account::parse_with_tunnel_default;
 use core_transport::{
     adapter::{AppTunnelAdapter, Policy},
-    sbc::SbcConfig,
+    sbc::{AppTunnelConfig, SbcConfig, DEFAULT_TUNNEL_PORT},
 };
-use net_runtime::{probe, Identity};
+use net_runtime::{probe, probe_app_tunnel, Identity};
 use std::{
     env,
     fs::File,
@@ -17,7 +17,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const USAGE:&str="3cx-probe ACCOUNT [--sbc CONFIG --ca SERVER_CA --chain CLIENT_CHAIN --key CLIENT_KEY --pin-file SHA256_FILE [--renewals N]]";
+const USAGE: &str = concat!(
+    "3cx-probe ACCOUNT [[--sbc CONFIG] --ca SERVER_CA --chain CLIENT_CHAIN ",
+    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N]]"
+);
 fn read(path: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let mut bytes = Zeroizing::new(Vec::new());
     File::open(path)
@@ -49,11 +52,17 @@ fn run() -> Result<ExitCode, &'static str> {
             return Err(USAGE);
         }
     }
-    let account = parse_3cxconfig(read(path)?.as_slice()).map_err(|_| "account")?;
+    let default = if flags.contains_key("--sbc") {
+        None
+    } else {
+        std::num::NonZeroU16::new(DEFAULT_TUNNEL_PORT)
+    };
+    let account = parse_with_tunnel_default(&read(path)?, default).map_err(|_| "account")?;
     if flags.is_empty() {
-        AppTunnelAdapter::check(Policy::Research).map_err(|_| "policy")?;
-        println!("extra_sbc=false independent=unverified bridge_id=unavailable network=false");
-        return Ok(ExitCode::from(2));
+        AppTunnelAdapter::check(Policy::Release).map_err(|_| "policy")?;
+        let configured = AppTunnelConfig::try_from(&account).is_ok();
+        println!("mode=app_tunnel extra_sbc=false independent=verified configured={configured} network=false");
+        return Ok(ExitCode::SUCCESS);
     }
     let get = |key: &str| flags.get(key).copied().ok_or(USAGE);
     let renewals = flags
@@ -61,9 +70,13 @@ fn run() -> Result<ExitCode, &'static str> {
         .unwrap_or(&"2")
         .parse::<u32>()
         .map_err(|_| USAGE)?;
-    let sbc = read(get("--sbc")?)?;
-    let config =
-        SbcConfig::parse(std::str::from_utf8(&sbc).map_err(|_| "sbc")?).map_err(|_| "sbc")?;
+    let config = flags
+        .get("--sbc")
+        .map(|path| {
+            let sbc = read(path)?;
+            SbcConfig::parse(std::str::from_utf8(&sbc).map_err(|_| "sbc")?).map_err(|_| "sbc")
+        })
+        .transpose()?;
     let raw = read(get("--pin-file")?)?;
     let hex = std::str::from_utf8(&raw).map_err(|_| "pin")?.trim();
     if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -83,10 +96,15 @@ fn run() -> Result<ExitCode, &'static str> {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed)).map_err(|_| "signal")?;
-    println!("extra_sbc=true independent=unverified");
-    match probe(&account, config, identity, renewals, &stop, |event| {
-        println!("event={event:?}")
-    }) {
+    let report = |event| println!("event={event:?}");
+    let result = if let Some(config) = config {
+        println!("mode=sbc extra_sbc=true");
+        probe(&account, config, identity, renewals, &stop, report)
+    } else {
+        println!("mode=app_tunnel extra_sbc=false independent=verified");
+        probe_app_tunnel(&account, identity, renewals, &stop, report)
+    };
+    match result {
         Ok(()) if stop.load(Ordering::Relaxed) => Ok(ExitCode::from(130)),
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(e) => {

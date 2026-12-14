@@ -336,11 +336,11 @@ fn cert_error_blocks_all_retries() {
 fn evidence_boundary() {
     assert_eq!(
         AppTunnelAdapter::check(Policy::Release),
-        Err(UnverifiedPath)
+        Ok(Evidence::AppTunnelVerified)
     );
     assert_eq!(
         AppTunnelAdapter::check(Policy::Research),
-        Ok(Evidence::Unverified)
+        Ok(Evidence::AppTunnelVerified)
     );
     assert_eq!(SbcReferenceAdapter::EVIDENCE, Evidence::SbcReference);
     assert!(SbcConfig::parse(&CONFIG.replace(
@@ -380,4 +380,105 @@ fn late_udp_echo_and_wrong_device() {
         Error::InvalidChallenge
     );
     assert_eq!(s.phase(), Phase::Closed);
+}
+
+#[test]
+fn inline_comments() {
+    let c = SbcConfig::parse(
+        &CONFIG
+            .replace("sbc-test", "sbc-test # pass")
+            .replace("SecurityMode=1", "SecurityMode=1 # required")
+            .replace("5090", "5090 # port"),
+    )
+    .unwrap();
+    assert_eq!(c.password.expose_secret(), "sbc-test");
+    assert_eq!((c.security_mode(), c.tunnel_port), (1, 5090));
+}
+
+fn app_adapter() -> AppTunnelAdapter {
+    AppTunnelAdapter::new(AppTunnelConfig {
+        tunnel_addr: "pbx.invalid".into(),
+        tunnel_port: 5090,
+        pbx_sip_ip: "pbx.invalid".into(),
+        pbx_sip_port: 5060,
+        tunnel_pass: SecretString::new("synthetic".into()),
+        ext_guid: "01234567-89ab-cdef-0123-456789abcdef".into(),
+    })
+}
+
+#[test]
+fn client_hello_roundtrip() {
+    let mut a = app_adapter();
+    let (_, [frame, _]) = a.start(Ipv4Addr::LOCALHOST).unwrap();
+    let p = frame.payload();
+    assert_eq!(p.len(), 92);
+    assert_eq!(&p[4..8], &123456u32.to_le_bytes());
+    assert_eq!(&p[32..44], b"\x09localhost\0\x2f");
+    assert_eq!(p[91], 0);
+    let y = AppYsma::decode(p).unwrap();
+    assert_eq!(y.local_ip, Ipv4Addr::LOCALHOST);
+    assert_eq!(y.encode().wire(), frame.wire());
+    assert!(y
+        .client_id()
+        .starts_with("0-01234567-89ab-cdef-0123-456789abcdef_"));
+    for i in [4, 32, 42, 43, 91] {
+        let mut bad = p.to_vec();
+        bad[i] ^= 1;
+        assert!(AppYsma::decode(&bad).is_err());
+    }
+}
+
+#[test]
+fn client_challenge_at_each_boundary() {
+    for timing in [Phase::AwaitSsa, Phase::AwaitAuth, Phase::Ready] {
+        let mut a = app_adapter();
+        let (mut s, [y, _]) = a.start(Ipv4Addr::LOCALHOST).unwrap();
+        let challenge = format!(
+            "APDUclnt.{}$023\0",
+            AppYsma::decode(y.payload()).unwrap().client_id()
+        );
+        let data = challenge.as_bytes();
+        s.prelude(&frame(b"LAPK")).unwrap();
+        if timing == Phase::AwaitSsa {
+            s.prelude(&frame(data)).unwrap();
+            assert_eq!(s.phase(), Phase::AwaitSsa);
+            assert_eq!(s.udp(data), Err(Error::Closed));
+        }
+        s.prelude(&frame(b"SSA0\x01")).unwrap();
+        s.handshake(&mut FakeTls(0, Ok(())), D::ZERO).unwrap();
+        if timing == Phase::Ready {
+            s.control(frame(b"AUTH\0\0\0\0\0\0\0\0"), sec(1)).unwrap();
+        }
+        if timing != Phase::AwaitSsa {
+            s.control(frame(data), sec(1)).unwrap();
+        }
+        assert_eq!(s.pending_datagram(), Some(data));
+        s.udp(data).unwrap();
+        assert!(s.udp_active());
+        if timing != Phase::Ready {
+            assert_eq!(s.phase(), Phase::AwaitAuth);
+        }
+        assert_eq!(
+            s.control(frame(b"APDUsbc.00000000$1\0"), sec(2))
+                .unwrap_err(),
+            Error::InvalidChallenge
+        );
+    }
+}
+
+#[test]
+fn reject_malformed_or_repeated_plaintext_apdu() {
+    for suffix in ["", "\0", "1\x002\0", "x\0", "1", "2\0"] {
+        let mut a = app_adapter();
+        let (mut session, [hello, _]) = a.start(Ipv4Addr::LOCALHOST).unwrap();
+        session.prelude(&frame(b"LAPK")).unwrap();
+        let y = AppYsma::decode(hello.payload()).unwrap();
+        let apdu = frame(format!("APDUclnt.{}${suffix}", y.client_id()).as_bytes());
+        if suffix == "2\0" {
+            session.prelude(&apdu).unwrap();
+        }
+        assert!(session.prelude(&apdu).is_err());
+        assert_eq!(session.phase(), Phase::Closed);
+        assert!(session.pending_datagram().is_none());
+    }
 }

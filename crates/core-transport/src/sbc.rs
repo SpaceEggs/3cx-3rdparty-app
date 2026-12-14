@@ -1,10 +1,10 @@
-//! SBC reference protocol. The caller owns TCP, verified TLS and connected UDP sockets.
+//! AppTunnel and SBC reference protocol. The caller owns TCP, verified TLS and connected UDP sockets.
 use crate::{
     framing::{Frame, FrameError, Tag},
     md5,
     tables::*,
 };
-use core_account::SecretString;
+use core_account::{SecretString, StagedImport};
 use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 use url::Url;
 
@@ -22,6 +22,58 @@ pub enum Error {
     InvalidChallenge,
     EchoMismatch,
     Closed,
+}
+
+pub const APP_TUNNEL_BRIDGE_ID: u32 = 123456;
+pub const DEFAULT_TUNNEL_PORT: u16 = 5090;
+
+pub struct AppTunnelConfig {
+    pub tunnel_addr: String,
+    pub tunnel_port: u16,
+    pub pbx_sip_ip: String,
+    pub pbx_sip_port: u16,
+    pub tunnel_pass: SecretString,
+    pub ext_guid: String,
+}
+impl std::fmt::Debug for AppTunnelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppTunnelConfig([REDACTED])")
+    }
+}
+impl TryFrom<&StagedImport> for AppTunnelConfig {
+    type Error = Error;
+    fn try_from(account: &StagedImport) -> Result<Self, Error> {
+        let settings = account.settings();
+        let host = settings
+            .public_addr
+            .as_ref()
+            .or(settings.local_addr.as_ref())
+            .ok_or(Error::Missing("PBX address"))?;
+        let pass = account
+            .secrets()
+            .tunnel_pass
+            .as_ref()
+            .ok_or(Error::Missing("TunnelPass"))?;
+        let guid = account.ext_guid().ok_or(Error::Missing("EXTGUID"))?;
+        if !valid_guid(guid) {
+            return Err(Error::Invalid("EXTGUID"));
+        }
+        Ok(Self {
+            tunnel_addr: host.clone(),
+            tunnel_port: settings
+                .tunnel_port
+                .map_or(DEFAULT_TUNNEL_PORT, |p| p.get()),
+            pbx_sip_ip: host.clone(),
+            pbx_sip_port: settings.sip_port.get(),
+            tunnel_pass: SecretString::new(pass.expose_secret().into()),
+            ext_guid: guid.into(),
+        })
+    }
+}
+fn valid_guid(guid: &str) -> bool {
+    !guid.is_empty()
+        && guid.len() <= 244
+        && guid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 pub struct SbcConfig {
@@ -78,12 +130,13 @@ impl SbcConfig {
                 }
                 continue;
             }
-            let (key, value) = line.split_once('=').ok_or(Error::InvalidConfig)?;
+            let (key, raw_value) = line.split_once('=').ok_or(Error::InvalidConfig)?;
             let key = key.trim();
             if !in_bridge && !matches!(key, "LocalSipPort" | "ProvLink") {
                 continue;
             }
-            if fields.insert(key, value.trim()).is_some() {
+            let value = raw_value.split('#').next().unwrap_or(raw_value).trim();
+            if fields.insert(key, value).is_some() {
                 return Err(Error::InvalidConfig);
             }
         }
@@ -165,6 +218,82 @@ fn random_field(rand1: u32, rand2: u32, arg: u32) -> [u8; 8] {
 }
 
 pub const DEFAULT_BUILD: [u8; 8] = [0x64, 0, 0, 0x94, 0, 0, 0, 0];
+pub struct AppYsma {
+    pub random: [u8; 8],
+    pub device_id: u32,
+    pub local_ip: Ipv4Addr,
+    client_id: String,
+}
+impl AppYsma {
+    pub fn fresh(config: &AppTunnelConfig, local_ip: Ipv4Addr) -> Result<Self, Error> {
+        if !valid_guid(&config.ext_guid) {
+            return Err(Error::Invalid("EXTGUID"));
+        }
+        if config.tunnel_pass.expose_secret().is_empty() {
+            return Err(Error::Missing("TunnelPass"));
+        }
+        let mut seed = [0; 16];
+        getrandom::fill(&mut seed).map_err(|_| Error::RandomUnavailable)?;
+        Ok(Self {
+            device_id: word(&seed[..4]),
+            random: random_field(
+                word(&seed[4..8]),
+                word(&seed[8..12]),
+                ysma_arg(&config.tunnel_pass),
+            ),
+            local_ip,
+            client_id: format!(
+                "0-{}_{:08}",
+                config.ext_guid,
+                word(&seed[12..]) % 100_000_000
+            ),
+        })
+    }
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+    pub fn encode(&self) -> Frame {
+        let mut p = zeroize::Zeroizing::new(Vec::with_capacity(45 + self.client_id.len()));
+        p.extend_from_slice(b"YSMA");
+        p.extend(APP_TUNNEL_BRIDGE_ID.to_le_bytes());
+        p.extend(self.random);
+        p.extend(self.device_id.to_le_bytes());
+        p.extend(self.local_ip.octets());
+        p.extend(DEFAULT_BUILD);
+        p.extend_from_slice(b"\x09localhost\0");
+        p.push(self.client_id.len() as u8);
+        p.extend_from_slice(self.client_id.as_bytes());
+        p.push(0);
+        Frame::encode(&p).expect("bounded ClientTunnel YSMA")
+    }
+    pub fn decode(p: &[u8]) -> Result<Self, Error> {
+        if p.len() < 45
+            || &p[..4] != b"YSMA"
+            || word(&p[4..8]) != APP_TUNNEL_BRIDGE_ID
+            || p[24..32] != DEFAULT_BUILD
+            || &p[32..43] != b"\x09localhost\0"
+            || p.len() != 45 + usize::from(p[43])
+            || p.last() != Some(&0)
+        {
+            return Err(Error::InvalidPrelude);
+        }
+        let id = std::str::from_utf8(&p[44..p.len() - 1]).map_err(|_| Error::InvalidPrelude)?;
+        let (guid, suffix) = id
+            .strip_prefix("0-")
+            .and_then(|v| v.split_once('_'))
+            .ok_or(Error::InvalidPrelude)?;
+        if !valid_guid(guid) || suffix.len() != 8 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::InvalidPrelude);
+        }
+        Ok(Self {
+            device_id: word(&p[16..20]),
+            random: p[8..16].try_into().unwrap(),
+            local_ip: Ipv4Addr::new(p[20], p[21], p[22], p[23]),
+            client_id: id.into(),
+        })
+    }
+}
+
 pub struct Ysma {
     pub bridge_id: u32,
     pub random: [u8; 8],
@@ -255,17 +384,18 @@ pub enum TlsError {
 }
 
 /// Host boundary. Implementations must negotiate TLS 1.3 with the client leaf
-/// followed by its CA chain, validate server name, trust chain and deployment
-/// pin, and retain the verified stream for all subsequent control frames.
+/// followed by its CA chain. Require CA trust and a deployment pin, plus
+/// hostname validation except for the pinned, directly CA-signed v1 tunnel.
+/// Retain the verified stream for all subsequent control frames.
 /// A timeout represents one second of polling the same handshake.
 pub trait MutualTls {
     fn poll_verified_tls13(&mut self, host: &str) -> Result<(), TlsError>;
 }
 
 pub struct Session<'a> {
-    config: &'a SbcConfig,
+    host: &'a str,
     phase: Phase,
-    device_id: u32,
+    challenge_prefix: String,
     peer_flags: u64,
     challenge: Option<Frame>,
     udp_active: bool,
@@ -281,25 +411,62 @@ impl<'a> Session<'a> {
         build: [u8; 8],
     ) -> Result<(Self, [Frame; 2]), Error> {
         let ysma = Ysma::fresh(config, ip, build)?;
-        Ok((
+        Ok(Self::begin(
+            &config.tunnel_addr,
+            format!("APDUsbc.{:08x}$", ysma.device_id),
+            ysma.encode(),
+        ))
+    }
+    pub(crate) fn start_app(
+        config: &'a AppTunnelConfig,
+        ip: Ipv4Addr,
+    ) -> Result<(Self, [Frame; 2]), Error> {
+        let ysma = AppYsma::fresh(config, ip)?;
+        Ok(Self::begin(
+            &config.tunnel_addr,
+            format!("APDUclnt.{}$", ysma.client_id()),
+            ysma.encode(),
+        ))
+    }
+    fn begin(host: &'a str, challenge_prefix: String, hello: Frame) -> (Self, [Frame; 2]) {
+        (
             Self {
-                config,
+                host,
                 phase: Phase::AwaitLapk,
-                device_id: ysma.device_id,
+                challenge_prefix,
                 peer_flags: 0,
                 challenge: None,
                 udp_active: false,
                 last_activity: Duration::ZERO,
             },
-            [ysma.encode(), fixed(b"CSR0\x01")],
-        ))
+            [hello, fixed(b"CSR0\x01")],
+        )
     }
     pub fn phase(&self) -> Phase {
         self.phase
     }
+    fn accept_challenge(&mut self, frame: Frame) -> Result<(), Error> {
+        let valid = frame
+            .payload()
+            .strip_prefix(self.challenge_prefix.as_bytes())
+            .and_then(|b| b.strip_suffix(&[0]))
+            .is_some_and(|counter| !counter.is_empty() && counter.iter().all(u8::is_ascii_digit));
+        if !valid {
+            return self.stop(Error::InvalidChallenge);
+        }
+        self.udp_active = false;
+        self.challenge = Some(frame);
+        Ok(())
+    }
     pub fn prelude(&mut self, frame: &Frame) -> Result<(), Error> {
         self.phase = match (self.phase, frame.payload()) {
             (Phase::AwaitLapk, b"LAPK") => Phase::AwaitSsa,
+            (Phase::AwaitSsa, _) if frame.tag() == Tag::Apdu && self.challenge.is_none() => {
+                self.accept_challenge(
+                    Frame::encode(frame.payload()).map_err(|_| Error::InvalidPrelude)?,
+                )?;
+                Phase::AwaitSsa
+            }
             (Phase::AwaitSsa, b"SSA0\x01") => Phase::Tls,
             _ => return self.stop(Error::InvalidPrelude),
         };
@@ -329,7 +496,7 @@ impl<'a> Session<'a> {
             return self.stop(Error::UnexpectedMessage);
         }
         for _ in 0..5 {
-            match tls.poll_verified_tls13(&self.config.tunnel_addr) {
+            match tls.poll_verified_tls13(self.host) {
                 Ok(()) => {
                     self.phase = Phase::AwaitAuth;
                     self.last_activity = now;
@@ -363,19 +530,7 @@ impl<'a> Session<'a> {
             }
             Tag::Lapk if frame.payload().len() == 4 => {}
             Tag::Ping if frame.payload().len() == 4 => return Ok(Some(fixed(b"PONG"))),
-            Tag::Apdu if self.phase == Phase::Ready => {
-                let prefix = format!("APDUsbc.{:08x}$", self.device_id);
-                let valid = frame
-                    .payload()
-                    .strip_prefix(prefix.as_bytes())
-                    .and_then(|b| b.strip_suffix(&[0]))
-                    .is_some_and(|counter| !counter.is_empty() && !counter.contains(&0));
-                if !valid {
-                    return self.stop(Error::InvalidChallenge);
-                }
-                self.udp_active = false;
-                self.challenge = Some(frame);
-            }
+            Tag::Apdu => self.accept_challenge(frame)?,
             Tag::Conf | Tag::Updt => {}
             _ => return self.stop(Error::UnexpectedMessage),
         }
@@ -391,7 +546,9 @@ impl<'a> Session<'a> {
     }
     /// Datagram replies have no TCP header. A failed echo leaves control up.
     pub fn udp(&mut self, packet: &[u8]) -> Result<Option<&'static [u8]>, Error> {
-        if self.phase != Phase::Ready {
+        if self.phase != Phase::Ready
+            && !(self.phase == Phase::AwaitAuth && self.challenge.is_some())
+        {
             return Err(Error::Closed);
         }
         if packet == b"PING" {

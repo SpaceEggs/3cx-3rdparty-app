@@ -246,7 +246,9 @@ impl Message {
         match self.method() {
             Some("REFER") if self.get("Refer-To").is_none() => Err(Error::Syntax),
             Some("NOTIFY")
-                if self.event().is_none() || self.get("Subscription-State").is_none() =>
+                if self.event().is_none()
+                    || (self.event() != Some("message-summary")
+                        && self.get("Subscription-State").is_none()) =>
             {
                 Err(Error::Syntax)
             }

@@ -139,8 +139,17 @@ fn codecs(value: Option<&str>) -> Vec<String> {
 }
 
 pub fn parse_3cxconfig(input: impl AsRef<[u8]>) -> Result<StagedImport, ImportError> {
+    parse_with_tunnel_default(input.as_ref(), None)
+}
+
+/// Explicit opt-in for hosts that know a deployment's default tunnel port.
+/// An invalid or empty port must never be treated as an omitted one.
+pub fn parse_with_tunnel_default(
+    input: &[u8],
+    default: Option<NonZeroU16>,
+) -> Result<StagedImport, ImportError> {
     use ImportError::*;
-    let mut fields = xml::read(input.as_ref())?;
+    let mut fields = xml::read(input)?;
     let get = |key: &str| {
         fields
             .get(key)
@@ -181,7 +190,11 @@ pub fn parse_3cxconfig(input: impl AsRef<[u8]>) -> Result<StagedImport, ImportEr
         .ok_or(InvalidField("PBX address"))?
         .clone();
     let use_tunnel = flag("UseTunnel")?.ok_or(InvalidField("UseTunnel"))?;
-    let tunnel_port = port("TunnelPort")?;
+    let tunnel_port = if use_tunnel && !fields.contains_key("TunnelPort") {
+        default
+    } else {
+        port("TunnelPort")?
+    };
     if use_tunnel {
         tunnel_port.ok_or(InvalidField("TunnelPort"))?;
         required("TunnelPass")?;

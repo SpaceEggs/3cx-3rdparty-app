@@ -265,3 +265,56 @@ fn dialog_tags_stay_stable_and_malformed_addresses_fail_closed() {
     assert!(Message::parse(raw.replace("SIP/2.0/UDP", "SIP/2.0/").as_bytes()).is_err());
     assert!(Message::parse(raw.replace("<sip:101@pbx.invalid>", "bad").as_bytes()).is_err());
 }
+
+#[test]
+fn tunnel_prepended_via_and_unsolicited_mwi_notify_interop() {
+    let mut m = machine();
+    let req = sent(m.register(120));
+    let raw_407 = format!(
+        "SIP/2.0 407 Proxy Authentication Required\r\n\
+         Via: SIP/2.0/UDP 198.51.100.1:55347;branch=z9hG4bK-tunnel;rport;tnlid=clnt.0-test_12345678\r\n\
+         Via: {}\r\n\
+         Proxy-Authenticate: Digest realm=\"3CXPhoneSystem\", nonce=\"abc123\", algorithm=MD5\r\n\
+         From: {}\r\n\
+         To: {};tag=srv1\r\n\
+         Call-ID: {}\r\n\
+         CSeq: 1 REGISTER\r\n\
+         Content-Length: 0\r\n\r\n",
+        req.get("Via").unwrap(),
+        req.get("From").unwrap(),
+        req.get("To").unwrap(),
+        req.get("Call-ID").unwrap(),
+    );
+    let challenge = Message::parse(raw_407.as_bytes()).unwrap();
+    let authed = sent(m.receive(&challenge, 100));
+    assert!(authed.get("Proxy-Authorization").is_some());
+
+    // Non-tunnel prepended Via with wrong branch must still be ignored.
+    let bad_via = raw_407.replace(";tnlid=clnt.0-test_12345678", "");
+    assert_eq!(
+        m.receive(&Message::parse(bad_via.as_bytes()).unwrap(), 101),
+        Ok(Ignored)
+    );
+
+    // Unsolicited MWI NOTIFY (no Subscription-State) is accepted and replied 200 OK.
+    let mwi = request("NOTIFY")
+        .header("Event", "message-summary")
+        .unwrap()
+        .with_body(
+            "application/simple-message-summary",
+            b"Messages-Waiting: no\r\n",
+        )
+        .unwrap();
+    let parsed_mwi = Message::parse(&mwi.encode().unwrap()).unwrap();
+    assert_eq!(
+        parsed_mwi
+            .keepalive_reply()
+            .unwrap()
+            .and_then(|r| r.status()),
+        Some(200)
+    );
+
+    // Non-MWI NOTIFY (e.g. refer) without Subscription-State is still rejected.
+    let bad_refer_notify = request("NOTIFY").header("Event", "refer").unwrap();
+    assert!(bad_refer_notify.validate().is_err());
+}

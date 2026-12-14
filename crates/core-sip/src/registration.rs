@@ -137,7 +137,10 @@ impl RegistrationMachine {
         if code < 200
             || res.get("Call-ID") != Some(&self.id)
             || res.cseq()? != (self.seq, "REGISTER")
-            || branch(res) != attempt.via.split_once("branch=").map(|(_, b)| b)
+            || !attempt
+                .via
+                .split_once("branch=")
+                .is_some_and(|(_, b)| matches_branch(res, b))
         {
             return Ok(Ignored);
         }
@@ -180,14 +183,26 @@ impl RegistrationMachine {
         }
     }
 }
-fn branch(msg: &Message) -> Option<&str> {
-    msg.get("Via")?
-        .split(',')
-        .next()?
-        .split(';')
+fn hop_branch(hop: &str) -> Option<&str> {
+    hop.split(';')
         .filter_map(|s| s.trim().split_once('='))
         .find(|(k, _)| k.eq_ignore_ascii_case("branch"))
         .map(|(_, v)| v)
+}
+fn hop_is_tunnel(hop: &str) -> bool {
+    hop.split(';')
+        .filter_map(|s| s.trim().split_once('='))
+        .any(|(k, _)| k.eq_ignore_ascii_case("tnlid"))
+}
+fn matches_branch(msg: &Message, expected: &str) -> bool {
+    let mut hops = msg.values("Via").flat_map(|v| v.split(','));
+    let Some(first) = hops.next() else {
+        return false;
+    };
+    if hop_branch(first) == Some(expected) {
+        return true;
+    }
+    hop_is_tunnel(first) && hops.next().and_then(hop_branch) == Some(expected)
 }
 fn local_expiry(msg: &Message, local: &str) -> Result<u32> {
     let fallback = || number(msg.get("Expires").ok_or(Error::Expiry)?);

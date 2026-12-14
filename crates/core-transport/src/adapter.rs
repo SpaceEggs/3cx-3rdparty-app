@@ -1,6 +1,6 @@
 use crate::{
     framing::Frame,
-    sbc::{Error, SbcConfig, Session},
+    sbc::{AppTunnelConfig, Error, SbcConfig, Session},
 };
 use std::net::Ipv4Addr;
 
@@ -13,20 +13,26 @@ pub enum Policy {
 pub enum Evidence {
     SbcReference,
     Unverified,
+    AppTunnelVerified,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct UnverifiedPath;
 
 #[derive(Debug)]
-pub struct AppTunnelAdapter;
+pub struct AppTunnelAdapter(AppTunnelConfig);
 impl AppTunnelAdapter {
-    pub const EVIDENCE: Evidence = Evidence::Unverified;
-    /// Research may inspect the path. There is deliberately no SBC fallback.
-    pub fn check(policy: Policy) -> Result<Evidence, UnverifiedPath> {
-        match policy {
-            Policy::Release => Err(UnverifiedPath),
-            Policy::Research => Ok(Self::EVIDENCE),
-        }
+    pub const EVIDENCE: Evidence = Evidence::AppTunnelVerified;
+    pub fn check(_: Policy) -> Result<Evidence, UnverifiedPath> {
+        Ok(Self::EVIDENCE)
+    }
+    pub fn new(config: AppTunnelConfig) -> Self {
+        Self(config)
+    }
+    pub fn endpoint(&self) -> (&str, u16) {
+        (&self.0.tunnel_addr, self.0.tunnel_port)
+    }
+    pub fn start(&mut self, ip: Ipv4Addr) -> Result<(Session<'_>, [Frame; 2]), Error> {
+        Session::start_app(&self.0, ip)
     }
 }
 

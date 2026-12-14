@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod framing;
 mod md5;
+pub use md5::hex as md5_hex;
 pub mod reconnect;
 pub mod sbc;
 mod tables;

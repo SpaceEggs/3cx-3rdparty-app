@@ -1,0 +1,11 @@
+[package]
+name = "core-sip"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+core-transport = { path = "../core-transport" }
+core-account = { path = "../core-account" }
+zeroize = "1"

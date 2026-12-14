@@ -1,0 +1,28 @@
+# 3CX sensitive provisioning configs, certificates & private keys (§7)
+*.3cxconfig
+3cx-client-cert/
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.mobileprovision
+
+# macOS & OS clutter
+.DS_Store
+._*
+Thumbs.db
+
+# Compiled bundles & NSH generated build artifacts
+*.app/
+.nsh/
+target/
+dist/
+build/
+node_modules/
+
+# Logs & local caches
+*.log
+*.sqlite
+*.db

@@ -21,8 +21,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const USAGE: &str = concat!(
-    "3cx-probe ACCOUNT [[--sbc CONFIG] --ca SERVER_CA --chain CLIENT_CHAIN ",
-    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N] [--dial TARGET [--duration SECS] [--dtmf DIGITS]]]"
+    "3cx-probe [--list-audio-devices | ACCOUNT [[--sbc CONFIG] --ca SERVER_CA --chain CLIENT_CHAIN ",
+    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N] [--dial TARGET [--duration SECS] [--dtmf DIGITS] [--live-audio]]]]"
 );
 fn read(path: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -43,10 +43,45 @@ fn run() -> Result<ExitCode, &'static str> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
+    if args == ["--list-audio-devices"] {
+        #[cfg(feature = "device-audio")]
+        {
+            for d in audio_engine::device::list_input_devices() {
+                println!(
+                    "audio_device kind=input id={} default={} label={}",
+                    d.id, d.is_default, d.label
+                );
+            }
+            for d in audio_engine::device::list_output_devices() {
+                println!(
+                    "audio_device kind=output id={} default={} label={}",
+                    d.id, d.is_default, d.label
+                );
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(not(feature = "device-audio"))]
+        {
+            return Err("device_audio_feature_disabled");
+        }
+    }
     let (path, options) = args.split_first().ok_or(USAGE)?;
     let mut flags = std::collections::BTreeMap::new();
-    for pair in options.chunks(2) {
-        let [k, v] = pair else { return Err(USAGE) };
+    let mut live_audio = false;
+    let mut i = 0;
+    while i < options.len() {
+        let k = &options[i];
+        if k == "--live-audio" {
+            if live_audio {
+                return Err(USAGE);
+            }
+            live_audio = true;
+            i += 1;
+            continue;
+        }
+        let Some(v) = options.get(i + 1) else {
+            return Err(USAGE);
+        };
         if !matches!(
             k.as_str(),
             "--sbc"
@@ -62,6 +97,7 @@ fn run() -> Result<ExitCode, &'static str> {
         {
             return Err(USAGE);
         }
+        i += 2;
     }
     let default = if flags.contains_key("--sbc") {
         None
@@ -122,6 +158,7 @@ fn run() -> Result<ExitCode, &'static str> {
                 target: (*target).to_owned(),
                 duration: Duration::from_secs(secs),
                 dtmf: flags.get("--dtmf").map(|d| (*d).to_owned()),
+                live_audio,
             })
         })
         .transpose()?;

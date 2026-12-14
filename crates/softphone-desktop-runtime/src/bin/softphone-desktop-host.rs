@@ -77,12 +77,27 @@ impl NativeServices for Services {
     }
     #[cfg(debug_assertions)]
     fn microphone(&self) -> Option<Box<dyn audio_engine::AudioIo>> {
-        if !self.isolated {
-            return None;
+        if self.isolated {
+            return Some(Box::new(
+                audio_engine::LoopbackAudioIo::new(audio_engine::resample::Format::MONO_8K).ok()?,
+            ));
         }
-        Some(Box::new(
-            audio_engine::LoopbackAudioIo::new(audio_engine::resample::Format::MONO_8K).ok()?,
-        ))
+        #[cfg(feature = "device-audio")]
+        {
+            audio_engine::CpalAudioIo::open_input_test()
+                .ok()
+                .map(|io| Box::new(io) as Box<dyn audio_engine::AudioIo>)
+        }
+        #[cfg(not(feature = "device-audio"))]
+        {
+            None
+        }
+    }
+    #[cfg(all(not(debug_assertions), feature = "device-audio"))]
+    fn microphone(&self) -> Option<Box<dyn audio_engine::AudioIo>> {
+        audio_engine::CpalAudioIo::open_input_test()
+            .ok()
+            .map(|io| Box::new(io) as Box<dyn audio_engine::AudioIo>)
     }
 }
 fn start(options: &Options) -> Result<SoftphoneDesktopRuntime> {

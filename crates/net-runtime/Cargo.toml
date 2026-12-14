@@ -4,6 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[features]
+default = []
+device-audio = ["audio-engine/device-audio"]
+
 [dependencies]
 audio-engine = { path = "../audio-engine" }
 core-account = { path = "../core-account" }

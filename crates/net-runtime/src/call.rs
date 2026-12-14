@@ -1,8 +1,8 @@
 use crate::{Control, Datagram, Error, Event, Result, Tunnel, LIMIT};
-use audio_engine::{resample::Format, AudioEngine, LoopbackAudioIo};
+use audio_engine::{resample::Format, AudioEngine, AudioIo, LoopbackAudioIo};
 use core_account::StagedImport;
 use core_media::{
-    AudioStatus, Codec, Encapsulation, LocalMediaCapabilities, Negotiator, Protection,
+    AudioStatus, Codec, Encapsulation, LocalMediaCapabilities, Negotiator, Protection, Route,
 };
 use core_model::Platform;
 use core_sip::{Credentials, Message};
@@ -24,6 +24,50 @@ pub struct CallPlan {
     pub target: String,
     pub duration: Duration,
     pub dtmf: Option<String>,
+    pub live_audio: bool,
+}
+
+enum CallIo {
+    Loopback(LoopbackAudioIo),
+    #[cfg(feature = "device-audio")]
+    Hardware(audio_engine::CpalAudioIo),
+}
+impl AudioIo for CallIo {
+    fn format(&self) -> Format {
+        match self {
+            Self::Loopback(io) => io.format(),
+            #[cfg(feature = "device-audio")]
+            Self::Hardware(io) => io.format(),
+        }
+    }
+    fn available(&self) -> bool {
+        match self {
+            Self::Loopback(io) => io.available(),
+            #[cfg(feature = "device-audio")]
+            Self::Hardware(io) => io.available(),
+        }
+    }
+    fn capture(&mut self, block: &mut [i16]) -> audio_engine::Result<()> {
+        match self {
+            Self::Loopback(io) => io.capture(block),
+            #[cfg(feature = "device-audio")]
+            Self::Hardware(io) => io.capture(block),
+        }
+    }
+    fn playout(&mut self, block: &[i16]) -> audio_engine::Result<()> {
+        match self {
+            Self::Loopback(io) => io.playout(block),
+            #[cfg(feature = "device-audio")]
+            Self::Hardware(io) => io.playout(block),
+        }
+    }
+    fn select_route(&mut self, route: &Route) -> audio_engine::Result<()> {
+        match self {
+            Self::Loopback(io) => io.select_route(route),
+            #[cfg(feature = "device-audio")]
+            Self::Hardware(io) => io.select_route(route),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,10 +295,24 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
         let codec = negotiated.codec;
         let tunnel_encap = negotiated.encapsulation == Encapsulation::Tunnel;
 
-        let mut io = LoopbackAudioIo::new(Format::MONO_8K).map_err(|_| Error::Control)?;
-        io.input_mut().copy_from_slice(&build_tone_block());
+        let call_io = if plan.live_audio {
+            #[cfg(feature = "device-audio")]
+            {
+                CallIo::Hardware(
+                    audio_engine::CpalAudioIo::open_default().map_err(|_| Error::Control)?,
+                )
+            }
+            #[cfg(not(feature = "device-audio"))]
+            {
+                return Err(Error::Control);
+            }
+        } else {
+            let mut io = LoopbackAudioIo::new(Format::MONO_8K).map_err(|_| Error::Control)?;
+            io.input_mut().copy_from_slice(&build_tone_block());
+            CallIo::Loopback(io)
+        };
         let mut engine =
-            AudioEngine::new(Platform::MacOs, negotiated, io).map_err(|_| Error::Control)?;
+            AudioEngine::new(Platform::MacOs, negotiated, call_io).map_err(|_| Error::Control)?;
 
         let mut dtmf_sent = 0usize;
         let mut pending_dtmf = plan.dtmf.clone();

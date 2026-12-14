@@ -8,7 +8,12 @@ publish = false
 name = "3cx-probe"
 path = "src/main.rs"
 
+[features]
+default = []
+device-audio = ["audio-engine/device-audio", "net-runtime/device-audio"]
+
 [dependencies]
+audio-engine = { path = "../audio-engine" }
 core-account = { path = "../core-account" }
 core-transport = { path = "../core-transport" }
 net-runtime = { path = "../net-runtime" }

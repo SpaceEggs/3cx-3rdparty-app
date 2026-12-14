@@ -2,12 +2,16 @@
 //! One negotiated duplex stream. Drive TX and RX once per 20 ms on a media
 //! worker. Device callbacks only exchange PCM with an AudioIo implementation.
 pub mod codec;
+#[cfg(feature = "device-audio")]
+pub mod device;
 pub mod dtmf;
 pub mod engine;
 pub mod jitter;
 pub mod resample;
 pub mod rtp;
 pub mod udp;
+#[cfg(feature = "device-audio")]
+pub use device::{CpalAudioIo, DeviceInfo};
 pub use engine::{AudioEngine, AudioIo, LoopbackAudioIo, Snapshot};
 pub use udp::UdpMediaPump;
 

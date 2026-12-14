@@ -130,19 +130,19 @@ function CallPrimaryPill(p: {
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "center",
-        gap: 8,
-        minWidth: p.wide ? 176 : 124,
-        height: 48,
-        paddingHorizontal: 20,
-        borderRadius: 24,
+        gap: 10,
+        minWidth: p.wide ? 228 : 158,
+        height: 58,
+        paddingHorizontal: 26,
+        borderRadius: 29,
         backgroundColor: p.tone === "danger" ? "#ca3044" : "#09864b",
         opacity: p.disabled ? 0.46 : 1,
       }}
       activeStyle={{ opacity: 0.72 }}
       focusVisibleStyle={{ borderWidth: 2, borderColor: t().accent }}
     >
-      <Image src={CALL_ICONS[p.icon]} style={{ width: 18, height: 18, tintColor: "#ffffff" }} />
-      <Text style={{ color: "white", fontSize: 15, fontWeight: "600" }}>{p.label}</Text>
+      <Image src={CALL_ICONS[p.icon]} style={{ width: 24, height: 24, tintColor: "#ffffff" }} />
+      <Text style={{ color: "white", fontSize: 17, fontWeight: "600" }}>{p.label}</Text>
     </View>
   );
 }
@@ -247,7 +247,7 @@ export function IncomingBanner(p: { onReveal: () => void }) {
                 </Text>
               </View>
             </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <View
                 role="button"
                 accessibilityLabel="挂断"
@@ -258,9 +258,12 @@ export function IncomingBanner(p: { onReveal: () => void }) {
                   void send({ type: "decline", call_id: id() }).finally(() => busy.set(false));
                 }}
                 style={{
-                  height: 36,
-                  paddingHorizontal: 14,
-                  borderRadius: 18,
+                  flexDirection: "row",
+                  gap: 6,
+                  minWidth: 86,
+                  height: 44,
+                  paddingHorizontal: 16,
+                  borderRadius: 22,
                   justifyContent: "center",
                   alignItems: "center",
                   backgroundColor: "#d93549",
@@ -268,7 +271,8 @@ export function IncomingBanner(p: { onReveal: () => void }) {
                 }}
                 activeStyle={{ opacity: 0.72 }}
               >
-                <Text style={{ color: "white", fontSize: 13, fontWeight: "600" }}>挂断</Text>
+                <Image src={CALL_ICONS.phoneOff} style={{ width: 16, height: 16, tintColor: "#ffffff" }} />
+                <Text style={{ color: "white", fontSize: 15, fontWeight: "600" }}>挂断</Text>
               </View>
               <View
                 role="button"
@@ -281,9 +285,12 @@ export function IncomingBanner(p: { onReveal: () => void }) {
                   void send({ type: "answer", call_id: id() }).finally(() => busy.set(false));
                 }}
                 style={{
-                  height: 36,
-                  paddingHorizontal: 14,
-                  borderRadius: 18,
+                  flexDirection: "row",
+                  gap: 6,
+                  minWidth: 86,
+                  height: 44,
+                  paddingHorizontal: 16,
+                  borderRadius: 22,
                   justifyContent: "center",
                   alignItems: "center",
                   backgroundColor: "#149c59",
@@ -291,7 +298,8 @@ export function IncomingBanner(p: { onReveal: () => void }) {
                 }}
                 activeStyle={{ opacity: 0.72 }}
               >
-                <Text style={{ color: "white", fontSize: 13, fontWeight: "600" }}>接听</Text>
+                <Image src={CALL_ICONS.phone} style={{ width: 16, height: 16, tintColor: "#ffffff" }} />
+                <Text style={{ color: "white", fontSize: 15, fontWeight: "600" }}>接听</Text>
               </View>
             </View>
           </View>
@@ -344,105 +352,118 @@ export function CallPanel() {
               <Label small>{"分机 " + (state()?.account?.preview.extension ?? "")}</Label>
               <Button label="收起" action={() => collapsed.set(true)} />
             </View>
-            <View style={{ flexGrow: 1, alignItems: "center", justifyContent: "center", gap: 10 }}>
-              <View
-                style={{
-                  width: 78,
-                  height: 78,
-                  borderRadius: 39,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: t().selected,
-                }}
-              >
-                <Text style={{ color: t().accent, fontSize: 32 }}>
-                  {c().peer_name?.slice(0, 1) || "☎"}
-                </Text>
-              </View>
-              <Label title>{peer(c())}</Label>
-              <If when={c().peer_name && c().peer_number}>
-                <Label small>{c().peer_number}</Label>
-              </If>
-              <Label>{callStatus(c())}</Label>
-              <If when={pending()}>
-                <Label>
-                  {"等待转接结果" +
-                    (transferTarget()?.id === id() ? " · " + transferTarget()?.target : "")}
-                </Label>
-              </If>
-            </View>
-            <If when={original() || orphan()?.id === id()}>
-              <ConsultControls />
-            </If>
-            <If when={!original() && calls().length > 1}>
-              <Each of={calls().filter((x) => x.summary.call_id !== id())}>
-                {(other) => (
-                  <Button
-                    label={peer(other()) + " · " + callStatus(other())}
-                    disabled={incoming(c())}
-                    action={() => selectedCall.set(other().summary.call_id)}
-                  />
-                )}
-              </Each>
-            </If>
-            <If when={connected()}>
-              <View style={{ alignItems: "center", gap: 14 }}>
-                <View style={{ flexDirection: "row", justifyContent: "center", gap: 14 }}>
-                  <CallActionTile
-                    icon={s().muted ? "micOff" : "mic"}
-                    selected={s().muted}
-                    label={s().muted ? "已静音" : "静音"}
-                    action={() => send({ type: "mute", call_id: id(), muted: !s().muted })}
-                  />
-                  <CallActionTile
-                    icon={held() ? "play" : "pause"}
-                    selected={held()}
-                    label={
-                      held()
-                        ? "恢复"
-                        : s().hold === "Holding"
-                          ? "保持中"
-                          : s().hold === "Resuming"
-                            ? "恢复中"
-                            : "保持"
-                    }
-                    disabled={
-                      holding() ||
-                      pending() ||
-                      s().transfer_state === "Consulting" ||
-                      (!active() && !held())
-                    }
-                    action={toggleHold}
-                  />
-                  <CallActionTile
-                    icon="grid"
-                    label="键盘"
-                    selected={keypad()}
-                    disabled={!active()}
-                    action={() => keypad.set(!keypad())}
-                  />
+            <If
+              when={connected() && keypad() && active()}
+              else={
+                <View style={{ flexGrow: 1, width: "100%", alignItems: "center", gap: 18 }}>
+                  <View style={{ flexGrow: 1, alignItems: "center", justifyContent: "center", gap: 10 }}>
+                    <View
+                      style={{
+                        width: 78,
+                        height: 78,
+                        borderRadius: 39,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: t().selected,
+                      }}
+                    >
+                      <Text style={{ color: t().accent, fontSize: 32 }}>
+                        {c().peer_name?.slice(0, 1) || "☎"}
+                      </Text>
+                    </View>
+                    <Label title>{peer(c())}</Label>
+                    <If when={c().peer_name && c().peer_number}>
+                      <Label small>{c().peer_number}</Label>
+                    </If>
+                    <Label>{callStatus(c())}</Label>
+                    <If when={pending()}>
+                      <Label>
+                        {"等待转接结果" +
+                          (transferTarget()?.id === id() ? " · " + transferTarget()?.target : "")}
+                      </Label>
+                    </If>
+                  </View>
+                  <If when={original() || orphan()?.id === id()}>
+                    <ConsultControls />
+                  </If>
+                  <If when={!original() && calls().length > 1}>
+                    <Each of={calls().filter((x) => x.summary.call_id !== id())}>
+                      {(other) => (
+                        <Button
+                          label={peer(other()) + " · " + callStatus(other())}
+                          disabled={incoming(c())}
+                          action={() => selectedCall.set(other().summary.call_id)}
+                        />
+                      )}
+                    </Each>
+                  </If>
+                  <If when={connected()}>
+                    <View style={{ alignItems: "center", gap: 14 }}>
+                      <View style={{ flexDirection: "row", justifyContent: "center", gap: 14 }}>
+                        <CallActionTile
+                          icon={s().muted ? "micOff" : "mic"}
+                          selected={s().muted}
+                          label={s().muted ? "已静音" : "静音"}
+                          action={() => send({ type: "mute", call_id: id(), muted: !s().muted })}
+                        />
+                        <CallActionTile
+                          icon={held() ? "play" : "pause"}
+                          selected={held()}
+                          label={
+                            held()
+                              ? "恢复"
+                              : s().hold === "Holding"
+                                ? "保持中"
+                                : s().hold === "Resuming"
+                                  ? "恢复中"
+                                  : "保持"
+                          }
+                          disabled={
+                            holding() ||
+                            pending() ||
+                            s().transfer_state === "Consulting" ||
+                            (!active() && !held())
+                          }
+                          action={toggleHold}
+                        />
+                        <CallActionTile
+                          icon="grid"
+                          label="键盘"
+                          selected={keypad()}
+                          disabled={!active()}
+                          action={() => keypad.set(true)}
+                        />
+                      </View>
+                      <View style={{ flexDirection: "row", justifyContent: "center", gap: 14 }}>
+                        <CallActionTile
+                          icon="volume"
+                          disabled={!active()}
+                          label={
+                            state()?.route && state()?.route !== "Default"
+                              ? routeName(state()!.route)
+                              : "音频"
+                          }
+                          action={() => modal.set("音频")}
+                        />
+                        <CallActionTile
+                          icon="transfer"
+                          label="转接"
+                          disabled={!active() || pending() || calls().length !== 1}
+                          action={() => modal.set("转接")}
+                        />
+                      </View>
+                    </View>
+                  </If>
                 </View>
-                <View style={{ flexDirection: "row", justifyContent: "center", gap: 14 }}>
-                  <CallActionTile
-                    icon="volume"
-                    disabled={!active()}
-                    label={
-                      state()?.route && state()?.route !== "Default"
-                        ? routeName(state()!.route)
-                        : "音频"
-                    }
-                    action={() => modal.set("音频")}
-                  />
-                  <CallActionTile
-                    icon="transfer"
-                    label="转接"
-                    disabled={!active() || pending() || calls().length !== 1}
-                    action={() => modal.set("转接")}
-                  />
+              }
+            >
+              <View style={{ flexGrow: 1, width: "100%", alignItems: "center", justifyContent: "center", gap: 16 }}>
+                <View style={{ alignItems: "center", gap: 4 }}>
+                  <Label title>{peer(c())}</Label>
+                  <Label small>{callStatus(c())}</Label>
                 </View>
-                <If when={keypad() && active()}>
-                  <Pad press={(digit) => send({ type: "sendDtmf", call_id: id(), digit })} />
-                </If>
+                <Pad press={(digit) => send({ type: "sendDtmf", call_id: id(), digit })} />
+                <Button label="返回" action={() => keypad.set(false)} />
               </View>
             </If>
             <View style={{ ...row, marginTop: 18, gap: 20, justifyContent: "center" }}>

@@ -1,0 +1,151 @@
+// Canonical serde JSON. IDs are opaque and scoped to this engine.
+export type AccountId = string;
+export type CallId = string;
+export type PreviewId = string;
+export type PresenceProfile = "Available" | "Away" | "Dnd" | "Lunch";
+export type CapabilityStatus = "Verified" | "Pending" | "Unsupported" | "Failed";
+export type AudioRoute = "Default" | "Earpiece" | "Speaker" | "Bluetooth" | { DesktopDevice: string };
+export type CallDirection = "Incoming" | "Outgoing";
+export type TransferState = "Idle" | "Pending" | "Consulting" | "Completing" | "Completed" | "Cancelled" | "Failed";
+export type Digit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "*" | "#" | "A" | "B" | "C" | "D";
+
+export interface AccountPreview {
+  pbx_host: string;
+  extension: string;
+  account_name: string | null;
+  requires_identity_confirmation: boolean;
+}
+export interface ImportPreview {
+  preview_id: PreviewId;
+  preview: AccountPreview;
+}
+export interface ImportOptions {
+  confirm_extension_identity: boolean;
+  replace: AccountId | null;
+}
+export interface AccountState {
+  account_id: AccountId;
+  preview: AccountPreview;
+  capabilities: Record<"dial" | "push" | "history", CapabilityStatus>;
+}
+export interface ConnectionHealth {
+  network: "Offline" | "Wifi" | "Cellular" | "Ethernet" | "Other";
+  tunnel: "Disabled" | "Connecting" | "Connected" | "Failed" | "Disconnected";
+  registration: "Unregistered" | "Registering" | "Registered" | "Expired" | "Rejected" | "CertificateInvalid";
+  media: "Unknown" | "Ready" | "Active" | "Unavailable";
+  push: "Pending" | "Reachable" | "ForegroundOnly" | "Unsupported" | "Failed";
+  generation: number;
+}
+export interface PrimaryStatus {
+  indicator: PresenceProfile | "Offline";
+  readiness: "Offline" | "Reconfigure" | "CheckCertificate" | "MediaUnavailable" | "Checking" | "ReadyToCall" | "InCall";
+  foreground_only: boolean;
+}
+export interface CallSummary {
+  account_id: AccountId;
+  call_id: CallId;
+  direction: CallDirection;
+  phase: "Dialing" | "Ringing" | "EarlyMedia" | "Answering" | "Connected" | "Recovering" | "Ending" | "Ended";
+  hold: "Active" | "Holding" | "Held" | "Resuming" | "RemoteHeld" | "BothHeld";
+  muted: boolean;
+  transfer_mode: "Blind" | "Consultative" | null;
+  transfer_state: TransferState;
+  consult_call_id: CallId | null;
+}
+export interface LiveCall {
+  summary: CallSummary;
+  peer_name: string | null;
+  peer_number: string | null;
+  duration_ms: number;
+}
+export interface CallHistoryItem {
+  account_id: AccountId;
+  server_id: string | null;
+  call_id: CallId | null;
+  direction: CallDirection;
+  peer_name: string | null;
+  peer_number: string;
+  anonymous: boolean;
+  result: "Answered" | "Missed" | "Declined" | "Busy" | "NoAnswer" | "Cancelled" | "Failed" | "Unknown";
+  started_at_utc: number;
+  answered_at_utc: number | null;
+  ended_at_utc: number | null;
+  duration_sec: number;
+  source: "Local" | "Server";
+  sync_status: "Pending" | "Synced" | "NeedsReview" | "Unavailable";
+}
+export interface EngineError {
+  code: string;
+  retryable: boolean;
+  user_action: string;
+  diag_id: string;
+}
+export interface UiSnapshot {
+  revision: number;
+  account: AccountState | null;
+  profile: PresenceProfile;
+  health: ConnectionHealth;
+  status: PrimaryStatus;
+  calls: LiveCall[];
+  route: AudioRoute;
+  missed_count: number;
+  preview: ImportPreview | null;
+}
+export interface DiagnosticScopePreview {
+  included: string[];
+  excluded: string[];
+}
+
+type Write = { request_id: string } & (
+  | { type: "previewImport"; source_handle: string }
+  | { type: "cancelPreview"; preview_id: PreviewId }
+  | { type: "commitImport"; preview_id: PreviewId; options: ImportOptions }
+  | { type: "removeAccount"; account_id: AccountId }
+  | { type: "setPresence"; profile: PresenceProfile }
+  | { type: "dial"; account_id: AccountId; target: string }
+  | { type: "answer"; call_id: CallId }
+  | { type: "decline"; call_id: CallId }
+  | { type: "end"; call_id: CallId }
+  | { type: "mute"; call_id: CallId; muted: boolean }
+  | { type: "hold"; call_id: CallId; held: boolean }
+  | { type: "sendDtmf"; call_id: CallId; digit: Digit }
+  | { type: "selectRoute"; call_id: CallId; route: AudioRoute }
+  | { type: "transferBlind"; call_id: CallId; target: string }
+  | { type: "startConsult"; call_id: CallId; target: string }
+  | { type: "completeTransfer"; orig_call_id: CallId; consult_call_id: CallId }
+  | { type: "cancelConsult"; orig_call_id: CallId; consult_call_id: CallId }
+);
+export type UiCommand =
+  | Write
+  | { type: "listHistory"; cursor: string | null; filter: "All" | "Missed"; query: string | null }
+  | { type: "getSnapshot" }
+  | { type: "previewDiagnostics" }
+  | { type: "exportDiagnostics" };
+
+export type UiResponse =
+  | { type: "ok" }
+  | { type: "accountPreview"; import: ImportPreview }
+  | { type: "accountState"; account: AccountState }
+  | { type: "historyPage"; items: CallHistoryItem[]; next: string | null }
+  | { type: "snapshot"; snapshot: UiSnapshot }
+  | { type: "diagnosticScopePreview"; scope: DiagnosticScopePreview }
+  | { type: "diagnostics"; json: string }
+  | { type: "error"; error: EngineError };
+
+export type EngineEvent =
+  | { type: "accountChanged"; account: AccountState | null }
+  | { type: "previewChanged"; preview: ImportPreview | null }
+  | { type: "reachabilityChanged"; health: ConnectionHealth; profile: PresenceProfile; status: PrimaryStatus }
+  | { type: "callChanged"; call: LiveCall }
+  | { type: "callEnded"; call_id: CallId }
+  | { type: "mediaChanged"; call_id: CallId | null; route: AudioRoute; fallback_notice: boolean }
+  | { type: "transferChanged"; orig_call_id: CallId; consult_call_id: CallId | null; state: TransferState }
+  | { type: "historyChanged"; missed_count: number }
+  | { type: "actionFailed"; error: EngineError };
+
+export interface EventEnvelope<T> {
+  revision: number;
+  request_id: string | null;
+  payload: T;
+}
+export type UiEvent = EventEnvelope<EngineEvent>;

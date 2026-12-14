@@ -1,0 +1,489 @@
+#![forbid(unsafe_code)]
+//! Initialize once from the native host. Bind only dispatch_ui_json and events_since
+//! to NSH. Drain native effects under the same lock, execute them after unlocking.
+mod calls;
+mod contracts;
+mod diagnostics;
+mod host;
+pub use contracts::*;
+use core_account::{
+    AccountStore, CommitOptions, ImportError, ImportPreview, PreviewId, SecretString, StagedImport,
+};
+use core_call::{CallManager, Command, Effect, Input};
+use core_diag::DiagnosticReport;
+use core_history::{Filter, HistoryStore, PageCursor};
+use core_media::{AudioDeviceManager, Route};
+use core_model::*;
+use diagnostics::Diagnostics;
+pub use host::HostCommand;
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::{BuildHasher, RandomState},
+    sync::{Mutex, OnceLock},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+const CAPACITY: usize = 128;
+type Outcome<T> = Result<T, EngineError>;
+fn error(code: &str, retryable: bool, action: &str) -> EngineError {
+    // RandomState provides independent per-instance keys even if OS entropy fails.
+    let nonce = getrandom::u64().unwrap_or_else(|_| RandomState::new().hash_one(Instant::now()));
+    EngineError {
+        code: code.into(),
+        retryable,
+        user_action: action.into(),
+        diag_id: format!("{nonce:016x}"),
+    }
+}
+fn invalid() -> EngineError {
+    error("invalid_request", false, "Check the command and its fields")
+}
+fn unavailable() -> EngineError {
+    error("unavailable", true, "Try again")
+}
+fn opaque() -> Outcome<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| unavailable())?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
+}
+fn import_error(e: ImportError) -> EngineError {
+    use ImportError::*;
+    match e {
+        InvalidPreview | ExpiredQr => error("invalid_preview", false, "Restart import"),
+        ConfirmationRequired | IdentityMismatch => error(
+            "identity",
+            false,
+            "Check the extension identity and import again",
+        ),
+        ReplaceRequired => error("replace_required", false, "Confirm the account to replace"),
+        VerificationFailed => error(
+            "verification_failed",
+            true,
+            "Check connectivity and registration",
+        ),
+        AccountNotFound => error("account_not_found", false, "Refresh the account"),
+        RandomUnavailable => unavailable(),
+        _ => error("invalid_config", false, "Select a valid configuration"),
+    }
+}
+fn utc() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+fn offline() -> ConnectionHealth {
+    ConnectionHealth {
+        network: NetworkKind::Offline,
+        tunnel: TunnelState::Disabled,
+        registration: RegistrationState::Unregistered,
+        media: MediaState::Unknown,
+        push: PushReachability::Pending,
+        generation: 0,
+    }
+}
+fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+struct Source {
+    handle: String,
+    expires: Instant,
+    import: StagedImport,
+}
+struct Pending {
+    view: ImportPreview,
+    verified: bool,
+}
+struct Receipt {
+    fingerprint: u64,
+    response: Option<Box<UiResponse>>,
+}
+pub struct SoftphoneEngine {
+    platform: Platform,
+    start: Instant,
+    accounts: AccountStore,
+    source: Option<Source>,
+    pending: Option<Pending>,
+    token: Option<SecretString>,
+    invalidated: bool,
+    health: ConnectionHealth,
+    profile: PresenceProfile,
+    calls: CallManager,
+    live: HashMap<CallId, CallHistoryItem>,
+    transfers: HashMap<CallId, (TransferState, Option<CallId>)>,
+    effects: Vec<Effect>,
+    audio: AudioDeviceManager,
+    history: HistoryStore,
+    cursors: VecDeque<(String, PageCursor)>,
+    diagnostics: Diagnostics,
+    revision: u64,
+    events: VecDeque<UiEvent>,
+    receipts: HashMap<String, Receipt>,
+    hasher: RandomState,
+}
+
+impl SoftphoneEngine {
+    pub fn shared(platform: Platform) -> &'static Mutex<Self> {
+        static INSTANCE: OnceLock<Mutex<SoftphoneEngine>> = OnceLock::new();
+        INSTANCE.get_or_init(|| Mutex::new(Self::new(platform)))
+    }
+    fn new(platform: Platform) -> Self {
+        Self {
+            platform,
+            start: Instant::now(),
+            accounts: AccountStore::new(),
+            source: None,
+            pending: None,
+            token: None,
+            invalidated: false,
+            health: offline(),
+            profile: PresenceProfile::Available,
+            calls: CallManager::default(),
+            live: HashMap::new(),
+            transfers: HashMap::new(),
+            effects: vec![],
+            audio: AudioDeviceManager::new(platform),
+            history: HistoryStore::default(),
+            cursors: VecDeque::new(),
+            diagnostics: Diagnostics::default(),
+            revision: 0,
+            events: VecDeque::new(),
+            receipts: HashMap::new(),
+            hasher: RandomState::new(),
+        }
+    }
+    fn active(&self) -> Outcome<&AccountId> {
+        self.accounts
+            .active_account()
+            .map(|a| &a.account_id)
+            .ok_or_else(|| import_error(ImportError::AccountNotFound))
+    }
+    fn check(&self, id: &AccountId) -> Outcome<()> {
+        if self.active()? != id {
+            return Err(import_error(ImportError::AccountNotFound));
+        }
+        Ok(())
+    }
+    fn status(&self) -> PrimaryStatus {
+        derive_primary_status(self.platform, self.profile, &self.health)
+    }
+    fn reachability(&mut self, req: Option<&str>) {
+        let status = self.status();
+        if let Ok(id) = self.active().cloned() {
+            let ready = matches!(status.readiness, Readiness::ReadyToCall | Readiness::InCall);
+            self.calls.set_preflight(id, ready, ready);
+        }
+        self.emit(
+            req,
+            EngineEvent::ReachabilityChanged {
+                health: self.health.clone(),
+                profile: self.profile,
+                status,
+            },
+        )
+    }
+    fn emit(&mut self, request: Option<&str>, payload: EngineEvent) {
+        self.revision += 1;
+        if self.events.len() == CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(UiEvent {
+            revision: self.revision,
+            request_id: request.map(str::to_owned),
+            payload,
+        });
+    }
+    /// A missing revision (including an account boundary) requires getSnapshot.
+    pub fn events_since(&self, revision: u64) -> Outcome<Vec<UiEvent>> {
+        if revision > self.revision || self.revision - revision > self.events.len() as u64 {
+            return Err(error("revision_gap", true, "Request a fresh snapshot"));
+        }
+        Ok(self
+            .events
+            .iter()
+            .filter(|e| e.revision > revision)
+            .cloned()
+            .collect())
+    }
+    fn missed(&self) -> usize {
+        self.active().map_or(0, |id| self.history.missed_count(id))
+    }
+    pub fn snapshot(&mut self) -> UiSnapshot {
+        self.purge_expired();
+        UiSnapshot {
+            revision: self.revision,
+            account: self.accounts.active_account().cloned(),
+            profile: self.profile,
+            health: self.health.clone(),
+            status: self.status(),
+            calls: self
+                .calls
+                .snapshot()
+                .1
+                .into_iter()
+                .map(|s| self.live_call(s))
+                .collect(),
+            route: self.route(),
+            missed_count: self.missed(),
+            preview: self.pending.as_ref().map(|p| p.view.clone()),
+        }
+    }
+    fn clear_preview(&mut self, req: Option<&str>) {
+        if self.pending.take().is_some() {
+            for receipt in self.receipts.values_mut() {
+                if matches!(
+                    receipt.response.as_deref(),
+                    Some(UiResponse::AccountPreview { .. })
+                ) {
+                    receipt.response = None;
+                }
+            }
+            self.emit(req, EngineEvent::PreviewChanged { preview: None });
+        }
+    }
+    pub fn purge_expired(&mut self) {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|s| s.expires <= Instant::now())
+        {
+            self.source = None;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| self.accounts.for_verification(&p.view.preview_id).is_err())
+        {
+            self.clear_preview(None);
+        }
+    }
+    fn account_changed(&mut self, req: &str, previous: Option<AccountId>) {
+        self.source = None;
+        self.pending = None;
+        self.events.clear();
+        for receipt in self.receipts.values_mut() {
+            receipt.response = None;
+        }
+        self.cursors.clear();
+        if previous.as_ref() != self.active().ok() {
+            self.history = HistoryStore::default();
+            self.calls = CallManager::default();
+            self.profile = PresenceProfile::Available;
+            self.token = None;
+            self.invalidated = false;
+            self.diagnostics = Diagnostics::default();
+        }
+        self.health = offline();
+        self.emit(
+            Some(req),
+            EngineEvent::AccountChanged {
+                account: self.accounts.active_account().cloned(),
+            },
+        );
+        self.reachability(Some(req));
+    }
+    pub fn dispatch_ui_json(&mut self, json: &str) -> String {
+        let response = match serde_json::from_str(json) {
+            Ok(cmd) => self.dispatch(cmd),
+            Err(_) => UiResponse::Error { error: invalid() },
+        };
+        serde_json::to_string(&response).unwrap_or_else(|_| {
+            serde_json::json!({"type":"error","error":unavailable()}).to_string()
+        })
+    }
+    pub fn dispatch(&mut self, cmd: UiCommand) -> UiResponse {
+        self.purge_expired();
+        let Some(id) = cmd.request_id().map(str::to_owned) else {
+            return self
+                .execute(cmd)
+                .unwrap_or_else(|error| UiResponse::Error { error });
+        };
+        if !valid_id(&id) {
+            return UiResponse::Error { error: invalid() };
+        }
+        // Fingerprint instead of retaining dial targets and DTMF in the replay table.
+        let Ok(bytes) = serde_json::to_vec(&cmd) else {
+            return UiResponse::Error { error: invalid() };
+        };
+        let fingerprint = self.hasher.hash_one(bytes);
+        if let Some(old) = self.receipts.get(&id) {
+            if old.fingerprint == fingerprint {
+                if let Some(response) = old.response.as_deref() {
+                    return response.clone();
+                }
+            }
+            return UiResponse::Error {
+                error: error("request_conflict", false, "Use a new request ID"),
+            };
+        }
+        let response = self.execute(cmd).unwrap_or_else(|error| {
+            self.emit(
+                Some(&id),
+                EngineEvent::ActionFailed {
+                    error: error.clone(),
+                },
+            );
+            UiResponse::Error { error }
+        });
+        self.receipts.insert(
+            id,
+            Receipt {
+                fingerprint,
+                response: Some(Box::new(response.clone())),
+            },
+        );
+        response
+    }
+    fn execute(&mut self, cmd: UiCommand) -> Outcome<UiResponse> {
+        use UiCommand::*;
+        match cmd {
+            GetSnapshot {} => {
+                return Ok(UiResponse::Snapshot {
+                    snapshot: self.snapshot(),
+                })
+            }
+            PreviewImport {
+                source_handle,
+                request_id,
+            } => {
+                if self
+                    .source
+                    .as_ref()
+                    .is_none_or(|s| s.handle != source_handle)
+                {
+                    return Err(import_error(ImportError::InvalidPreview));
+                }
+                let source = self.source.take().ok_or_else(invalid)?;
+                let import = self
+                    .accounts
+                    .preview_import(source.import)
+                    .map_err(import_error)?;
+                self.clear_preview(Some(&request_id));
+                self.pending = Some(Pending {
+                    view: import.clone(),
+                    verified: false,
+                });
+                self.emit(
+                    Some(&request_id),
+                    EngineEvent::PreviewChanged {
+                        preview: Some(import.clone()),
+                    },
+                );
+                return Ok(UiResponse::AccountPreview { import });
+            }
+            CancelPreview {
+                preview_id,
+                request_id,
+            } => {
+                self.accounts
+                    .cancel_preview(preview_id)
+                    .map_err(import_error)?;
+                self.clear_preview(Some(&request_id));
+            }
+            CommitImport {
+                preview_id,
+                options,
+                request_id,
+            } => {
+                self.ensure_idle()?;
+                let p = self
+                    .pending
+                    .as_ref()
+                    .filter(|p| p.view.preview_id == preview_id)
+                    .ok_or_else(|| import_error(ImportError::InvalidPreview))?;
+                if !p.verified {
+                    return Err(import_error(ImportError::VerificationFailed));
+                }
+                let previous = self.active().ok().cloned();
+                let result = self.accounts.commit_with_options(
+                    preview_id,
+                    p.verified,
+                    CommitOptions {
+                        confirm_extension_identity: options.confirm_extension_identity,
+                        replace: options.replace,
+                    },
+                );
+                self.clear_preview(Some(&request_id));
+                let account = result.map_err(import_error)?;
+                self.account_changed(&request_id, previous);
+                return Ok(UiResponse::AccountState { account });
+            }
+            RemoveAccount {
+                account_id,
+                request_id,
+            } => {
+                self.ensure_idle()?;
+                self.accounts
+                    .remove_account(account_id.clone())
+                    .map_err(import_error)?;
+                self.account_changed(&request_id, Some(account_id));
+            }
+            SetPresence {
+                profile,
+                request_id,
+            } => {
+                self.active()?;
+                self.profile = profile;
+                self.reachability(Some(&request_id));
+            }
+            ListHistory {
+                filter,
+                cursor,
+                query,
+            } => {
+                let after = cursor
+                    .map(|key| {
+                        self.cursors
+                            .iter()
+                            .find(|(k, _)| *k == key)
+                            .map(|(_, c)| c)
+                            .ok_or_else(invalid)
+                    })
+                    .transpose()?;
+                let filter = match filter {
+                    HistoryFilter::All => Filter::All,
+                    HistoryFilter::Missed => Filter::Missed,
+                };
+                let page = self
+                    .history
+                    .list(
+                        self.active()?,
+                        filter,
+                        query.as_deref().unwrap_or_default(),
+                        after,
+                        None,
+                    )
+                    .map_err(|_| invalid())?;
+                let items = page.items.into_iter().cloned().collect();
+                let next = if let Some(cursor) = page.next {
+                    let key = opaque()?;
+                    if self.cursors.len() == CAPACITY {
+                        self.cursors.pop_front();
+                    }
+                    self.cursors.push_back((key.clone(), cursor));
+                    Some(key)
+                } else {
+                    None
+                };
+                return Ok(UiResponse::HistoryPage { items, next });
+            }
+            PreviewDiagnostics {} => return self.preview_diagnostics(),
+            ExportDiagnostics {} => return self.export_diagnostics(),
+            call => self.call_command(call)?,
+        }
+        Ok(UiResponse::Ok {})
+    }
+    fn ensure_idle(&self) -> Outcome<()> {
+        if !self.live.is_empty() {
+            return Err(error("busy", true, "End active calls first"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

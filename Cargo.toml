@@ -8,6 +8,7 @@ members = [
     "crates/core-media",
     "crates/core-history",
     "crates/core-diag",
+    "crates/core-nshm-bridge",
 ]
 resolver = "2"
 

@@ -1,0 +1,239 @@
+use core_account::{ImportPreview, PreviewId};
+use core_model::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportOptions {
+    #[serde(default)]
+    pub confirm_extension_identity: bool,
+    pub replace: Option<AccountId>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum HistoryFilter {
+    All,
+    Missed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AudioRoute {
+    Default,
+    Earpiece,
+    Speaker,
+    Bluetooth,
+    DesktopDevice(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum UiCommand {
+    PreviewImport {
+        request_id: String,
+        source_handle: String,
+    },
+    CancelPreview {
+        request_id: String,
+        preview_id: PreviewId,
+    },
+    CommitImport {
+        request_id: String,
+        preview_id: PreviewId,
+        options: ImportOptions,
+    },
+    RemoveAccount {
+        request_id: String,
+        account_id: AccountId,
+    },
+    SetPresence {
+        request_id: String,
+        profile: PresenceProfile,
+    },
+    Dial {
+        request_id: String,
+        account_id: AccountId,
+        target: String,
+    },
+    Answer {
+        request_id: String,
+        call_id: CallId,
+    },
+    Decline {
+        request_id: String,
+        call_id: CallId,
+    },
+    End {
+        request_id: String,
+        call_id: CallId,
+    },
+    Mute {
+        request_id: String,
+        call_id: CallId,
+        muted: bool,
+    },
+    Hold {
+        request_id: String,
+        call_id: CallId,
+        held: bool,
+    },
+    SendDtmf {
+        request_id: String,
+        call_id: CallId,
+        digit: char,
+    },
+    SelectRoute {
+        request_id: String,
+        call_id: CallId,
+        route: AudioRoute,
+    },
+    TransferBlind {
+        request_id: String,
+        call_id: CallId,
+        target: String,
+    },
+    StartConsult {
+        request_id: String,
+        call_id: CallId,
+        target: String,
+    },
+    CompleteTransfer {
+        request_id: String,
+        orig_call_id: CallId,
+        consult_call_id: CallId,
+    },
+    CancelConsult {
+        request_id: String,
+        orig_call_id: CallId,
+        consult_call_id: CallId,
+    },
+
+    ListHistory {
+        cursor: Option<String>,
+        filter: HistoryFilter,
+        query: Option<String>,
+    },
+    GetSnapshot {},
+    PreviewDiagnostics {},
+    ExportDiagnostics {},
+}
+impl UiCommand {
+    pub(crate) fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::PreviewImport { request_id, .. }
+            | Self::CancelPreview { request_id, .. }
+            | Self::CommitImport { request_id, .. }
+            | Self::RemoveAccount { request_id, .. }
+            | Self::SetPresence { request_id, .. }
+            | Self::Dial { request_id, .. }
+            | Self::Answer { request_id, .. }
+            | Self::Decline { request_id, .. }
+            | Self::End { request_id, .. }
+            | Self::Mute { request_id, .. }
+            | Self::Hold { request_id, .. }
+            | Self::SendDtmf { request_id, .. }
+            | Self::SelectRoute { request_id, .. }
+            | Self::TransferBlind { request_id, .. }
+            | Self::StartConsult { request_id, .. }
+            | Self::CompleteTransfer { request_id, .. }
+            | Self::CancelConsult { request_id, .. } => Some(request_id),
+            Self::ListHistory { .. }
+            | Self::GetSnapshot {}
+            | Self::PreviewDiagnostics {}
+            | Self::ExportDiagnostics {} => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiveCall {
+    pub summary: CallSummary,
+    pub peer_name: Option<String>,
+    pub peer_number: Option<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    pub revision: u64,
+    pub account: Option<AccountState>,
+    pub profile: PresenceProfile,
+    pub health: ConnectionHealth,
+    pub status: PrimaryStatus,
+    pub calls: Vec<LiveCall>,
+    pub route: AudioRoute,
+    pub missed_count: usize,
+    pub preview: Option<ImportPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticScopePreview {
+    pub included: Vec<String>,
+    pub excluded: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum UiResponse {
+    Ok {},
+    AccountPreview {
+        import: ImportPreview,
+    },
+    AccountState {
+        account: AccountState,
+    },
+    HistoryPage {
+        items: Vec<CallHistoryItem>,
+        next: Option<String>,
+    },
+    Snapshot {
+        snapshot: UiSnapshot,
+    },
+    DiagnosticScopePreview {
+        scope: DiagnosticScopePreview,
+    },
+    Diagnostics {
+        json: String,
+    },
+    Error {
+        error: EngineError,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum EngineEvent {
+    AccountChanged {
+        account: Option<AccountState>,
+    },
+    PreviewChanged {
+        preview: Option<ImportPreview>,
+    },
+    ReachabilityChanged {
+        health: ConnectionHealth,
+        profile: PresenceProfile,
+        status: PrimaryStatus,
+    },
+    CallChanged {
+        call: LiveCall,
+    },
+    CallEnded {
+        call_id: CallId,
+    },
+    MediaChanged {
+        call_id: Option<CallId>,
+        route: AudioRoute,
+        fallback_notice: bool,
+    },
+    TransferChanged {
+        orig_call_id: CallId,
+        consult_call_id: Option<CallId>,
+        state: TransferState,
+    },
+    HistoryChanged {
+        missed_count: usize,
+    },
+    ActionFailed {
+        error: EngineError,
+    },
+}
+pub type UiEvent = EventEnvelope<EngineEvent>;

@@ -66,6 +66,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-nshm-bridge"
+version = "0.1.0"
+dependencies = [
+ "core-account",
+ "core-call",
+ "core-diag",
+ "core-history",
+ "core-media",
+ "core-model",
+ "getrandom",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "core-sip"
 version = "0.1.0"
 dependencies = [

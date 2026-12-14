@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "crates/net-runtime",
+    "crates/probe-cli",
     "crates/host-desktop",
     "crates/host-mobile",
     "crates/core-model",

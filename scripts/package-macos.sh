@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT=/tmp/softphone-macos-dist
+OUT="$ROOT/dist/macos"
 MODE=host
 while (($#)); do
     case "$1" in
@@ -60,6 +60,10 @@ fi
 plutil -replace CFBundleExecutable -string "$EXE" "$BUNDLE/Contents/Info.plist"
 plutil -lint "$BUNDLE/Contents/Info.plist"
 python3 "$ROOT/scripts/audit-macos.py" "$BUNDLE" "$MODE"
+BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$BUNDLE/Contents/Info.plist")
+if [[ $MODE == gui ]]; then
+    codesign --force --sign - --identifier "$BUNDLE_ID" "$MAC/SoftphoneAppKit"
+fi
 codesign --force --sign - "$BUNDLE"
 codesign --verify --deep --strict "$BUNDLE"
 python3 "$ROOT/scripts/audit-macos.py" "$BUNDLE" "$MODE" --signed

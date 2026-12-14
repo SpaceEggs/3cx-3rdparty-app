@@ -42,6 +42,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio-engine"
+version = "0.1.0"
+dependencies = [
+ "core-media",
+ "core-model",
+ "core-transport",
+ "getrandom 0.4.3",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

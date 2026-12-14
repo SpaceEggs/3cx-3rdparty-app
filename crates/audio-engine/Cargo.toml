@@ -1,0 +1,11 @@
+[package]
+name = "audio-engine"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+core-media = { path = "../core-media" }
+core-model = { path = "../core-model" }
+core-transport = { path = "../core-transport" }
+getrandom = "0.4"

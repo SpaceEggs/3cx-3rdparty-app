@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/audio-engine",
     "crates/net-runtime",
     "crates/probe-cli",
     "crates/host-desktop",

@@ -5,7 +5,8 @@ use core_transport::{
     sbc::{AppTunnelConfig, SbcConfig, DEFAULT_TUNNEL_PORT},
 };
 use net_runtime::{
-    probe, probe_app_tunnel, probe_call_app_tunnel, probe_call_sbc, CallPlan, Identity,
+    probe, probe_app_tunnel, probe_call_app_tunnel, probe_call_sbc, probe_incoming_app_tunnel,
+    CallPlan, Identity, IncomingAction, IncomingPlan,
 };
 use std::{
     env,
@@ -22,7 +23,9 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = concat!(
     "3cx-probe [--list-audio-devices | ACCOUNT [[--sbc CONFIG] --ca SERVER_CA --chain CLIENT_CHAIN ",
-    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N] [--dial TARGET [--duration SECS] [--dtmf DIGITS] [--live-audio]]]]"
+    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N] ",
+    "[--dial TARGET [--duration SECS] [--dtmf DIGITS] [--hold-after SECS] [--live-audio] | ",
+    "--wait-incoming SECS [--reject CODE | --duration SECS [--dtmf DIGITS] [--live-audio]]]]]"
 );
 fn read(path: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -93,6 +96,9 @@ fn run() -> Result<ExitCode, &'static str> {
                 | "--dial"
                 | "--duration"
                 | "--dtmf"
+                | "--hold-after"
+                | "--wait-incoming"
+                | "--reject"
         ) || flags.insert(k.as_str(), v.as_str()).is_some()
         {
             return Err(USAGE);
@@ -154,14 +160,81 @@ fn run() -> Result<ExitCode, &'static str> {
                 .ok()
                 .filter(|s| (1..=60).contains(s))
                 .ok_or(USAGE)?;
+            let hold_after = flags
+                .get("--hold-after")
+                .map(|v| {
+                    v.parse::<u64>()
+                        .ok()
+                        .filter(|s| *s >= 1 && *s < secs)
+                        .map(Duration::from_secs)
+                        .ok_or(USAGE)
+                })
+                .transpose()?;
             Ok(CallPlan {
                 target: (*target).to_owned(),
                 duration: Duration::from_secs(secs),
                 dtmf: flags.get("--dtmf").map(|d| (*d).to_owned()),
                 live_audio,
+                hold_after,
+                hold_duration: Duration::from_secs(1),
             })
         })
         .transpose()?;
+
+    let incoming_plan = flags
+        .get("--wait-incoming")
+        .map(|wait| -> Result<IncomingPlan, &'static str> {
+            let wait_secs = wait
+                .parse::<u64>()
+                .ok()
+                .filter(|s| (1..=120).contains(s))
+                .ok_or(USAGE)?;
+            let action = if let Some(code_str) = flags.get("--reject") {
+                let code = code_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|c| matches!(*c, 486 | 603))
+                    .ok_or(USAGE)?;
+                IncomingAction::Reject(code)
+            } else {
+                let secs = flags
+                    .get("--duration")
+                    .unwrap_or(&"5")
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|s| (1..=60).contains(s))
+                    .ok_or(USAGE)?;
+                IncomingAction::Answer {
+                    duration: Duration::from_secs(secs),
+                    dtmf: flags.get("--dtmf").map(|d| (*d).to_owned()),
+                    live_audio,
+                }
+            };
+            Ok(IncomingPlan {
+                wait: Duration::from_secs(wait_secs),
+                action,
+            })
+        })
+        .transpose()?;
+
+    if call_plan.is_some() && incoming_plan.is_some() {
+        return Err(USAGE);
+    }
+
+    let print_summary = |summary: net_runtime::CallSummary| {
+        println!(
+            "call_summary codec={:?} tx_packets={} rx_packets={} rx_lost={} rx_jitter_ms={} rx_audible_frames={} rx_status={:?} dtmf_sent={} hold_cycles={}",
+            summary.codec,
+            summary.tx_packets,
+            summary.rx_packets,
+            summary.rx_lost,
+            summary.rx_jitter_ms,
+            summary.rx_audible_frames,
+            summary.rx_status,
+            summary.dtmf_sent,
+            summary.hold_cycles,
+        );
+    };
 
     let result = if let Some(plan) = call_plan {
         let outcome = if let Some(config) = config {
@@ -171,18 +244,13 @@ fn run() -> Result<ExitCode, &'static str> {
             println!("mode=app_tunnel extra_sbc=false independent=verified call=true");
             probe_call_app_tunnel(&account, identity, &plan, &stop, report)
         };
-        outcome.map(|summary| {
-            println!(
-                "call_summary codec={:?} tx_packets={} rx_packets={} rx_lost={} rx_jitter_ms={} rx_audible_frames={} rx_status={:?} dtmf_sent={}",
-                summary.codec,
-                summary.tx_packets,
-                summary.rx_packets,
-                summary.rx_lost,
-                summary.rx_jitter_ms,
-                summary.rx_audible_frames,
-                summary.rx_status,
-                summary.dtmf_sent,
-            );
+        outcome.map(print_summary)
+    } else if let Some(plan) = incoming_plan {
+        println!("mode=app_tunnel extra_sbc=false independent=verified incoming=true");
+        probe_incoming_app_tunnel(&account, identity, &plan, &stop, report).map(|maybe| {
+            if let Some(summary) = maybe {
+                print_summary(summary);
+            }
         })
     } else if let Some(config) = config {
         println!("mode=sbc extra_sbc=true");

@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 //! One AppTunnel or SBC connection. Never switch modes on failure.
 mod call;
+pub mod call_control;
 #[cfg(test)]
 mod loopback;
 mod tls;
 pub use call::{CallPlan, CallSummary};
+pub use call_control::{IncomingAction, IncomingPlan};
 pub use tls::Identity;
 
 use core_account::{SecretString, StagedImport};
@@ -62,8 +64,12 @@ pub enum Event {
     Registered,
     Calling,
     Ringing,
+    WaitingIncoming,
+    IncomingRinging,
     Answered,
     MediaAudible,
+    Held,
+    Resumed,
     HangingUp,
     CallEnded,
     Renewed,
@@ -189,7 +195,31 @@ pub fn probe_call_app_tunnel(
     .ok_or(Error::Control)
 }
 
-/// Register via SBC reference bridge, place one outbound voice call, hang up, and deregister.
+/// Register via AppTunnel, wait for one incoming INVITE, answer/reject, and deregister.
+pub fn probe_incoming_app_tunnel(
+    account: &StagedImport,
+    identity: Identity,
+    plan: &IncomingPlan,
+    stop: &AtomicBool,
+    report: impl FnMut(Event),
+) -> Result<Option<CallSummary>> {
+    run_with_action(
+        account,
+        None,
+        identity,
+        0,
+        SessionAction::Incoming(plan),
+        stop,
+        report,
+        connect,
+    )
+}
+
+enum SessionAction<'a> {
+    None,
+    Outbound(&'a CallPlan),
+    Incoming(&'a IncomingPlan),
+}
 pub fn probe_call_sbc(
     account: &StagedImport,
     config: SbcConfig,
@@ -242,6 +272,26 @@ fn run_with<C: Control, U: Datagram>(
     identity: Identity,
     renewals: u32,
     call: Option<&CallPlan>,
+    stop: &AtomicBool,
+    report: impl FnMut(Event),
+    open: impl FnOnce((&str, u16)) -> Result<(Ipv4Addr, C, Option<U>)>,
+) -> Result<Option<CallSummary>> {
+    let action = match call {
+        Some(plan) => SessionAction::Outbound(plan),
+        None => SessionAction::None,
+    };
+    run_with_action(
+        account, config, identity, renewals, action, stop, report, open,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_action<C: Control, U: Datagram>(
+    account: &StagedImport,
+    config: Option<SbcConfig>,
+    identity: Identity,
+    renewals: u32,
+    session_action: SessionAction<'_>,
     stop: &AtomicBool,
     mut report: impl FnMut(Event),
     open: impl FnOnce((&str, u16)) -> Result<(Ipv4Addr, C, Option<U>)>,
@@ -324,7 +374,8 @@ fn run_with<C: Control, U: Datagram>(
         &mut sip,
         seconds,
         renewals,
-        call.map(|plan| (account, domain.as_str(), port, local, &call_creds, plan)),
+        (account, domain.as_str(), port, local, &call_creds),
+        session_action,
         stop,
     )
 }
@@ -432,7 +483,8 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
         sip: &mut RegistrationMachine,
         seconds: u32,
         mut remaining: u32,
-        mut call: Option<(&StagedImport, &str, u16, Ipv4Addr, &Credentials, &CallPlan)>,
+        ctx: (&StagedImport, &str, u16, Ipv4Addr, &Credentials),
+        mut pending_action: SessionAction<'_>,
         stop: &AtomicBool,
     ) -> Result<Option<CallSummary>> {
         enum Stage {
@@ -456,12 +508,13 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
             }
             let stopping = stop.load(Ordering::Relaxed);
             let timeout = deadline.is_some_and(|t| now >= t);
+            let has_action = !matches!(pending_action, SessionAction::None);
             let action = match stage {
                 Stage::Auth | Stage::Activation(_) if stopping => return Err(Error::Cancelled),
                 Stage::Register | Stage::Online
                     if stopping
                         || timeout
-                        || (remaining == 0 && call.is_none() && matches!(stage, Stage::Online)) =>
+                        || (remaining == 0 && !has_action && matches!(stage, Stage::Online)) =>
                 {
                     if timeout {
                         failure = Some(Error::Timeout)
@@ -470,13 +523,27 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                     (self.report)(Event::Deregistering);
                     sip.deregister()?
                 }
-                Stage::Online if call.is_some() => {
-                    let (account, domain, port, local, creds, plan) = call.take().unwrap();
-                    match self.run_call(
-                        account, domain, port, local, creds, plan, stop, &mut buf, &mut queue,
-                    ) {
-                        Ok(s) => summary = Some(s),
-                        Err(e) => failure = Some(e),
+                Stage::Online if has_action => {
+                    let (account, domain, port, local, creds) = ctx;
+                    match std::mem::replace(&mut pending_action, SessionAction::None) {
+                        SessionAction::Outbound(plan) => {
+                            match self.run_call(
+                                account, domain, port, local, creds, plan, stop, &mut buf,
+                                &mut queue,
+                            ) {
+                                Ok(s) => summary = Some(s),
+                                Err(e) => failure = Some(e),
+                            }
+                        }
+                        SessionAction::Incoming(plan) => {
+                            match self.run_incoming(
+                                account, port, local, plan, stop, &mut buf, &mut queue,
+                            ) {
+                                Ok(s) => summary = s,
+                                Err(e) => failure = Some(e),
+                            }
+                        }
+                        SessionAction::None => {}
                     }
                     continue;
                 }

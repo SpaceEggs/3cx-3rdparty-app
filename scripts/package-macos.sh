@@ -27,8 +27,8 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
 
-echo "[1/4] Building release softphone-desktop-host (offline)..."
-(cd "$ROOT" && cargo build --offline --release -p softphone-desktop-runtime --bin softphone-desktop-host)
+echo "[1/4] Building release softphone-desktop-host with macOS CoreAudio (offline)..."
+(cd "$ROOT" && cargo build --offline --release -p softphone-desktop-runtime --features device-audio --bin softphone-desktop-host)
 
 HOST_BIN=""
 for candidate in \

@@ -2,6 +2,14 @@
 //! Public IPC contracts. No raw provisioning or authentication data belongs here.
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileLabels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom2: Option<String>,
+}
+
 macro_rules! states {
     ($($name:ident { $($value:ident),+ })+) => {$(
         #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,14 +19,14 @@ macro_rules! states {
 
 states! {
     CapabilityStatus { Verified, Pending, Unsupported, Failed }
-    PresenceProfile { Available, Away, Dnd, Lunch }
+    PresenceProfile { Available, Away, Dnd, Custom1, Custom2 }
     Platform { Windows, MacOs, Ios, Android }
     NetworkKind { Offline, Wifi, Cellular, Ethernet, Other }
     TunnelState { Disabled, Connecting, Connected, Failed, Disconnected }
     RegistrationState { Unregistered, Registering, Registered, Expired, Rejected, CertificateInvalid }
     MediaState { Unknown, Ready, Active, Unavailable }
     PushReachability { Pending, Reachable, ForegroundOnly, Unsupported, Failed }
-    StatusIndicator { Offline, Available, Away, Dnd, Lunch }
+    StatusIndicator { Offline, Available, Away, Dnd, Custom1, Custom2 }
     Readiness { Offline, Reconfigure, CheckCertificate, MediaUnavailable, Checking, ReadyToCall, InCall }
     CallDirection { Incoming, Outgoing }
     CallPhase { Dialing, Ringing, EarlyMedia, Answering, Connected, Recovering, Ending, Ended }
@@ -106,7 +114,8 @@ pub fn derive_primary_status(
             PresenceProfile::Available => StatusIndicator::Available,
             PresenceProfile::Away => StatusIndicator::Away,
             PresenceProfile::Dnd => StatusIndicator::Dnd,
-            PresenceProfile::Lunch => StatusIndicator::Lunch,
+            PresenceProfile::Custom1 => StatusIndicator::Custom1,
+            PresenceProfile::Custom2 => StatusIndicator::Custom2,
         }
     };
     let readiness = match health.registration {

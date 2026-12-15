@@ -126,6 +126,11 @@ impl SoftphoneEngine {
         if health.generation < self.health.generation {
             return Err(error("stale_health", false, "Refresh connection state"));
         }
+        if health.network == core_model::NetworkKind::Offline
+            && health.tunnel != core_model::TunnelState::Connecting
+        {
+            self.profile_labels = core_model::ProfileLabels::default();
+        }
         self.health = health;
         if self.invalidated {
             self.health.push = PushReachability::ForegroundOnly;
@@ -186,9 +191,20 @@ impl SoftphoneEngine {
         );
         Ok(())
     }
-    pub fn sync_presence(&mut self, profile: core_model::PresenceProfile) -> Outcome<()> {
+    pub fn sync_presence(
+        &mut self,
+        profile: core_model::PresenceProfile,
+        labels: core_model::ProfileLabels,
+    ) -> Outcome<()> {
         self.active()?;
-        if self.profile != profile {
+        // The MyPhone socket can deliver a final update after the account disconnects.
+        let labels = if self.health.tunnel == core_model::TunnelState::Disconnected {
+            core_model::ProfileLabels::default()
+        } else {
+            labels
+        };
+        if self.profile != profile || self.profile_labels != labels {
+            self.profile_labels = labels;
             self.profile = profile;
             self.reachability(None);
         }

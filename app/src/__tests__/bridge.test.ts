@@ -65,6 +65,16 @@ test("concurrent writes generate unique engine-safe IDs, reads stay unmodified",
   await client.getSnapshot();
   expect(commands.at(-1)).toEqual({ type: "getSnapshot" });
 });
+test("label-only updates reach the store and account removal clears them", async () => {
+  const { client, states } = setup();
+  await client.getSnapshot();
+  const { profile, health, status } = snapshot(1);
+  const labels = { custom1: "Lunch 22", custom2: "Bussiness Trip" };
+  await client.receive(event(2, { type: "reachabilityChanged", profile, health, status, profile_labels: labels }));
+  expect(states.at(-1)?.profile_labels).toEqual(labels);
+  await client.receive(event(3, { type: "accountChanged", account: null }));
+  expect(states.at(-1)?.profile_labels).toEqual({});
+});
 test("gap snapshot supersedes buffered and duplicate events", async () => {
   const { client, advance, states, commands } = setup();
   await client.getSnapshot();

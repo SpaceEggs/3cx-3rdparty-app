@@ -465,14 +465,13 @@ fn run_presence_worker(
 
         if client.is_connected() {
             match client.poll_remote_update(Duration::from_millis(150)) {
-                Ok(Some(remote)) => {
-                    if last_synced != Some(remote) {
-                        last_synced = Some(remote);
-                        if let Some(control) = weak.upgrade() {
-                            if let Ok(c) = control.lock() {
-                                if !c.stopped && c.host.generation() == generation {
-                                    let _ = c.host.sync_presence(generation, remote);
-                                }
+                Ok(Some((remote, labels))) => {
+                    // The bridge deduplicates both profile and label-only changes.
+                    last_synced = Some(remote);
+                    if let Some(control) = weak.upgrade() {
+                        if let Ok(c) = control.lock() {
+                            if !c.stopped && c.host.generation() == generation {
+                                let _ = c.host.sync_presence(generation, remote, labels);
                             }
                         }
                     }
@@ -488,7 +487,7 @@ fn run_presence_worker(
             }
         } else if !auth_failed && std::time::Instant::now() >= next_reconnect {
             match client.fetch_presence() {
-                Ok((remote, rotated)) => {
+                Ok((remote, labels, rotated)) => {
                     last_synced = Some(remote);
                     if let Some(control) = weak.upgrade() {
                         if let Ok(mut c) = control.lock() {
@@ -496,7 +495,7 @@ fn run_presence_worker(
                                 if let Some(tok) = rotated {
                                     let _ = c.host.update_refresh_token(generation, tok);
                                 }
-                                let _ = c.host.sync_presence(generation, remote);
+                                let _ = c.host.sync_presence(generation, remote, labels);
                             }
                         }
                     }
@@ -554,9 +553,19 @@ fn handle_presence_set(
     if c.stopped || c.host.generation() != generation {
         return false;
     }
+    if res.is_err() {
+        if let Some(prev) = *last_synced {
+            let _ = c
+                .host
+                .sync_presence(generation, prev, client.profile_labels());
+        }
+    }
     match res {
         Ok(rotated) => {
             *last_synced = Some(target);
+            let _ = c
+                .host
+                .sync_presence(generation, target, client.profile_labels());
             *auth_failed = false;
             if let Some(tok) = rotated {
                 let _ = c.host.update_refresh_token(generation, tok);
@@ -565,9 +574,6 @@ fn handle_presence_set(
         Err(MyPhoneError::Auth) => {
             *auth_failed = true;
             *next_reconnect = std::time::Instant::now() + Duration::from_secs(60);
-            if let Some(prev) = *last_synced {
-                let _ = c.host.sync_presence(generation, prev);
-            }
             let _ = c.host.action_failed(
                 generation,
                 "PresenceAuthExpired",
@@ -576,9 +582,6 @@ fn handle_presence_set(
             );
         }
         Err(MyPhoneError::ProfileNotFound) => {
-            if let Some(prev) = *last_synced {
-                let _ = c.host.sync_presence(generation, prev);
-            }
             let _ = c.host.action_failed(
                 generation,
                 "PresenceProfileMissing",
@@ -587,9 +590,6 @@ fn handle_presence_set(
             );
         }
         Err(MyPhoneError::Protocol) => {
-            if let Some(prev) = *last_synced {
-                let _ = c.host.sync_presence(generation, prev);
-            }
             let _ = c.host.action_failed(
                 generation,
                 "PresenceProtocolError",
@@ -598,9 +598,6 @@ fn handle_presence_set(
             );
         }
         Err(MyPhoneError::Network) => {
-            if let Some(prev) = *last_synced {
-                let _ = c.host.sync_presence(generation, prev);
-            }
             let _ = c.host.action_failed(
                 generation,
                 "PresenceSyncFailed",

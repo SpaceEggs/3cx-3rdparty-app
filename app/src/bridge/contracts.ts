@@ -2,7 +2,11 @@
 export type AccountId = string;
 export type CallId = string;
 export type PreviewId = string;
-export type PresenceProfile = "Available" | "Away" | "Dnd" | "Lunch";
+export type PresenceProfile = "Available" | "Away" | "Dnd" | "Custom1" | "Custom2";
+export interface ProfileLabels {
+  custom1?: string;
+  custom2?: string;
+}
 export type CapabilityStatus = "Verified" | "Pending" | "Unsupported" | "Failed";
 export type AudioRoute = "Default" | "Earpiece" | "Speaker" | "Bluetooth" | { DesktopDevice: string };
 export type CallDirection = "Incoming" | "Outgoing";
@@ -84,6 +88,7 @@ export interface UiSnapshot {
   revision: number;
   account: AccountState | null;
   profile: PresenceProfile;
+  profile_labels?: ProfileLabels;
   health: ConnectionHealth;
   status: PrimaryStatus;
   calls: LiveCall[];
@@ -135,7 +140,7 @@ export type UiResponse =
 export type EngineEvent =
   | { type: "accountChanged"; account: AccountState | null }
   | { type: "previewChanged"; preview: ImportPreview | null }
-  | { type: "reachabilityChanged"; health: ConnectionHealth; profile: PresenceProfile; status: PrimaryStatus }
+  | { type: "reachabilityChanged"; health: ConnectionHealth; profile: PresenceProfile; profile_labels?: ProfileLabels; status: PrimaryStatus }
   | { type: "callChanged"; call: LiveCall }
   | { type: "callEnded"; call_id: CallId }
   | { type: "mediaChanged"; call_id: CallId | null; route: AudioRoute; fallback_notice: boolean }

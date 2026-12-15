@@ -291,9 +291,10 @@ impl<
         &self,
         generation: u64,
         profile: core_model::PresenceProfile,
+        labels: core_model::ProfileLabels,
     ) -> Result<()> {
         self.current(generation)?;
-        Ok(self.lock().sync_presence(profile)?)
+        Ok(self.lock().sync_presence(profile, labels)?)
     }
     pub fn action_failed(
         &self,

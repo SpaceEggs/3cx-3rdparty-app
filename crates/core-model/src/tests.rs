@@ -18,7 +18,8 @@ fn profiles_and_mobile_reachability_are_independent() {
         (PresenceProfile::Dnd, StatusIndicator::Dnd),
         (PresenceProfile::Available, StatusIndicator::Available),
         (PresenceProfile::Away, StatusIndicator::Away),
-        (PresenceProfile::Lunch, StatusIndicator::Lunch),
+        (PresenceProfile::Custom1, StatusIndicator::Custom1),
+        (PresenceProfile::Custom2, StatusIndicator::Custom2),
     ] {
         for platform in [
             Platform::Android,

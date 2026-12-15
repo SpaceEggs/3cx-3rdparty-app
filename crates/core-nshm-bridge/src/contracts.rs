@@ -157,6 +157,8 @@ pub struct UiSnapshot {
     pub revision: u64,
     pub account: Option<AccountState>,
     pub profile: PresenceProfile,
+    #[serde(default)]
+    pub profile_labels: ProfileLabels,
     pub health: ConnectionHealth,
     pub status: PrimaryStatus,
     pub calls: Vec<LiveCall>,
@@ -186,7 +188,7 @@ pub enum UiResponse {
         next: Option<String>,
     },
     Snapshot {
-        snapshot: UiSnapshot,
+        snapshot: Box<UiSnapshot>,
     },
     DiagnosticScopePreview {
         scope: DiagnosticScopePreview,
@@ -209,6 +211,8 @@ pub enum EngineEvent {
         preview: Option<ImportPreview>,
     },
     ReachabilityChanged {
+        #[serde(default)]
+        profile_labels: ProfileLabels,
         health: ConnectionHealth,
         profile: PresenceProfile,
         status: PrimaryStatus,

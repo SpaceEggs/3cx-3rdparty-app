@@ -292,10 +292,59 @@ fn host_boundary_and_handle_lifetime() {
     clean(&e.dispatch_ui_json("fixture-malformed"));
 }
 #[test]
+fn presence_label_only_changes_and_account_reset() {
+    let (mut e, a) = ready();
+    let labels = ProfileLabels {
+        custom1: Some("Lunch 22".into()),
+        custom2: Some("Trip".into()),
+    };
+    let before = e.revision;
+    for _ in 0..2 {
+        e.sync_presence(PresenceProfile::Available, labels.clone())
+            .unwrap();
+    }
+    let events = e.events_since(before).unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(&events[0].payload, EngineEvent::ReachabilityChanged { profile_labels, .. } if profile_labels == &labels)
+    );
+    assert_eq!(e.snapshot().profile_labels, labels);
+    e.apply_connection_health(
+        &a,
+        ConnectionHealth {
+            generation: 2,
+            tunnel: TunnelState::Disconnected,
+            ..offline()
+        },
+    )
+    .unwrap();
+    e.sync_presence(PresenceProfile::Available, labels.clone())
+        .unwrap();
+    assert_eq!(e.snapshot().profile_labels, ProfileLabels::default());
+    e.apply_connection_health(
+        &a,
+        ConnectionHealth {
+            generation: 3,
+            network: NetworkKind::Wifi,
+            tunnel: TunnelState::Connected,
+            ..offline()
+        },
+    )
+    .unwrap();
+    e.sync_presence(PresenceProfile::Available, labels.clone())
+        .unwrap();
+    assert_eq!(e.snapshot().profile_labels, labels);
+    write(
+        &mut e,
+        json!({"type":"removeAccount","account_id":a,"request_id":"remove"}),
+    );
+    assert_eq!(e.snapshot().profile_labels, ProfileLabels::default());
+}
+#[test]
 fn presence_offline_and_gap_recovery() {
     let (mut e, a) = ready();
     let before = e.revision;
-    for profile in ["Available", "Away", "Dnd", "Lunch"] {
+    for profile in ["Available", "Away", "Dnd", "Custom1", "Custom2"] {
         write(
             &mut e,
             json!({"type":"setPresence","profile":profile,"request_id":profile}),
@@ -307,6 +356,14 @@ fn presence_offline_and_gap_recovery() {
     for (i, event) in e.events_since(before).unwrap().iter().enumerate() {
         assert_eq!(event.revision, before + i as u64 + 1);
     }
+    e.sync_presence(
+        PresenceProfile::Custom2,
+        ProfileLabels {
+            custom1: None,
+            custom2: Some("Trip".into()),
+        },
+    )
+    .unwrap();
     for generation in 2..CAPACITY as u64 + 3 {
         e.apply_connection_health(
             &a,
@@ -320,7 +377,8 @@ fn presence_offline_and_gap_recovery() {
     assert_eq!(e.events_since(before).unwrap_err().code, "revision_gap");
     let r = rpc(&mut e, json!({"type":"getSnapshot"}));
     let s: UiSnapshot = serde_json::from_value(r["snapshot"].clone()).unwrap();
-    assert_eq!(s.profile, PresenceProfile::Lunch);
+    assert_eq!(s.profile, PresenceProfile::Custom2);
+    assert_eq!(s.profile_labels, ProfileLabels::default());
     assert_eq!(s.status.indicator, StatusIndicator::Offline);
     assert_eq!(s.status.readiness, Readiness::Offline);
     assert!(e.events_since(s.revision).unwrap().is_empty());

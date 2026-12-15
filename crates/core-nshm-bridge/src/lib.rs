@@ -119,6 +119,7 @@ pub struct SoftphoneEngine {
     invalidated: bool,
     health: ConnectionHealth,
     profile: PresenceProfile,
+    profile_labels: ProfileLabels,
     calls: CallManager,
     live: HashMap<CallId, CallHistoryItem>,
     transfers: HashMap<CallId, (TransferState, Option<CallId>)>,
@@ -150,6 +151,7 @@ impl SoftphoneEngine {
             invalidated: false,
             health: offline(),
             profile: PresenceProfile::Available,
+            profile_labels: ProfileLabels::default(),
             calls: CallManager::default(),
             live: HashMap::new(),
             transfers: HashMap::new(),
@@ -190,6 +192,7 @@ impl SoftphoneEngine {
             EngineEvent::ReachabilityChanged {
                 health: self.health.clone(),
                 profile: self.profile,
+                profile_labels: self.profile_labels.clone(),
                 status,
             },
         )
@@ -226,6 +229,7 @@ impl SoftphoneEngine {
             revision: self.revision,
             account: self.accounts.active_account().cloned(),
             profile: self.profile,
+            profile_labels: self.profile_labels.clone(),
             health: self.health.clone(),
             status: self.status(),
             calls: self
@@ -285,6 +289,7 @@ impl SoftphoneEngine {
             self.invalidated = false;
             self.diagnostics = Diagnostics::default();
         }
+        self.profile_labels = ProfileLabels::default();
         self.health = offline();
         self.emit(
             Some(req),
@@ -359,7 +364,7 @@ impl SoftphoneEngine {
         match cmd {
             GetSnapshot {} => {
                 return Ok(UiResponse::Snapshot {
-                    snapshot: self.snapshot(),
+                    snapshot: Box::new(self.snapshot()),
                 })
             }
             PreviewImport {

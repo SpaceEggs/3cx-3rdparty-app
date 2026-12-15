@@ -57,10 +57,11 @@ test("calendar boundaries use local yesterday and MM/DD", () => {
   );
 });
 for (const [indicator, title, color] of [
-  ["Available", "可用", "#23b466"],
-  ["Dnd", "请勿打扰", "#eb4148"],
-  ["Away", "离开", "#e8b20d"],
-  ["Lunch", "外出", "#f78430"],
+  ["Available", "可用", "#36B213"],
+  ["Dnd", "请勿打扰", "#E05B4A"],
+  ["Away", "离开", "#FF9A0C"],
+  ["Custom1", "自定义 1", "#2FBBB3"],
+  ["Custom2", "自定义 2", "#1D8FD2"],
 ] as const) {
   test(indicator + " has a second readiness line", () => {
     expect(presence({ indicator, readiness: "ReadyToCall", foreground_only: false })).toEqual({
@@ -70,8 +71,21 @@ for (const [indicator, title, color] of [
     });
   });
 }
+test("custom names are trimmed and keep their slot colors", () => {
+  const labels = { custom1: " Lunch 22 ", custom2: " Bussiness Trip " };
+  const status = { readiness: "InCall", foreground_only: false } as const;
+  for (const [indicator, title, color, fallback] of [
+    ["Custom1", "Lunch 22", "#2FBBB3", "自定义 1"],
+    ["Custom2", "Bussiness Trip", "#1D8FD2", "自定义 2"],
+  ] as const) {
+    expect(presence({ ...status, indicator }, labels)).toEqual({ title, color, subtitle: "通话中" });
+    expect(presence({ ...status, indicator }, { custom1: " ", custom2: "" }).title).toBe(fallback);
+  }
+  expect(presence({ ...status, indicator: "Away" }, labels).title).toBe("离开");
+});
 test("offline and uncallable have the same gray dot", () => {
   const offline = presence({ indicator: "Offline", readiness: "Offline", foreground_only: false });
+  expect(offline.color).toBe("#808080");
   expect(offline.title).toBe("离线");
   expect(
     presence({ indicator: "Available", readiness: "MediaUnavailable", foreground_only: true }),

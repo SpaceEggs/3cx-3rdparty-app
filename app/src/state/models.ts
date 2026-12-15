@@ -1,19 +1,25 @@
-import type { CallHistoryItem, LiveCall, PresenceProfile, PrimaryStatus } from "../bridge/contracts";
+import type { CallHistoryItem, LiveCall, PresenceProfile, PrimaryStatus, ProfileLabels } from "../bridge/contracts";
 
 export const profiles: Record<PresenceProfile, [string, string]> = {
-  Available: ["可用", "#23b466"],
-  Away: ["离开", "#e8b20d"],
-  Dnd: ["请勿打扰", "#eb4148"],
-  Lunch: ["外出", "#f78430"],
+  Available: ["可用", "#36B213"],
+  Away: ["离开", "#FF9A0C"],
+  Dnd: ["请勿打扰", "#E05B4A"],
+  Custom1: ["自定义 1", "#2FBBB3"],
+  Custom2: ["自定义 2", "#1D8FD2"],
 };
-export function presence(s?: PrimaryStatus) {
+export function profileLabel(key: PresenceProfile, labels?: ProfileLabels): string {
+  const name = key === "Custom1" ? labels?.custom1 : key === "Custom2" ? labels?.custom2 : undefined;
+  return name?.trim() || profiles[key][0];
+}
+export function presence(s?: PrimaryStatus, labels?: ProfileLabels) {
   if (s && s.indicator !== "Offline" && (s.readiness === "ReadyToCall" || s.readiness === "InCall")) {
-    const [title, color] = profiles[s.indicator];
+    const title = profileLabel(s.indicator, labels);
+    const color = profiles[s.indicator][1];
     return { title, color, subtitle: s.readiness === "InCall" ? "通话中" : "准备通话" };
   }
   return {
     title: "离线",
-    color: "#9096a0",
+    color: "#808080",
     subtitle: s
       ? {
           Offline: "",

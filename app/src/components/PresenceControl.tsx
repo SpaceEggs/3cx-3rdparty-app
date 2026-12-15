@@ -1,14 +1,14 @@
 import { View, Text } from "nsh";
 import { Popover } from "nsh/base";
 import { theme as t, state, modal, send } from "../state/store";
-import { profiles, presence } from "../state/models";
+import { profiles, presence, profileLabel } from "../state/models";
 import type { PresenceProfile } from "../bridge/contracts";
 import { row, dismiss } from "./Common";
 function Dot(p: { color: string }) {
   return <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: p.color }} />;
 }
 export function PresenceControl() {
-  const info = () => presence(state()?.status);
+  const info = () => presence(state()?.status, state()?.profile_labels);
   return (
     <Popover
       open={modal() === "状态"}
@@ -17,7 +17,7 @@ export function PresenceControl() {
       align="end"
       offset={8}
       margin={12}
-      popupStyle={{ ...t().popover, width: 216, padding: 8, gap: 4 }}
+      popupStyle={{ ...t().popover, width: 232, padding: 8, gap: 4 }}
       trigger={
         <View
           role="button"
@@ -27,8 +27,8 @@ export function PresenceControl() {
           activeStyle={{ opacity: 0.72 }}
         >
           <Dot color={info().color} />
-          <View style={{ gap: 2 }}>
-            <Text style={{ color: t().ink, fontWeight: "600" }}>{info().title}</Text>
+          <View style={{ maxWidth: 152, gap: 2 }}>
+            <Text style={{ numberOfLines: 1, textOverflow: "ellipsis", color: t().ink, fontWeight: "600" }}>{info().title}</Text>
             <If when={info().subtitle}>
               <Text style={{ color: t().secondary, fontSize: 12 }}>{info().subtitle}</Text>
             </If>
@@ -38,13 +38,14 @@ export function PresenceControl() {
     >
       <Each of={Object.keys(profiles) as PresenceProfile[]}>
         {(key) => {
+          const label = () => profileLabel(key(), state()?.profile_labels);
           const active = () => state()?.profile === key();
           return (
             <View
               role="button"
               focusable
               disabled={!state()?.account}
-              accessibilityLabel={profiles[key()][0]}
+              accessibilityLabel={label()}
               accessibilityState={{ selected: active() }}
               onPress={async () => {
                 if (await send({ type: "setPresence", profile: key() })) dismiss();
@@ -63,12 +64,14 @@ export function PresenceControl() {
               <Text
                 style={{
                   flex: 1,
+                  numberOfLines: 1,
+                  textOverflow: "ellipsis",
                   color: active() ? t().accent : t().ink,
                   fontSize: 15,
                   fontWeight: active() ? "600" : "normal",
                 }}
               >
-                {profiles[key()][0]}
+                {label()}
               </Text>
               <If when={active()}>
                 <Text style={{ color: t().accent, fontSize: 14, fontWeight: "600" }}>✓</Text>

@@ -3,7 +3,7 @@
 //! and never prints or logs tokens, cookies, or session keys.
 
 use core_account::SecretString;
-use core_model::PresenceProfile;
+use core_model::{PresenceProfile, ProfileLabels};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
@@ -34,7 +34,13 @@ pub enum MyPhoneError {
 pub struct ProfileEntry {
     pub id: i32,
     pub name: String,
-    pub custom_name: String,
+    pub custom_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemParameters {
+    pub custom1_name: Option<String>,
+    pub custom2_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +311,7 @@ pub struct MyPhoneClient {
     access_token: Option<(SecretString, Instant)>,
     session: Option<MyPhoneSession>,
     ws: Option<WsStream>,
+    params: SystemParameters,
     profiles: Vec<ProfileEntry>,
     current_profile: Option<i32>,
     has_override: bool,
@@ -349,6 +356,7 @@ impl MyPhoneClient {
             access_token: None,
             session: None,
             ws: None,
+            params: SystemParameters::default(),
             profiles: Vec::new(),
             current_profile: None,
             has_override: false,
@@ -369,11 +377,11 @@ impl MyPhoneClient {
     }
 
     /// Open a 3CX V20 MyPhone session + `/ws/webclient` notification stream, trigger
-    /// `102 RequestMyInfo`, and wait for the pushed `201 MyInfo` (`MyExtensionInfo`).
+    /// optional `122 RequestGetSystemParameters` and `102 RequestMyInfo`, and wait for the pushed `201 MyInfo` (`MyExtensionInfo`).
     /// Keeps the notification WebSocket open for instant remote presence updates.
     pub fn fetch_presence(
         &mut self,
-    ) -> Result<(PresenceProfile, Option<SecretString>), MyPhoneError> {
+    ) -> Result<(PresenceProfile, ProfileLabels, Option<SecretString>), MyPhoneError> {
         let mut rotated = None;
         for attempt in 0..2 {
             self.close();
@@ -411,6 +419,15 @@ impl MyPhoneClient {
                 }
             }
 
+            self.params = SystemParameters::default();
+            self.profiles.clear();
+            self.current_profile = None;
+            self.override_profile = None;
+            self.has_override = false;
+            if let Ok((body, token)) = self.mp_post_once(&encode_get_system_parameters()) {
+                rotated = token.or(rotated);
+                self.apply_parameters(&body);
+            }
             let payload = encode_get_my_info();
             let (raw, r2) = match self.mp_post_once(&payload) {
                 Ok(ok) => ok,
@@ -430,12 +447,13 @@ impl MyPhoneClient {
 
             // If the HTTP response itself carries 201 MyInfo, apply it directly; otherwise
             // verify 207 Acknowledge and read the pushed 201 MyInfo frame from /ws/webclient.
+            self.apply_parameters(&raw);
             if let Some(update) = decode_my_info_update(&raw)? {
                 self.apply_my_info_update(update);
                 self.ws = Some(ws);
                 self.last_ws_activity = Instant::now();
                 let active = self.active_presence().unwrap_or(PresenceProfile::Available);
-                return Ok((active, rotated));
+                return Ok((active, self.profile_labels(), rotated));
             }
             if !decode_ack_ok(&raw)? {
                 ws.close();
@@ -462,6 +480,7 @@ impl MyPhoneClient {
                         }
                     }
                     Ok(Some(WsMessage::Binary(bytes))) => {
+                        self.apply_parameters(&bytes);
                         if let Some(update) = decode_my_info_update(&bytes)? {
                             self.apply_my_info_update(update);
                             if !self.profiles.is_empty() || self.current_profile.is_some() {
@@ -481,7 +500,7 @@ impl MyPhoneClient {
                 self.ws = Some(ws);
                 self.last_ws_activity = Instant::now();
                 let active = self.active_presence().unwrap_or(PresenceProfile::Available);
-                return Ok((active, rotated));
+                return Ok((active, self.profile_labels(), rotated));
             }
             ws.close();
             if !retry_auth {
@@ -492,11 +511,11 @@ impl MyPhoneClient {
     }
 
     /// Non-blocking (bounded by `timeout`) poll of the live `/ws/webclient` stream for
-    /// server-pushed `201 MyInfo` presence changes.
+    /// server-pushed MyInfo or SystemParameters changes.
     pub fn poll_remote_update(
         &mut self,
         timeout: Duration,
-    ) -> Result<Option<PresenceProfile>, MyPhoneError> {
+    ) -> Result<Option<(PresenceProfile, ProfileLabels)>, MyPhoneError> {
         let Some(ws) = self.ws.as_mut() else {
             return Err(MyPhoneError::Network);
         };
@@ -518,11 +537,16 @@ impl MyPhoneClient {
             }
             Ok(Some(WsMessage::Binary(bytes))) => {
                 self.last_ws_activity = Instant::now();
+                let params_received = self.apply_parameters(&bytes);
                 if let Some(update) = decode_my_info_update(&bytes)? {
                     self.apply_my_info_update(update);
-                    return Ok(self.active_presence());
+                } else if !params_received {
+                    return Ok(None);
                 }
-                Ok(None)
+                Ok(Some((
+                    self.active_presence().unwrap_or(PresenceProfile::Available),
+                    self.profile_labels(),
+                )))
             }
             Err(e) => {
                 self.close();
@@ -539,13 +563,13 @@ impl MyPhoneClient {
         let mut rotated = None;
         for attempt in 0..2 {
             if self.profiles.is_empty() || !self.is_connected() {
-                let (_, r) = self.fetch_presence()?;
+                let (_, _, r) = self.fetch_presence()?;
                 if r.is_some() {
                     rotated = r;
                 }
             }
-            let profile_id =
-                find_profile_id(&self.profiles, profile).ok_or(MyPhoneError::ProfileNotFound)?;
+            let profile_id = find_profile_id(&self.profiles, profile, &self.params)
+                .ok_or(MyPhoneError::ProfileNotFound)?;
             let payload = encode_change_status(profile_id);
             match self.mp_post_once(&payload) {
                 Ok((raw, r2)) => {
@@ -582,7 +606,7 @@ impl MyPhoneClient {
                         if !incoming.name.is_empty() {
                             existing.name = incoming.name;
                         }
-                        if !incoming.custom_name.is_empty() {
+                        if incoming.custom_name.is_some() {
                             existing.custom_name = incoming.custom_name;
                         }
                     } else {
@@ -612,10 +636,33 @@ impl MyPhoneClient {
 
     fn active_presence(&self) -> Option<PresenceProfile> {
         let active_id = self.active_profile_id()?;
-        self.profiles
-            .iter()
-            .find(|p| p.id == active_id)
-            .and_then(profile_from_entry)
+        let entry = self.profiles.iter().find(|p| p.id == active_id)?;
+        profile_from_entry(entry).or_else(|| {
+            let [first, second] = custom_slots(&self.profiles, &self.params);
+            if first == Some(entry) {
+                Some(PresenceProfile::Custom1)
+            } else if second == Some(entry) {
+                Some(PresenceProfile::Custom2)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn apply_parameters(&mut self, raw: &[u8]) -> bool {
+        let Ok(Some(params)) = decode_system_parameters(raw) else {
+            return false;
+        };
+        self.params = params;
+        true
+    }
+
+    pub fn profile_labels(&self) -> ProfileLabels {
+        let [first, second] = custom_slots(&self.profiles, &self.params);
+        ProfileLabels {
+            custom1: custom_label(first, self.params.custom1_name.as_deref()),
+            custom2: custom_label(second, self.params.custom2_name.as_deref()),
+        }
     }
 
     fn mp_post_once(
@@ -1059,6 +1106,37 @@ fn read_fields(buf: &[u8]) -> Result<Vec<(u32, FieldVal<'_>)>, MyPhoneError> {
     Ok(out)
 }
 
+pub fn encode_get_system_parameters() -> Vec<u8> {
+    let mut msg = Vec::new();
+    push_tag(&mut msg, 1, 0);
+    push_varint(&mut msg, 122);
+    push_bytes(&mut msg, 122, &[]);
+    msg
+}
+
+pub fn decode_system_parameters(raw: &[u8]) -> Result<Option<SystemParameters>, MyPhoneError> {
+    for (field, val) in read_fields(raw)? {
+        if let (210, FieldVal::Bytes(body)) = (field, val) {
+            let mut params = SystemParameters::default();
+            for (key, value) in read_fields(body)? {
+                if let FieldVal::Bytes(bytes) = value {
+                    match key {
+                        3 => {
+                            params.custom1_name = Some(String::from_utf8_lossy(bytes).into_owned())
+                        }
+                        4 => {
+                            params.custom2_name = Some(String::from_utf8_lossy(bytes).into_owned())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(Some(params));
+        }
+    }
+    Ok(None)
+}
+
 /// GenericMessage { MessageId: 102, GetMyInfo: RequestMyInfo { DontSendVM: true } }
 pub fn encode_get_my_info() -> Vec<u8> {
     let mut inner = Vec::new();
@@ -1129,7 +1207,7 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
                                     (2, FieldVal::Bytes(item)) => {
                                         let mut id = 0i32;
                                         let mut name = String::new();
-                                        let mut custom_name = String::new();
+                                        let mut custom_name = None;
                                         for (f4, v4) in read_fields(item)? {
                                             match (f4, v4) {
                                                 (2, FieldVal::Varint(v)) => id = v as i32,
@@ -1137,8 +1215,9 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
                                                     name = String::from_utf8_lossy(b).into_owned()
                                                 }
                                                 (5, FieldVal::Bytes(b)) => {
-                                                    custom_name =
-                                                        String::from_utf8_lossy(b).into_owned()
+                                                    custom_name = Some(
+                                                        String::from_utf8_lossy(b).into_owned(),
+                                                    )
                                                 }
                                                 _ => {}
                                             }
@@ -1198,70 +1277,76 @@ pub fn decode_ack_ok(raw: &[u8]) -> Result<bool, MyPhoneError> {
     }
 }
 
-pub fn profile_from_entry(entry: &ProfileEntry) -> Option<PresenceProfile> {
-    let n = entry.name.trim().to_ascii_lowercase();
-    let c = entry.custom_name.trim().to_ascii_lowercase();
-    if n == "available" {
-        Some(PresenceProfile::Available)
-    } else if n == "away" {
-        Some(PresenceProfile::Away)
-    } else if n == "out of office" || n == "dnd" || n == "do not disturb" {
-        Some(PresenceProfile::Dnd)
-    } else if n == "custom 1"
-        || n == "lunch"
-        || c.contains("lunch")
-        || c.contains("外出")
-        || n == "custom 2"
-        || n.contains("business")
-        || n.contains("bussiness")
-    {
-        Some(PresenceProfile::Lunch)
-    } else {
-        None
+fn profile_from_entry(entry: &ProfileEntry) -> Option<PresenceProfile> {
+    use PresenceProfile::*;
+    match entry.name.trim().to_ascii_lowercase().as_str() {
+        "available" => Some(Available),
+        "away" => Some(Away),
+        "out of office" | "dnd" | "do not disturb" => Some(Dnd),
+        "custom 1" | "custom1" => Some(Custom1),
+        "custom 2" | "custom2" => Some(Custom2),
+        _ => None,
     }
 }
 
-pub fn find_profile_id(entries: &[ProfileEntry], target: PresenceProfile) -> Option<i32> {
-    let match_name = |pred: fn(&str, &str) -> bool| {
-        entries
-            .iter()
-            .find(|e| {
-                pred(
-                    &e.name.trim().to_ascii_lowercase(),
-                    &e.custom_name.trim().to_ascii_lowercase(),
-                )
-            })
-            .map(|e| e.id)
-    };
-    match target {
-        PresenceProfile::Available => match_name(|n, _| n == "available"),
-        PresenceProfile::Away => match_name(|n, _| n == "away"),
-        PresenceProfile::Dnd => {
-            match_name(|n, _| n == "out of office" || n == "dnd" || n == "do not disturb")
-        }
-        PresenceProfile::Lunch => {
-            match_name(|n, c| n == "custom 1" || n == "lunch" || c.contains("lunch"))
-                .or_else(|| {
-                    match_name(|n, c| {
-                        n == "custom 2"
-                            || n.contains("business")
-                            || n.contains("bussiness")
-                            || c.contains("外出")
-                    })
-                })
-                .or_else(|| {
-                    entries
-                        .iter()
-                        .find(|e| {
-                            !matches!(
-                                e.name.trim().to_ascii_lowercase().as_str(),
-                                "available" | "away" | "out of office" | "dnd" | "do not disturb"
-                            )
-                        })
-                        .map(|e| e.id)
-                })
+// Reserve canonical slots first, then PBX names, then assign remaining entries in wire order.
+fn custom_slots<'a>(
+    entries: &'a [ProfileEntry],
+    params: &SystemParameters,
+) -> [Option<&'a ProfileEntry>; 2] {
+    let mut slots = [PresenceProfile::Custom1, PresenceProfile::Custom2]
+        .map(|key| entries.iter().find(|e| profile_from_entry(e) == Some(key)));
+    let mut remaining = entries.iter().filter(|e| profile_from_entry(e).is_none());
+    for (i, name) in [&params.custom1_name, &params.custom2_name]
+        .into_iter()
+        .enumerate()
+    {
+        if let (None, Some(name)) = (slots[i], name) {
+            let name = name.trim().to_lowercase();
+            if !name.is_empty() {
+                slots[i] = remaining.clone().find(|e| {
+                    e.name.trim().to_lowercase() == name
+                        && !slots.iter().flatten().any(|taken| taken.id == e.id)
+                });
+            }
         }
     }
+    for i in 0..2 {
+        if slots[i].is_none() {
+            slots[i] = remaining.find(|e| !slots.iter().flatten().any(|taken| taken.id == e.id));
+        }
+    }
+    slots
+}
+
+fn custom_label(entry: Option<&ProfileEntry>, system: Option<&str>) -> Option<String> {
+    [
+        entry.and_then(|e| e.custom_name.as_deref()),
+        system,
+        entry
+            .filter(|e| profile_from_entry(e).is_none())
+            .map(|e| e.name.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(str::to_owned)
+}
+
+fn find_profile_id(
+    entries: &[ProfileEntry],
+    target: PresenceProfile,
+    params: &SystemParameters,
+) -> Option<i32> {
+    match target {
+        PresenceProfile::Custom1 => custom_slots(entries, params)[0],
+        PresenceProfile::Custom2 => custom_slots(entries, params)[1],
+        _ => entries
+            .iter()
+            .find(|e| profile_from_entry(e) == Some(target)),
+    }
+    .map(|e| e.id)
 }
 
 #[cfg(test)]
@@ -1322,7 +1407,8 @@ mod tests {
             (10, "Available", ""),
             (11, "Away", ""),
             (12, "Out of office", ""),
-            (13, "Custom 1", "Lunch 22"),
+            (13, "Custom 1", " Extension "),
+            (14, "Custom2", " "),
         ] {
             let mut p = Vec::new();
             push_tag(&mut p, 2, 0);
@@ -1352,22 +1438,75 @@ mod tests {
         assert_eq!(decoded.current_profile, Some(10));
         assert_eq!(decoded.has_override, Some(true));
         assert_eq!(decoded.override_profile, Some(12));
+        let params = SystemParameters {
+            custom1_name: Some("Lunch 22".into()),
+            custom2_name: Some(" Bussiness Trip ".into()),
+        };
+        for (i, key) in ALL_PROFILES.into_iter().enumerate() {
+            assert_eq!(
+                find_profile_id(&decoded.profiles, key, &params),
+                Some(10 + i as i32)
+            );
+        }
+        let [one, two] = custom_slots(&decoded.profiles, &params);
         assert_eq!(
-            find_profile_id(&decoded.profiles, PresenceProfile::Available),
-            Some(10)
+            custom_label(one, params.custom1_name.as_deref()).as_deref(),
+            Some("Extension")
         );
         assert_eq!(
-            find_profile_id(&decoded.profiles, PresenceProfile::Away),
-            Some(11)
+            custom_label(two, params.custom2_name.as_deref()).as_deref(),
+            Some("Bussiness Trip")
         );
+        assert_eq!(custom_label(two, None), None);
+    }
+
+    const ALL_PROFILES: [PresenceProfile; 5] = [
+        PresenceProfile::Available,
+        PresenceProfile::Away,
+        PresenceProfile::Dnd,
+        PresenceProfile::Custom1,
+        PresenceProfile::Custom2,
+    ];
+
+    #[test]
+    fn renamed_slots_reserve_explicit_and_system_matches_before_fallback() {
+        let mut entries = [" Trip ", "Break", "Do Not Disturb"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| ProfileEntry {
+                id: i as i32,
+                name: name.into(),
+                custom_name: None,
+            })
+            .collect::<Vec<_>>();
+        let params = SystemParameters {
+            custom1_name: None,
+            custom2_name: Some("TRIP".into()),
+        };
+        let ids = |entries: &[ProfileEntry], params: &SystemParameters| {
+            custom_slots(entries, params).map(|p| p.map(|e| e.id))
+        };
+        assert_eq!(ids(&entries, &Default::default()), [Some(0), Some(1)]);
         assert_eq!(
-            find_profile_id(&decoded.profiles, PresenceProfile::Dnd),
-            Some(12)
+            custom_label(Some(&entries[0]), None).as_deref(),
+            Some("Trip")
         );
-        assert_eq!(
-            find_profile_id(&decoded.profiles, PresenceProfile::Lunch),
-            Some(13)
-        );
+        assert_eq!(ids(&entries, &params), [Some(1), Some(0)]);
+        assert_eq!(ids(&entries[..1], &params), [None, Some(0)]);
+        entries[1].name = "CUSTOM 2".into();
+        assert_eq!(ids(&entries, &params), [Some(0), Some(1)]);
+        assert_eq!(ids(&entries[1..], &params), [None, Some(1)]);
+    }
+
+    fn system_message(first: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        push_bytes(&mut body, 3, first.as_bytes());
+        push_bytes(&mut body, 4, b"Bussiness Trip");
+        let mut msg = Vec::new();
+        push_tag(&mut msg, 1, 0);
+        push_varint(&mut msg, 210);
+        push_bytes(&mut msg, 210, &body);
+        msg
     }
 
     #[test]
@@ -1388,6 +1527,12 @@ mod tests {
 
     #[test]
     fn loopback_tls_ws_myinfo_change_status_and_remote_push() {
+        for delivery in ["http", "ws", "omitted"] {
+            loopback_presence(delivery);
+        }
+    }
+
+    fn loopback_presence(delivery: &'static str) {
         use rustls::{
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
             ServerConfig, ServerConnection,
@@ -1417,8 +1562,8 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let mut active_profile = 10i32;
             let mut ws_thread = None;
-            // Expect 5 connections: token, session, ws, RequestMyInfo, RequestChangeStatus
-            for _ in 0..5 {
+            // Token, session, WebSocket.
+            for _ in 0..3 {
                 let (tcp, _) = listener.accept().unwrap();
                 let mut stream =
                     StreamOwned::new(ServerConnection::new(Arc::clone(&server_cfg)).unwrap(), tcp);
@@ -1463,7 +1608,7 @@ mod tests {
                         br#"{"sessionKey":"sk-1","pass":"p-1"}"#.to_vec(),
                     )
                 } else {
-                    panic!("unexpected early request: {head}");
+                    panic!("unexpected early request");
                 };
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1474,8 +1619,8 @@ mod tests {
                 stream.flush().unwrap();
             }
 
-            // Now handle the 2 MPWebService.asmx POST calls while WS stays open.
-            for _ in 0..2 {
+            // Parameters, MyInfo and one change per slot.
+            for step in 0..7 {
                 let (tcp, _) = listener.accept().unwrap();
                 let mut stream =
                     StreamOwned::new(ServerConnection::new(Arc::clone(&server_cfg)).unwrap(), tcp);
@@ -1492,7 +1637,17 @@ mod tests {
                     (1, FieldVal::Varint(v)) => v,
                     _ => 0,
                 };
-                if msg_id == 102 {
+                let mut ack = encode_ack(true, "Request has been processed successfully");
+                if step == 0 {
+                    assert_eq!(body, &[8, 122, 0xd2, 7, 0]);
+                    let params = system_message("Lunch 22");
+                    match delivery {
+                        "http" => ack = params,
+                        "ws" => ws_push_tx.send(encode_server_ws_frame(2, &params)).unwrap(),
+                        _ => ack = encode_ack(false, "unsupported"),
+                    }
+                } else if step == 1 {
+                    assert_eq!(msg_id, 102);
                     // Push unrelated GroupsInfo (208), ADDP keepalive, then 201 MyInfo over WS!
                     let mut grp = Vec::new();
                     push_tag(&mut grp, 1, 0);
@@ -1506,7 +1661,13 @@ mod tests {
                     let mut items = Vec::new();
                     push_tag(&mut items, 1, 0);
                     push_varint(&mut items, 1);
-                    for (id, name) in [(10, "Available"), (11, "Away"), (12, "Out of office")] {
+                    for (id, name) in [
+                        (10, "Available"),
+                        (11, "Away"),
+                        (12, "Out of office"),
+                        (13, "Custom 1"),
+                        (14, "Custom 2"),
+                    ] {
                         let mut p = Vec::new();
                         push_tag(&mut p, 2, 0);
                         push_varint(&mut p, id);
@@ -1535,20 +1696,26 @@ mod tests {
                             }
                         }
                     }
-                    // Push remote delta (Action=3 Updated, CurrentProfile=11 Away) to verify live sync!
-                    let mut delta = Vec::new();
-                    push_tag(&mut delta, 1, 0);
-                    push_varint(&mut delta, 3);
-                    push_tag(&mut delta, 10, 0);
-                    push_varint(&mut delta, 11);
-                    let mut msg = Vec::new();
-                    push_tag(&mut msg, 1, 0);
-                    push_varint(&mut msg, 201);
-                    push_bytes(&mut msg, 201, &delta);
-                    ws_push_tx.send(encode_server_ws_frame(0x2, &msg)).unwrap();
+                    assert_eq!(active_profile, 16 - step);
+                    if step == 6 {
+                        ws_push_tx
+                            .send(encode_server_ws_frame(2, &system_message("New name")))
+                            .unwrap();
+                        for id in [14, 11] {
+                            let mut delta = Vec::new();
+                            push_tag(&mut delta, 1, 0);
+                            push_varint(&mut delta, 3);
+                            push_tag(&mut delta, 10, 0);
+                            push_varint(&mut delta, id);
+                            let mut msg = Vec::new();
+                            push_tag(&mut msg, 1, 0);
+                            push_varint(&mut msg, 201);
+                            push_bytes(&mut msg, 201, &delta);
+                            ws_push_tx.send(encode_server_ws_frame(2, &msg)).unwrap();
+                        }
+                    }
                 }
 
-                let ack = encode_ack(true, "Request has been processed successfully");
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     ack.len()
@@ -1572,14 +1739,34 @@ mod tests {
             roots,
         )
         .unwrap();
-        let (initial, rotated) = client.fetch_presence().unwrap();
+        let (initial, labels, rotated) = client.fetch_presence().unwrap();
         assert_eq!(initial, PresenceProfile::Available);
-        assert_eq!(rotated.unwrap().expose_secret(), "rt-2");
+        if delivery == "omitted" {
+            assert_eq!(labels, ProfileLabels::default());
+        } else {
+            assert_eq!(labels.custom1.as_deref(), Some("Lunch 22"));
+            assert_eq!(labels.custom2.as_deref(), Some("Bussiness Trip"));
+        }
+        assert!(rotated.unwrap().expose_secret() == "rt-2");
         assert!(client.is_connected());
-        assert!(client.set_presence(PresenceProfile::Dnd).unwrap().is_none());
-        let pushed = client.poll_remote_update(Duration::from_secs(2)).unwrap();
-        assert_eq!(pushed, Some(PresenceProfile::Away));
+        for key in ALL_PROFILES.into_iter().rev() {
+            assert!(client.set_presence(key).unwrap().is_none());
+            assert_eq!(client.active_presence(), Some(key));
+        }
+        for expected in [
+            PresenceProfile::Available,
+            PresenceProfile::Custom2,
+            PresenceProfile::Away,
+        ] {
+            let (profile, labels) = client
+                .poll_remote_update(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            assert_eq!(profile, expected);
+            assert_eq!(labels.custom1.as_deref(), Some("New name"));
+            assert_eq!(labels.custom2.as_deref(), Some("Bussiness Trip"));
+        }
         client.close();
-        assert_eq!(handle.join().unwrap(), 12);
+        assert_eq!(handle.join().unwrap(), 10);
     }
 }

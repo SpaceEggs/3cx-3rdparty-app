@@ -25,11 +25,11 @@ export function reduceEvent(s: UiSnapshot, { revision, payload: e }: UiEvent): U
   const next = { ...s, revision };
   switch (e.type) {
     case "accountChanged":
-      return { ...next, account: e.account };
+      return { ...next, account: e.account, profile_labels: {} };
     case "previewChanged":
       return { ...next, preview: e.preview };
     case "reachabilityChanged":
-      return { ...next, health: e.health, profile: e.profile, status: e.status };
+      return { ...next, health: e.health, profile: e.profile, profile_labels: e.profile_labels ?? {}, status: e.status };
     case "callChanged":
       return {
         ...next,

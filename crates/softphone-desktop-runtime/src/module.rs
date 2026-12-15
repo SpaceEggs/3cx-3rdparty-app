@@ -13,7 +13,7 @@ use host_desktop::{
     Backend, Desktop, DesktopHost, HostError, NativeAdapter, PreparedSource, Quit, SystemVault,
 };
 pub use live::LiveTransportConfig;
-use live::{Connection, Link};
+use live::{Connection, Link, PresenceLink};
 use secure_store::{write_private_atomic, PersistentDesktop};
 use sha2::{Digest, Sha256};
 use std::{
@@ -87,6 +87,7 @@ struct Control {
     _lease: File,
     effects: mpsc::Receiver<core_call::Effect>,
     live: Option<Link>,
+    presence: Option<PresenceLink>,
 }
 impl Control {
     fn persist(&self) -> Result<()> {
@@ -173,6 +174,7 @@ impl SoftphoneDesktopRuntime {
                 _lease: lease,
                 effects,
                 live: None,
+                presence: None,
             })),
             config,
             services,
@@ -306,11 +308,32 @@ impl SoftphoneDesktopRuntime {
         } else {
             None
         };
+        let presence_cmd = match &command {
+            UiCommand::SetPresence { profile, .. } => Some(*profile),
+            _ => None,
+        };
         let generation = c.host.generation();
         let response = c.host.dispatch(command)?;
+        if let Some(profile) = presence_cmd {
+            if matches!(response, UiResponse::Ok {}) {
+                if let Some(p) = &c.presence {
+                    p.set(profile);
+                } else if self.config.is_some() {
+                    let _ = c.host.action_failed(
+                        generation,
+                        "PresenceTokenMissing",
+                        "请重新导入最新的 .3cxconfig 配置文件以启用 3CX 后台状态同步",
+                        false,
+                    );
+                }
+            }
+        }
         if generation != c.host.generation() {
             c.report = None;
             c.devices.select_route(Route::Default);
+            if let Some(p) = c.presence.take() {
+                p.shutdown();
+            }
             if let Some(link) = c.live.take() {
                 let _ = link.session.shutdown();
             }
@@ -412,6 +435,7 @@ impl SoftphoneDesktopRuntime {
                 "private key",
                 "bearer ",
                 "provlink",
+                "refreshtoken",
             ]
             .iter()
             .any(|marker| lower.contains(marker))
@@ -440,6 +464,9 @@ impl SoftphoneDesktopRuntime {
         }
         c.host.finish_calls();
         c.forward()?;
+        if let Some(p) = c.presence.take() {
+            p.shutdown();
+        }
         if let Some(link) = c.live.take() {
             link.session.shutdown().map_err(|_| Unavailable)?;
         }

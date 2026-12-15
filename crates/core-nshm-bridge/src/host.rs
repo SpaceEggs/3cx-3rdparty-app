@@ -186,6 +186,27 @@ impl SoftphoneEngine {
         );
         Ok(())
     }
+    pub fn sync_presence(&mut self, profile: core_model::PresenceProfile) -> Outcome<()> {
+        self.active()?;
+        if self.profile != profile {
+            self.profile = profile;
+            self.reachability(None);
+        }
+        Ok(())
+    }
+    pub fn action_failed(&mut self, code: &str, user_action: &str, retryable: bool) {
+        self.emit(
+            None,
+            EngineEvent::ActionFailed {
+                error: core_model::EngineError {
+                    code: code.into(),
+                    user_action: user_action.into(),
+                    diag_id: "presence".into(),
+                    retryable,
+                },
+            },
+        );
+    }
     /// Native-only. Never register the cache or its watermark with NSH.
     pub fn restore_desktop(
         &mut self,

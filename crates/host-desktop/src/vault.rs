@@ -20,22 +20,39 @@ impl Credential {
             s.tunnel_pass.as_ref(),
             s.prov_link.as_ref(),
             s.prov_link_external.as_ref(),
+            s.refresh_token.as_ref(),
         ]
         .map(|v| v.map(SecretString::expose_secret));
         let mut bytes = Zeroizing::new(Vec::new());
         serde_json::to_writer(&mut *bytes, &(fields, settings)).map_err(|_| HostError::Storage)?;
         Ok(Self(bytes))
     }
-    fn decode(&self) -> Result<([Option<String>; 5], Option<core_account::Settings>)> {
-        // Legacy five-field records remain usable for SIP, but lack enough
-        // routing information to resume an AppTunnel without reprovisioning.
-        if let Ok((fields, settings)) = serde_json::from_slice(self.bytes()) {
+    fn decode(&self) -> Result<([Option<String>; 6], Option<core_account::Settings>)> {
+        // v2: six-field records including RefreshToken + Settings.
+        if let Ok((fields, settings)) =
+            serde_json::from_slice::<([Option<String>; 6], core_account::Settings)>(self.bytes())
+        {
             return Ok((fields, Some(settings)));
         }
-        Ok((
-            serde_json::from_slice(self.bytes()).map_err(|_| HostError::Storage)?,
-            None,
-        ))
+        // v1: five-field records + Settings (no RefreshToken yet).
+        if let Ok(([a, b, c, d, e], settings)) =
+            serde_json::from_slice::<([Option<String>; 5], core_account::Settings)>(self.bytes())
+        {
+            return Ok(([a, b, c, d, e, None], Some(settings)));
+        }
+        // Legacy bare five-field records remain usable for SIP, but lack enough
+        // routing information to resume an AppTunnel without reprovisioning.
+        let [a, b, c, d, e]: [Option<String>; 5] =
+            serde_json::from_slice(self.bytes()).map_err(|_| HostError::Storage)?;
+        Ok(([a, b, c, d, e, None], None))
+    }
+    pub fn with_updated_refresh_token(&self, token: SecretString) -> Result<Self> {
+        let (mut fields, settings) = self.decode()?;
+        let settings = settings.ok_or(HostError::Storage)?;
+        fields[5] = Some(token.expose_secret().to_owned());
+        let mut bytes = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *bytes, &(fields, settings)).map_err(|_| HostError::Storage)?;
+        Ok(Self(bytes))
     }
     pub fn transport_account(
         &self,
@@ -43,18 +60,21 @@ impl Credential {
         guid: Option<String>,
     ) -> Result<Option<core_account::StagedImport>> {
         let (fields, settings) = self.decode()?;
-        let [id, pass, tunnel, ..] = fields.map(|s| s.map(SecretString::new));
+        let [id, pass, tunnel, _, _, refresh] = fields.map(|s| s.map(SecretString::new));
         let Some(settings) = settings else {
             return Ok(None);
         };
-        Ok(Some(core_account::StagedImport::from_vault(
-            preview,
-            guid,
-            settings,
-            id.ok_or(HostError::Storage)?,
-            pass.ok_or(HostError::Storage)?,
-            tunnel,
-        )))
+        Ok(Some(
+            core_account::StagedImport::from_vault(
+                preview,
+                guid,
+                settings,
+                id.ok_or(HostError::Storage)?,
+                pass.ok_or(HostError::Storage)?,
+                tunnel,
+            )
+            .with_refresh_token(refresh),
+        ))
     }
     pub(crate) fn sip(&self) -> Result<core_sip::Credentials> {
         let fields = self.decode()?.0;
@@ -81,6 +101,9 @@ pub trait SecureCredentialStore {
         value: Credential,
     ) -> Result<()> {
         self.replace(previous, &state.account_id, value)
+    }
+    fn update_credential(&mut self, id: &AccountId, value: Credential) -> Result<()> {
+        self.replace(None, id, value)
     }
     fn replace(
         &mut self,

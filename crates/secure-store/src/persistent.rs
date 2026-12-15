@@ -88,6 +88,9 @@ impl<V: SystemVault + Clone> SecureCredentialStore for PersistentDesktop<V> {
     fn replace(&mut self, _: Option<&AccountId>, _: &AccountId, _: Credential) -> Result<()> {
         Err(Storage)
     }
+    fn update_credential(&mut self, id: &AccountId, value: Credential) -> Result<()> {
+        self.data.replace(None, id, value)
+    }
     fn load(&self, id: &AccountId) -> Result<Option<Credential>> {
         self.data.load(id)
     }

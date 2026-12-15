@@ -287,6 +287,39 @@ impl<
         self.current(generation)?;
         Ok(self.lock().caller_identity(id, name, number)?)
     }
+    pub fn sync_presence(
+        &self,
+        generation: u64,
+        profile: core_model::PresenceProfile,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().sync_presence(profile)?)
+    }
+    pub fn action_failed(
+        &self,
+        generation: u64,
+        code: &str,
+        user_action: &str,
+        retryable: bool,
+    ) -> Result<()> {
+        self.current(generation)?;
+        self.lock().action_failed(code, user_action, retryable);
+        Ok(())
+    }
+    pub fn update_refresh_token(
+        &mut self,
+        generation: u64,
+        token: core_account::SecretString,
+    ) -> Result<()> {
+        self.current(generation)?;
+        let account = self.account()?;
+        let Some(existing) = self.vault.load(&account.account_id)? else {
+            return Ok(());
+        };
+        let updated = existing.with_updated_refresh_token(token)?;
+        self.vault.update_credential(&account.account_id, updated)?;
+        Ok(())
+    }
     pub fn callback(&mut self, generation: u64, input: Input) -> Result<()> {
         self.current(generation)?;
         let account = self.account()?.account_id;

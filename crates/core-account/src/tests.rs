@@ -374,3 +374,38 @@ fn rejects_hidden_credentials_and_unrecognized_qr_routes() {
         );
     }
 }
+
+#[test]
+fn parses_and_redacts_refresh_token_and_myphone_server() {
+    let xml = XML.replace(
+        "</tconfig>",
+        "<MyPhoneServer>mp.acme.test</MyPhoneServer><MyPhoneServerPort>5001</MyPhoneServerPort></tconfig>",
+    );
+    let staged = parse_3cxconfig(xml).unwrap();
+    assert_eq!(
+        staged
+            .secrets()
+            .refresh_token
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("synthetic-refresh")
+    );
+    assert_eq!(
+        staged.settings().myphone_server.as_deref(),
+        Some("mp.acme.test")
+    );
+    assert_eq!(
+        staged.settings().myphone_port.map(NonZeroU16::get),
+        Some(5001)
+    );
+    assert!(!format!("{staged:?}").contains("synthetic-refresh"));
+    assert_eq!(
+        staged
+            .transport_copy()
+            .secrets()
+            .refresh_token
+            .as_ref()
+            .map(SecretString::expose_secret),
+        Some("synthetic-refresh")
+    );
+}

@@ -57,6 +57,7 @@ pub struct SecretMaterial {
     pub tunnel_pass: Option<SecretString>,
     pub prov_link: Option<SecretString>,
     pub prov_link_external: Option<SecretString>,
+    pub refresh_token: Option<SecretString>,
 }
 
 macro_rules! redact {
@@ -86,6 +87,11 @@ impl StagedImport {
             copy(&self.secrets.auth_pass),
             self.secrets.tunnel_pass.as_ref().map(copy),
         )
+        .with_refresh_token(self.secrets.refresh_token.as_ref().map(copy))
+    }
+    pub fn with_refresh_token(mut self, refresh_token: Option<SecretString>) -> Self {
+        self.secrets.refresh_token = refresh_token;
+        self
     }
     /// Native-only reconstruction from an authenticated credential record.
     pub fn from_vault(
@@ -106,6 +112,7 @@ impl StagedImport {
                 tunnel_pass,
                 prov_link: None,
                 prov_link_external: None,
+                refresh_token: None,
             },
             expires_at: None,
         }
@@ -145,6 +152,10 @@ pub struct Settings {
     pub rtp_transport: Option<String>,
     pub registration_time: Option<NonZeroU32>,
     pub reprovision_on_startup: bool,
+    #[serde(default)]
+    pub myphone_server: Option<String>,
+    #[serde(default)]
+    pub myphone_port: Option<NonZeroU16>,
 }
 
 fn host(value: &str) -> Result<String, ImportError> {
@@ -271,6 +282,8 @@ pub fn parse_with_tunnel_default(
             .map(|s| s.parse().map_err(|_| InvalidField("RegistrationTime")))
             .transpose()?,
         reprovision_on_startup: flag("ReprovisionOnStartup")?.unwrap_or(false),
+        myphone_server: get("MyPhoneServer").map(host).transpose()?,
+        myphone_port: port("MyPhoneServerPort")?,
     };
     let ext_guid = get("EXTGUID").map(String::from);
     let preview = AccountPreview {
@@ -285,6 +298,9 @@ pub fn parse_with_tunnel_default(
         tunnel_pass: fields.remove("TunnelPass").filter(|_| use_tunnel),
         prov_link: fields.remove("ProvLink"),
         prov_link_external: fields.remove("ProvLinkExternal"),
+        refresh_token: fields
+            .remove("RefreshToken")
+            .filter(|s| !s.expose_secret().trim().is_empty()),
     };
     Ok(StagedImport {
         preview,

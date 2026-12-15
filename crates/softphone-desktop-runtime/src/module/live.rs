@@ -188,95 +188,14 @@ impl SoftphoneDesktopRuntime {
             old.shutdown();
         }
         if let Some((host, port, rt)) = myphone {
-            if let Ok(mut client) = MyPhoneClient::new(host, port, rt) {
+            if let Ok(client) = MyPhoneClient::new(host, port, rt) {
                 let (ptx, prx) = mpsc::channel();
                 c.presence = Some(PresenceLink { tx: ptx });
                 let weak = Arc::downgrade(&self.control);
                 let _ = std::thread::Builder::new()
                     .name("softphone-presence".into())
                     .spawn(move || {
-                        let mut last_synced: Option<PresenceProfile> = None;
-                        if let Ok((remote, rotated)) = client.fetch_presence() {
-                            last_synced = Some(remote);
-                            if let Some(control) = weak.upgrade() {
-                                if let Ok(mut c) = control.lock() {
-                                    if !c.stopped && c.host.generation() == generation {
-                                        if let Some(tok) = rotated {
-                                            let _ = c.host.update_refresh_token(generation, tok);
-                                        }
-                                        let _ = c.host.sync_presence(generation, remote);
-                                    }
-                                }
-                            }
-                        }
-                        loop {
-                            match prx.recv_timeout(Duration::from_secs(15)) {
-                                Ok(PresenceCmd::Shutdown)
-                                | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                Ok(PresenceCmd::Set(target)) => {
-                                    let res = client.set_presence(target);
-                                    let Some(control) = weak.upgrade() else { break };
-                                    let Ok(mut c) = control.lock() else { break };
-                                    if c.stopped || c.host.generation() != generation {
-                                        break;
-                                    }
-                                    match res {
-                                        Ok(rotated) => {
-                                            last_synced = Some(target);
-                                            if let Some(tok) = rotated {
-                                                let _ =
-                                                    c.host.update_refresh_token(generation, tok);
-                                            }
-                                        }
-                                        Err(MyPhoneError::Auth) => {
-                                            if let Some(prev) = last_synced {
-                                                let _ = c.host.sync_presence(generation, prev);
-                                            }
-                                            let _ = c.host.action_failed(
-                                                generation,
-                                                "PresenceAuthExpired",
-                                                "状态同步令牌已失效，请从 3CX 重新导出并导入最新配置文件",
-                                                false,
-                                            );
-                                        }
-                                        Err(_) => {
-                                            if let Some(prev) = last_synced {
-                                                let _ = c.host.sync_presence(generation, prev);
-                                            }
-                                            let _ = c.host.action_failed(
-                                                generation,
-                                                "PresenceSyncFailed",
-                                                "状态同步到 3CX 失败，请检查网络连接",
-                                                true,
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    let Some(control) = weak.upgrade() else { break };
-                                    let active = control
-                                        .lock()
-                                        .ok()
-                                        .is_some_and(|c| !c.stopped && c.host.generation() == generation);
-                                    if !active {
-                                        break;
-                                    }
-                                    if let Ok((remote, rotated)) = client.fetch_presence() {
-                                        last_synced = Some(remote);
-                                        if let Ok(mut c) = control.lock() {
-                                            if !c.stopped && c.host.generation() == generation {
-                                                if let Some(tok) = rotated {
-                                                    let _ = c
-                                                        .host
-                                                        .update_refresh_token(generation, tok);
-                                                }
-                                                let _ = c.host.sync_presence(generation, remote);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        run_presence_worker(client, prx, weak, generation);
                     });
             }
         }
@@ -484,6 +403,213 @@ impl Control {
         }
         self.forward()
     }
+}
+
+fn run_presence_worker(
+    mut client: MyPhoneClient,
+    prx: mpsc::Receiver<PresenceCmd>,
+    weak: std::sync::Weak<Mutex<Control>>,
+    generation: u64,
+) {
+    let mut last_synced: Option<PresenceProfile> = None;
+    let mut next_reconnect = std::time::Instant::now();
+    let mut auth_failed = false;
+
+    loop {
+        let mut pending_set: Option<PresenceProfile> = None;
+        let mut should_exit = false;
+        loop {
+            match prx.try_recv() {
+                Ok(PresenceCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                    should_exit = true;
+                    break;
+                }
+                Ok(PresenceCmd::Set(target)) => {
+                    pending_set = Some(target);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if should_exit {
+            client.close();
+            break;
+        }
+        if let Some(target) = pending_set {
+            if !handle_presence_set(
+                &mut client,
+                target,
+                &weak,
+                generation,
+                &mut last_synced,
+                &mut auth_failed,
+                &mut next_reconnect,
+            ) {
+                client.close();
+                break;
+            }
+            continue;
+        }
+
+        let active = weak
+            .upgrade()
+            .and_then(|ctl| {
+                ctl.lock()
+                    .ok()
+                    .map(|c| !c.stopped && c.host.generation() == generation)
+            })
+            .unwrap_or(false);
+        if !active {
+            client.close();
+            break;
+        }
+
+        if client.is_connected() {
+            match client.poll_remote_update(Duration::from_millis(150)) {
+                Ok(Some(remote)) => {
+                    if last_synced != Some(remote) {
+                        last_synced = Some(remote);
+                        if let Some(control) = weak.upgrade() {
+                            if let Ok(c) = control.lock() {
+                                if !c.stopped && c.host.generation() == generation {
+                                    let _ = c.host.sync_presence(generation, remote);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(MyPhoneError::Auth) => {
+                    auth_failed = true;
+                    next_reconnect = std::time::Instant::now() + Duration::from_secs(60);
+                }
+                Err(_) => {
+                    next_reconnect = std::time::Instant::now() + Duration::from_secs(5);
+                }
+            }
+        } else if !auth_failed && std::time::Instant::now() >= next_reconnect {
+            match client.fetch_presence() {
+                Ok((remote, rotated)) => {
+                    last_synced = Some(remote);
+                    if let Some(control) = weak.upgrade() {
+                        if let Ok(mut c) = control.lock() {
+                            if !c.stopped && c.host.generation() == generation {
+                                if let Some(tok) = rotated {
+                                    let _ = c.host.update_refresh_token(generation, tok);
+                                }
+                                let _ = c.host.sync_presence(generation, remote);
+                            }
+                        }
+                    }
+                }
+                Err(MyPhoneError::Auth) => {
+                    auth_failed = true;
+                    next_reconnect = std::time::Instant::now() + Duration::from_secs(60);
+                }
+                Err(_) => {
+                    next_reconnect = std::time::Instant::now() + Duration::from_secs(10);
+                }
+            }
+        } else {
+            match prx.recv_timeout(Duration::from_millis(200)) {
+                Ok(PresenceCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    client.close();
+                    break;
+                }
+                Ok(PresenceCmd::Set(target)) => {
+                    if !handle_presence_set(
+                        &mut client,
+                        target,
+                        &weak,
+                        generation,
+                        &mut last_synced,
+                        &mut auth_failed,
+                        &mut next_reconnect,
+                    ) {
+                        client.close();
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+fn handle_presence_set(
+    client: &mut MyPhoneClient,
+    target: PresenceProfile,
+    weak: &std::sync::Weak<Mutex<Control>>,
+    generation: u64,
+    last_synced: &mut Option<PresenceProfile>,
+    auth_failed: &mut bool,
+    next_reconnect: &mut std::time::Instant,
+) -> bool {
+    let res = client.set_presence(target);
+    let Some(control) = weak.upgrade() else {
+        return false;
+    };
+    let Ok(mut c) = control.lock() else {
+        return false;
+    };
+    if c.stopped || c.host.generation() != generation {
+        return false;
+    }
+    match res {
+        Ok(rotated) => {
+            *last_synced = Some(target);
+            *auth_failed = false;
+            if let Some(tok) = rotated {
+                let _ = c.host.update_refresh_token(generation, tok);
+            }
+        }
+        Err(MyPhoneError::Auth) => {
+            *auth_failed = true;
+            *next_reconnect = std::time::Instant::now() + Duration::from_secs(60);
+            if let Some(prev) = *last_synced {
+                let _ = c.host.sync_presence(generation, prev);
+            }
+            let _ = c.host.action_failed(
+                generation,
+                "PresenceAuthExpired",
+                "状态同步令牌已失效，请从 3CX 重新导出并导入最新配置文件",
+                false,
+            );
+        }
+        Err(MyPhoneError::ProfileNotFound) => {
+            if let Some(prev) = *last_synced {
+                let _ = c.host.sync_presence(generation, prev);
+            }
+            let _ = c.host.action_failed(
+                generation,
+                "PresenceProfileMissing",
+                "3CX 服务端未找到对应的分机状态配置",
+                false,
+            );
+        }
+        Err(MyPhoneError::Protocol) => {
+            if let Some(prev) = *last_synced {
+                let _ = c.host.sync_presence(generation, prev);
+            }
+            let _ = c.host.action_failed(
+                generation,
+                "PresenceProtocolError",
+                "3CX 状态同步协议响应异常，请稍后重试",
+                true,
+            );
+        }
+        Err(MyPhoneError::Network) => {
+            if let Some(prev) = *last_synced {
+                let _ = c.host.sync_presence(generation, prev);
+            }
+            let _ = c.host.action_failed(
+                generation,
+                "PresenceSyncFailed",
+                "状态同步到 3CX 失败，请检查网络连接",
+                true,
+            );
+        }
+    }
+    true
 }
 
 #[cfg(test)]

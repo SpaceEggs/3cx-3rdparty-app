@@ -1,4 +1,4 @@
-//! Pure-Rust 3CX V20 MyPhone HTTPS + Protobuf client for extension profile sync.
+//! Pure-Rust 3CX V20 MyPhone HTTPS + WebSocket + Protobuf client for extension profile sync.
 //! Uses strict TLS certificate verification against system roots (never skips verify)
 //! and never prints or logs tokens, cookies, or session keys.
 
@@ -9,16 +9,18 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
 };
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::Arc,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
-const MAX_HTTP_BODY: usize = 1_048_576;
+const MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
+const MAX_WS_MESSAGE: usize = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MyPhoneError {
@@ -36,20 +38,262 @@ pub struct ProfileEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MyInfo {
-    pub current_profile: i32,
-    pub has_override: bool,
-    pub override_profile: i32,
+pub struct MyInfoUpdate {
+    pub action: Option<i32>,
+    pub current_profile: Option<i32>,
+    pub has_override: Option<bool>,
+    pub override_profile: Option<i32>,
+    pub profiles_action: Option<i32>,
     pub profiles: Vec<ProfileEntry>,
 }
 
-impl MyInfo {
-    pub fn active_profile_id(&self) -> i32 {
-        if self.has_override {
-            self.override_profile
-        } else {
-            self.current_profile
+struct MyPhoneSession {
+    key: SecretString,
+    pass: SecretString,
+}
+
+enum WsMessage {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+struct WsStream {
+    tls: StreamOwned<ClientConnection, TcpStream>,
+    buf: Vec<u8>,
+}
+
+impl WsStream {
+    fn connect(
+        host: &str,
+        port: u16,
+        tls_cfg: &Arc<ClientConfig>,
+        path_with_query: &str,
+    ) -> Result<Self, MyPhoneError> {
+        let mut tls = connect_tls(host, port, tls_cfg)?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| MyPhoneError::Network)?;
+        let ws_key = base64_encode(&nonce);
+        let host_header = format_host_header(host, port);
+        let mut req = Zeroizing::new(Vec::with_capacity(256 + path_with_query.len()));
+        let _ = write!(
+            req,
+            "GET {path_with_query} HTTP/1.1\r\n\
+             Host: {host_header}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n"
+        );
+        tls.write_all(&req).map_err(|_| MyPhoneError::Network)?;
+        tls.flush().map_err(|_| MyPhoneError::Network)?;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let sep = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() > 16_384 {
+                return Err(MyPhoneError::Protocol);
+            }
+            let n = tls.read(&mut chunk).map_err(|_| MyPhoneError::Network)?;
+            if n == 0 {
+                return Err(MyPhoneError::Network);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = std::str::from_utf8(&buf[..sep]).map_err(|_| MyPhoneError::Protocol)?;
+        let status = head
+            .split("\r\n")
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or(MyPhoneError::Protocol)?;
+        if matches!(status, 401 | 403) {
+            return Err(MyPhoneError::Auth);
         }
+        if status != 101 {
+            return Err(MyPhoneError::Protocol);
+        }
+        buf.drain(..sep + 4);
+        Ok(Self { tls, buf })
+    }
+
+    fn read_message(&mut self, timeout: Duration) -> Result<Option<WsMessage>, MyPhoneError> {
+        let mut acc = Vec::new();
+        let mut msg_opcode: Option<u8> = None;
+
+        loop {
+            let idle = self.buf.is_empty() && acc.is_empty() && msg_opcode.is_none();
+            let step_timeout = if idle { timeout } else { IO_TIMEOUT };
+            let _ = self.tls.get_ref().set_read_timeout(Some(step_timeout));
+
+            let Some((fin, opcode, payload)) = self.try_take_frame()? else {
+                let mut chunk = [0u8; 4096];
+                match self.tls.read(&mut chunk) {
+                    Ok(0) => return Err(MyPhoneError::Network),
+                    Ok(n) => {
+                        if self.buf.len() + n > MAX_WS_MESSAGE + 16_384 {
+                            return Err(MyPhoneError::Protocol);
+                        }
+                        self.buf.extend_from_slice(&chunk[..n]);
+                        continue;
+                    }
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                            && idle =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(_) => return Err(MyPhoneError::Network),
+                }
+            };
+
+            match opcode {
+                // Ping -> reply with masked Pong
+                0x9 => {
+                    let _ = self.send_client_frame(0xA, &payload);
+                    continue;
+                }
+                // Pong -> ignore
+                0xA => continue,
+                // Close -> echo close and report disconnect
+                0x8 => {
+                    let _ = self.send_client_frame(0x8, &[]);
+                    return Err(MyPhoneError::Network);
+                }
+                // Text or Binary start frame
+                0x1 | 0x2 => {
+                    if msg_opcode.is_some() {
+                        return Err(MyPhoneError::Protocol);
+                    }
+                    if fin {
+                        return Ok(Some(if opcode == 0x1 {
+                            WsMessage::Text(String::from_utf8_lossy(&payload).into_owned())
+                        } else {
+                            WsMessage::Binary(payload)
+                        }));
+                    }
+                    msg_opcode = Some(opcode);
+                    acc.extend_from_slice(&payload);
+                }
+                // Continuation frame
+                0x0 => {
+                    let Some(op) = msg_opcode else {
+                        return Err(MyPhoneError::Protocol);
+                    };
+                    if acc.len() + payload.len() > MAX_WS_MESSAGE {
+                        return Err(MyPhoneError::Protocol);
+                    }
+                    acc.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(Some(if op == 0x1 {
+                            WsMessage::Text(String::from_utf8_lossy(&acc).into_owned())
+                        } else {
+                            WsMessage::Binary(acc)
+                        }));
+                    }
+                }
+                _ => return Err(MyPhoneError::Protocol),
+            }
+        }
+    }
+
+    fn try_take_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, MyPhoneError> {
+        if self.buf.len() < 2 {
+            return Ok(None);
+        }
+        let b0 = self.buf[0];
+        let b1 = self.buf[1];
+        let fin = (b0 & 0x80) != 0;
+        let opcode = b0 & 0x0f;
+        let masked = (b1 & 0x80) != 0;
+        let len7 = (b1 & 0x7f) as usize;
+        let mut hdr_len = 2usize;
+        let payload_len = match len7 {
+            0..=125 => len7,
+            126 => {
+                if self.buf.len() < 4 {
+                    return Ok(None);
+                }
+                hdr_len = 4;
+                u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize
+            }
+            127 => {
+                if self.buf.len() < 10 {
+                    return Ok(None);
+                }
+                hdr_len = 10;
+                let raw = u64::from_be_bytes([
+                    self.buf[2],
+                    self.buf[3],
+                    self.buf[4],
+                    self.buf[5],
+                    self.buf[6],
+                    self.buf[7],
+                    self.buf[8],
+                    self.buf[9],
+                ]);
+                usize::try_from(raw).map_err(|_| MyPhoneError::Protocol)?
+            }
+            _ => return Err(MyPhoneError::Protocol),
+        };
+        if payload_len > MAX_WS_MESSAGE {
+            return Err(MyPhoneError::Protocol);
+        }
+        let mask_len = if masked { 4 } else { 0 };
+        let total = hdr_len
+            .checked_add(mask_len)
+            .and_then(|v| v.checked_add(payload_len))
+            .ok_or(MyPhoneError::Protocol)?;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let mut payload = self.buf[hdr_len + mask_len..total].to_vec();
+        if masked {
+            let mask = [
+                self.buf[hdr_len],
+                self.buf[hdr_len + 1],
+                self.buf[hdr_len + 2],
+                self.buf[hdr_len + 3],
+            ];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+        self.buf.drain(..total);
+        Ok(Some((fin, opcode, payload)))
+    }
+
+    fn send_client_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), MyPhoneError> {
+        let mut mask = [0u8; 4];
+        getrandom::fill(&mut mask).map_err(|_| MyPhoneError::Network)?;
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0f));
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(*b ^ mask[i & 3]);
+        }
+        let _ = self.tls.get_ref().set_write_timeout(Some(IO_TIMEOUT));
+        self.tls
+            .write_all(&frame)
+            .map_err(|_| MyPhoneError::Network)?;
+        self.tls.flush().map_err(|_| MyPhoneError::Network)?;
+        Ok(())
+    }
+
+    fn close(mut self) {
+        let _ = self.send_client_frame(0x8, &[]);
     }
 }
 
@@ -59,8 +303,13 @@ pub struct MyPhoneClient {
     tls: Arc<ClientConfig>,
     refresh_token: SecretString,
     access_token: Option<(SecretString, Instant)>,
-    session_key: Option<SecretString>,
+    session: Option<MyPhoneSession>,
+    ws: Option<WsStream>,
     profiles: Vec<ProfileEntry>,
+    current_profile: Option<i32>,
+    has_override: bool,
+    override_profile: Option<i32>,
+    last_ws_activity: Instant,
 }
 
 impl std::fmt::Debug for MyPhoneClient {
@@ -68,6 +317,7 @@ impl std::fmt::Debug for MyPhoneClient {
         f.debug_struct("MyPhoneClient")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("connected", &self.ws.is_some())
             .field("profiles", &self.profiles.len())
             .finish_non_exhaustive()
     }
@@ -97,30 +347,188 @@ impl MyPhoneClient {
             tls: Arc::new(tls),
             refresh_token,
             access_token: None,
-            session_key: None,
+            session: None,
+            ws: None,
             profiles: Vec::new(),
+            current_profile: None,
+            has_override: false,
+            override_profile: None,
+            last_ws_activity: Instant::now(),
         })
     }
 
-    /// Fetch current MyInfo from 3CX and return the active presence profile plus
-    /// any rotated refresh token that should be persisted to the OS vault.
+    pub fn is_connected(&self) -> bool {
+        self.ws.is_some() && self.session.is_some()
+    }
+
+    pub fn close(&mut self) {
+        if let Some(ws) = self.ws.take() {
+            ws.close();
+        }
+        self.session = None;
+    }
+
+    /// Open a 3CX V20 MyPhone session + `/ws/webclient` notification stream, trigger
+    /// `102 RequestMyInfo`, and wait for the pushed `201 MyInfo` (`MyExtensionInfo`).
+    /// Keeps the notification WebSocket open for instant remote presence updates.
     pub fn fetch_presence(
         &mut self,
     ) -> Result<(PresenceProfile, Option<SecretString>), MyPhoneError> {
-        let payload = encode_get_my_info();
-        let (raw, rotated) = self.mp_call(&payload)?;
-        let info = decode_my_info(&raw)?;
-        if !info.profiles.is_empty() {
-            self.profiles = info.profiles.clone();
+        let mut rotated = None;
+        for attempt in 0..2 {
+            self.close();
+            if let Some(r) = self.open_session()? {
+                rotated = Some(r);
+            }
+            let ws_path = {
+                let sess = self.session.as_ref().ok_or(MyPhoneError::Auth)?;
+                Zeroizing::new(format!(
+                    "/ws/webclient?sessionId={}&pass={}",
+                    percent_encode(sess.key.expose_secret()),
+                    percent_encode(sess.pass.expose_secret()),
+                ))
+            };
+            let mut ws = match WsStream::connect(&self.host, self.port, &self.tls, &ws_path) {
+                Ok(ws) => ws,
+                Err(MyPhoneError::Auth) if attempt == 0 => {
+                    self.session = None;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+            // Wait for 3CX WebSocket "START" banner before issuing RequestMyInfo.
+            match wait_for_ws_start(&mut ws, IO_TIMEOUT) {
+                Ok(()) => {}
+                Err(MyPhoneError::Auth) if attempt == 0 => {
+                    ws.close();
+                    self.session = None;
+                    continue;
+                }
+                Err(e) => {
+                    ws.close();
+                    return Err(e);
+                }
+            }
+
+            let payload = encode_get_my_info();
+            let (raw, r2) = match self.mp_post_once(&payload) {
+                Ok(ok) => ok,
+                Err(MyPhoneError::Auth) if attempt == 0 => {
+                    ws.close();
+                    self.session = None;
+                    continue;
+                }
+                Err(e) => {
+                    ws.close();
+                    return Err(e);
+                }
+            };
+            if r2.is_some() {
+                rotated = r2;
+            }
+
+            // If the HTTP response itself carries 201 MyInfo, apply it directly; otherwise
+            // verify 207 Acknowledge and read the pushed 201 MyInfo frame from /ws/webclient.
+            if let Some(update) = decode_my_info_update(&raw)? {
+                self.apply_my_info_update(update);
+                self.ws = Some(ws);
+                self.last_ws_activity = Instant::now();
+                let active = self.active_presence().unwrap_or(PresenceProfile::Available);
+                return Ok((active, rotated));
+            }
+            if !decode_ack_ok(&raw)? {
+                ws.close();
+                return Err(MyPhoneError::Protocol);
+            }
+
+            let deadline = Instant::now() + IO_TIMEOUT;
+            let mut got_info = false;
+            let mut retry_auth = false;
+            while Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let slice = remaining.min(Duration::from_millis(500));
+                match ws.read_message(slice) {
+                    Ok(None) => continue,
+                    Ok(Some(WsMessage::Text(t))) => {
+                        if t == "NOT AUTH" || t == "STOP" {
+                            self.session = None;
+                            if attempt == 0 {
+                                retry_auth = true;
+                                break;
+                            }
+                            ws.close();
+                            return Err(MyPhoneError::Auth);
+                        }
+                    }
+                    Ok(Some(WsMessage::Binary(bytes))) => {
+                        if let Some(update) = decode_my_info_update(&bytes)? {
+                            self.apply_my_info_update(update);
+                            if !self.profiles.is_empty() || self.current_profile.is_some() {
+                                got_info = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ws.close();
+                        return Err(e);
+                    }
+                }
+            }
+
+            if got_info {
+                self.ws = Some(ws);
+                self.last_ws_activity = Instant::now();
+                let active = self.active_presence().unwrap_or(PresenceProfile::Available);
+                return Ok((active, rotated));
+            }
+            ws.close();
+            if !retry_auth {
+                return Err(MyPhoneError::Protocol);
+            }
         }
-        let active_id = info.active_profile_id();
-        let profile = self
-            .profiles
-            .iter()
-            .find(|p| p.id == active_id)
-            .and_then(profile_from_entry)
-            .unwrap_or(PresenceProfile::Available);
-        Ok((profile, rotated))
+        Err(MyPhoneError::Auth)
+    }
+
+    /// Non-blocking (bounded by `timeout`) poll of the live `/ws/webclient` stream for
+    /// server-pushed `201 MyInfo` presence changes.
+    pub fn poll_remote_update(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<PresenceProfile>, MyPhoneError> {
+        let Some(ws) = self.ws.as_mut() else {
+            return Err(MyPhoneError::Network);
+        };
+        match ws.read_message(timeout) {
+            Ok(None) => {
+                if self.last_ws_activity.elapsed() > WS_IDLE_TIMEOUT {
+                    self.close();
+                    return Err(MyPhoneError::Network);
+                }
+                Ok(None)
+            }
+            Ok(Some(WsMessage::Text(t))) => {
+                self.last_ws_activity = Instant::now();
+                if t == "NOT AUTH" || t == "STOP" {
+                    self.close();
+                    return Err(MyPhoneError::Auth);
+                }
+                Ok(None)
+            }
+            Ok(Some(WsMessage::Binary(bytes))) => {
+                self.last_ws_activity = Instant::now();
+                if let Some(update) = decode_my_info_update(&bytes)? {
+                    self.apply_my_info_update(update);
+                    return Ok(self.active_presence());
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                self.close();
+                Err(e)
+            }
+        }
     }
 
     /// Switch the extension's active forwarding profile on 3CX PBX.
@@ -129,59 +537,116 @@ impl MyPhoneClient {
         profile: PresenceProfile,
     ) -> Result<Option<SecretString>, MyPhoneError> {
         let mut rotated = None;
-        if self.profiles.is_empty() {
-            let (_, r) = self.fetch_presence()?;
-            rotated = r;
-        }
-        let profile_id =
-            find_profile_id(&self.profiles, profile).ok_or(MyPhoneError::ProfileNotFound)?;
-        let payload = encode_change_status(profile_id);
-        let (raw, r2) = self.mp_call(&payload)?;
-        if r2.is_some() {
-            rotated = r2;
-        }
-        if !decode_ack_ok(&raw)? {
-            return Err(MyPhoneError::Protocol);
-        }
-        Ok(rotated)
-    }
-
-    fn mp_call(&mut self, payload: &[u8]) -> Result<(Vec<u8>, Option<SecretString>), MyPhoneError> {
-        let mut rotated = None;
         for attempt in 0..2 {
-            if self.session_key.is_none() {
-                if let Some(r) = self.open_session()? {
-                    rotated = Some(r);
+            if self.profiles.is_empty() || !self.is_connected() {
+                let (_, r) = self.fetch_presence()?;
+                if r.is_some() {
+                    rotated = r;
                 }
             }
-            let key = self
-                .session_key
-                .as_ref()
-                .ok_or(MyPhoneError::Auth)?
-                .expose_secret()
-                .to_owned();
-            let headers = [
-                ("Accept", "application/octet-stream"),
-                ("Content-Type", "application/octet-stream"),
-                ("MyPhoneSession", key.as_str()),
-                ("ngsw-bypass", "bypass"),
-            ];
-            let (status, body) =
-                self.https_post("/MyPhone/MPWebService.asmx", &headers, payload)?;
-            if status == 200 {
-                return Ok((body, rotated));
+            let profile_id =
+                find_profile_id(&self.profiles, profile).ok_or(MyPhoneError::ProfileNotFound)?;
+            let payload = encode_change_status(profile_id);
+            match self.mp_post_once(&payload) {
+                Ok((raw, r2)) => {
+                    if r2.is_some() {
+                        rotated = r2;
+                    }
+                    if !decode_ack_ok(&raw)? {
+                        return Err(MyPhoneError::Protocol);
+                    }
+                    self.current_profile = Some(profile_id);
+                    self.has_override = false;
+                    return Ok(rotated);
+                }
+                Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
+                    self.close();
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
-            if matches!(status, 401 | 403) && attempt == 0 {
-                self.session_key = None;
-                continue;
-            }
-            return Err(if matches!(status, 401 | 403) {
-                MyPhoneError::Auth
-            } else {
-                MyPhoneError::Protocol
-            });
         }
         Err(MyPhoneError::Auth)
+    }
+
+    fn apply_my_info_update(&mut self, update: MyInfoUpdate) {
+        if !update.profiles.is_empty() {
+            if update.profiles_action == Some(1)
+                || update.action == Some(1)
+                || self.profiles.is_empty()
+            {
+                self.profiles = update.profiles;
+            } else {
+                for incoming in update.profiles {
+                    if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == incoming.id) {
+                        if !incoming.name.is_empty() {
+                            existing.name = incoming.name;
+                        }
+                        if !incoming.custom_name.is_empty() {
+                            existing.custom_name = incoming.custom_name;
+                        }
+                    } else {
+                        self.profiles.push(incoming);
+                    }
+                }
+            }
+        }
+        if let Some(cp) = update.current_profile {
+            self.current_profile = Some(cp);
+        }
+        if let Some(ho) = update.has_override {
+            self.has_override = ho;
+        }
+        if let Some(op) = update.override_profile {
+            self.override_profile = Some(op);
+        }
+    }
+
+    fn active_profile_id(&self) -> Option<i32> {
+        if self.has_override {
+            self.override_profile.or(self.current_profile)
+        } else {
+            self.current_profile
+        }
+    }
+
+    fn active_presence(&self) -> Option<PresenceProfile> {
+        let active_id = self.active_profile_id()?;
+        self.profiles
+            .iter()
+            .find(|p| p.id == active_id)
+            .and_then(profile_from_entry)
+    }
+
+    fn mp_post_once(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(Vec<u8>, Option<SecretString>), MyPhoneError> {
+        let key = Zeroizing::new(
+            self.session
+                .as_ref()
+                .ok_or(MyPhoneError::Auth)?
+                .key
+                .expose_secret()
+                .to_owned(),
+        );
+        let headers = [
+            ("Accept", "application/octet-stream"),
+            ("Content-Type", "application/octet-stream"),
+            ("MyPhoneSession", key.as_str()),
+            ("ngsw-bypass", "bypass"),
+        ];
+        let (status, body) = self.https_post("/MyPhone/MPWebService.asmx", &headers, payload)?;
+        if matches!(status, 401 | 403) {
+            return Err(MyPhoneError::Auth);
+        }
+        if status != 200 {
+            return Err(MyPhoneError::Protocol);
+        }
+        if is_session_expired_response(&body)? {
+            return Err(MyPhoneError::Auth);
+        }
+        Ok((body, None))
     }
 
     fn open_session(&mut self) -> Result<Option<SecretString>, MyPhoneError> {
@@ -219,7 +684,14 @@ impl MyPhoneClient {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or(MyPhoneError::Protocol)?;
-                self.session_key = Some(SecretString::new(sk.to_owned()));
+                let pass = v["pass"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(MyPhoneError::Protocol)?;
+                self.session = Some(MyPhoneSession {
+                    key: SecretString::new(sk.to_owned()),
+                    pass: SecretString::new(pass.to_owned()),
+                });
                 return Ok(rotated);
             }
             if matches!(status, 401 | 403) && attempt == 0 {
@@ -277,27 +749,8 @@ impl MyPhoneClient {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), MyPhoneError> {
-        let addrs: Vec<_> = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|_| MyPhoneError::Network)?
-            .collect();
-        let tcp = addrs
-            .into_iter()
-            .find_map(|addr| TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).ok())
-            .ok_or(MyPhoneError::Network)?;
-        let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
-        let server_name =
-            ServerName::try_from(self.host.clone()).map_err(|_| MyPhoneError::Network)?;
-        let conn = ClientConnection::new(Arc::clone(&self.tls), server_name)
-            .map_err(|_| MyPhoneError::Network)?;
-        let mut tls = StreamOwned::new(conn, tcp);
-
-        let host_header = if self.port == 443 {
-            self.host.clone()
-        } else {
-            format!("{}:{}", self.host, self.port)
-        };
+        let mut tls = connect_tls(&self.host, self.port, &self.tls)?;
+        let host_header = format_host_header(&self.host, self.port);
         let mut req = Zeroizing::new(Vec::with_capacity(256 + body.len()));
         let _ = write!(
             req,
@@ -323,11 +776,57 @@ impl MyPhoneClient {
                     }
                     raw.extend_from_slice(&chunk[..n]);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
                 Err(_) => return Err(MyPhoneError::Network),
             }
         }
         parse_http_response(&raw)
+    }
+}
+
+fn wait_for_ws_start(ws: &mut WsStream, timeout: Duration) -> Result<(), MyPhoneError> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(Duration::from_millis(500));
+        match ws.read_message(slice)? {
+            None => continue,
+            Some(WsMessage::Text(t)) if t == "START" => return Ok(()),
+            Some(WsMessage::Text(t)) if t == "NOT AUTH" || t == "STOP" => {
+                return Err(MyPhoneError::Auth);
+            }
+            Some(WsMessage::Text(_)) | Some(WsMessage::Binary(_)) => continue,
+        }
+    }
+    Err(MyPhoneError::Network)
+}
+
+fn connect_tls(
+    host: &str,
+    port: u16,
+    tls_cfg: &Arc<ClientConfig>,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, MyPhoneError> {
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| MyPhoneError::Network)?
+        .collect();
+    let tcp = addrs
+        .into_iter()
+        .find_map(|addr| TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).ok())
+        .ok_or(MyPhoneError::Network)?;
+    let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
+    let server_name = ServerName::try_from(host.to_owned()).map_err(|_| MyPhoneError::Network)?;
+    let conn = ClientConnection::new(Arc::clone(tls_cfg), server_name)
+        .map_err(|_| MyPhoneError::Network)?;
+    Ok(StreamOwned::new(conn, tcp))
+}
+
+fn format_host_header(host: &str, port: u16) -> String {
+    if port == 443 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -359,6 +858,30 @@ fn system_roots() -> Result<RootCertStore, MyPhoneError> {
         }
     }
     Err(MyPhoneError::Network)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn percent_encode(input: &str) -> String {
@@ -563,23 +1086,47 @@ pub fn encode_change_status(profile_id: i32) -> Vec<u8> {
     msg
 }
 
-pub fn decode_my_info(raw: &[u8]) -> Result<MyInfo, MyPhoneError> {
+/// Returns `true` when `GenericMessage` carries `200 LoginResponse` with `IsAuthenticated == false`.
+fn is_session_expired_response(raw: &[u8]) -> Result<bool, MyPhoneError> {
+    for (field, val) in read_fields(raw)? {
+        if field == 200 {
+            if let FieldVal::Bytes(login_bytes) = val {
+                let mut is_auth = false;
+                for (f2, v2) in read_fields(login_bytes)? {
+                    if f2 == 2 {
+                        if let FieldVal::Varint(v) = v2 {
+                            is_auth = v != 0;
+                        }
+                    }
+                }
+                return Ok(!is_auth);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhoneError> {
     for (field, val) in read_fields(raw)? {
         if field == 201 {
             if let FieldVal::Bytes(info_bytes) = val {
-                let mut current_profile = 0i32;
-                let mut has_override = false;
-                let mut override_profile = 0i32;
+                let mut action = None;
+                let mut current_profile = None;
+                let mut has_override = None;
+                let mut override_profile = None;
+                let mut profiles_action = None;
                 let mut profiles = Vec::new();
                 for (f2, v2) in read_fields(info_bytes)? {
                     match (f2, v2) {
-                        (10, FieldVal::Varint(v)) => current_profile = v as i32,
-                        (27, FieldVal::Varint(v)) => has_override = v != 0,
-                        (28, FieldVal::Varint(v)) => override_profile = v as i32,
+                        (1, FieldVal::Varint(v)) => action = Some(v as i32),
+                        (10, FieldVal::Varint(v)) => current_profile = Some(v as i32),
+                        (27, FieldVal::Varint(v)) => has_override = Some(v != 0),
+                        (28, FieldVal::Varint(v)) => override_profile = Some(v as i32),
                         (13, FieldVal::Bytes(fp_bytes)) => {
                             for (f3, v3) in read_fields(fp_bytes)? {
-                                if f3 == 2 {
-                                    if let FieldVal::Bytes(item) = v3 {
+                                match (f3, v3) {
+                                    (1, FieldVal::Varint(v)) => profiles_action = Some(v as i32),
+                                    (2, FieldVal::Bytes(item)) => {
                                         let mut id = 0i32;
                                         let mut name = String::new();
                                         let mut custom_name = String::new();
@@ -604,22 +1151,25 @@ pub fn decode_my_info(raw: &[u8]) -> Result<MyInfo, MyPhoneError> {
                                             });
                                         }
                                     }
+                                    _ => {}
                                 }
                             }
                         }
                         _ => {}
                     }
                 }
-                return Ok(MyInfo {
+                return Ok(Some(MyInfoUpdate {
+                    action,
                     current_profile,
                     has_override,
                     override_profile,
+                    profiles_action,
                     profiles,
-                });
+                }));
             }
         }
     }
-    Err(MyPhoneError::Protocol)
+    Ok(None)
 }
 
 pub fn decode_ack_ok(raw: &[u8]) -> Result<bool, MyPhoneError> {
@@ -718,6 +1268,36 @@ pub fn find_profile_id(entries: &[ProfileEntry], target: PresenceProfile) -> Opt
 mod tests {
     use super::*;
 
+    fn encode_server_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10 + payload.len());
+        out.push(0x80 | (opcode & 0x0f));
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            out.push(127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn encode_ack(ok: bool, msg_text: &str) -> Vec<u8> {
+        let mut ack = Vec::new();
+        push_tag(&mut ack, 1, 0);
+        push_varint(&mut ack, u64::from(ok));
+        if !msg_text.is_empty() {
+            push_bytes(&mut ack, 3, msg_text.as_bytes());
+        }
+        let mut msg = Vec::new();
+        push_tag(&mut msg, 1, 0);
+        push_varint(&mut msg, 207);
+        push_bytes(&mut msg, 207, &ack);
+        msg
+    }
+
     #[test]
     fn protobuf_my_info_and_change_status_roundtrip() {
         assert_eq!(
@@ -734,8 +1314,10 @@ mod tests {
         assert!(matches!(inner_fields[0], (1, FieldVal::Varint(1502))));
         assert!(matches!(inner_fields[1], (12, FieldVal::Varint(1))));
 
-        // Build synthetic GenericMessage { MessageId: 201, MyInfo: { CurrentProfile: 10, MyProfiles: [Available(10), Away(11), Out of office(12), Custom 1/Lunch 22(13)] } }
+        // FullUpdate MyExtensionInfo with override active
         let mut items = Vec::new();
+        push_tag(&mut items, 1, 0);
+        push_varint(&mut items, 1);
         for (id, name, custom) in [
             (10, "Available", ""),
             (11, "Away", ""),
@@ -752,6 +1334,8 @@ mod tests {
             push_bytes(&mut items, 2, &p);
         }
         let mut info = Vec::new();
+        push_tag(&mut info, 1, 0);
+        push_varint(&mut info, 1);
         push_tag(&mut info, 10, 0);
         push_varint(&mut info, 10);
         push_bytes(&mut info, 13, &items);
@@ -764,8 +1348,10 @@ mod tests {
         push_varint(&mut msg, 201);
         push_bytes(&mut msg, 201, &info);
 
-        let decoded = decode_my_info(&msg).unwrap();
-        assert_eq!(decoded.active_profile_id(), 12);
+        let decoded = decode_my_info_update(&msg).unwrap().unwrap();
+        assert_eq!(decoded.current_profile, Some(10));
+        assert_eq!(decoded.has_override, Some(true));
+        assert_eq!(decoded.override_profile, Some(12));
         assert_eq!(
             find_profile_id(&decoded.profiles, PresenceProfile::Available),
             Some(10)
@@ -785,15 +1371,14 @@ mod tests {
     }
 
     #[test]
-    fn ack_decoding_and_chunked_http() {
-        let mut ack = Vec::new();
-        push_tag(&mut ack, 1, 0);
-        push_varint(&mut ack, 1);
-        let mut msg = Vec::new();
-        push_tag(&mut msg, 1, 0);
-        push_varint(&mut msg, 207);
-        push_bytes(&mut msg, 207, &ack);
-        assert!(decode_ack_ok(&msg).unwrap());
+    fn ack_decoding_chunked_http_and_base64() {
+        let ack = encode_ack(true, "Request has been processed successfully");
+        assert!(decode_ack_ok(&ack).unwrap());
+        assert!(decode_my_info_update(&ack).unwrap().is_none());
+
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
 
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
         let (status, body) = parse_http_response(raw).unwrap();
@@ -802,12 +1387,13 @@ mod tests {
     }
 
     #[test]
-    fn loopback_tls_token_session_and_profile_sync() {
+    fn loopback_tls_ws_myinfo_change_status_and_remote_push() {
         use rustls::{
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
             ServerConfig, ServerConnection,
         };
         use std::net::TcpListener;
+        use std::sync::mpsc;
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert_der = cert.cert.der().clone();
@@ -827,9 +1413,12 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (ws_push_tx, ws_push_rx) = mpsc::channel::<Vec<u8>>();
         let handle = std::thread::spawn(move || {
             let mut active_profile = 10i32;
-            for _ in 0..4 {
+            let mut ws_thread = None;
+            // Expect 5 connections: token, session, ws, RequestMyInfo, RequestChangeStatus
+            for _ in 0..5 {
                 let (tcp, _) = listener.accept().unwrap();
                 let mut stream =
                     StreamOwned::new(ServerConnection::new(Arc::clone(&server_cfg)).unwrap(), tcp);
@@ -839,6 +1428,25 @@ mod tests {
                 let sep = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
                 let head = std::str::from_utf8(&req[..sep]).unwrap();
                 let body = &req[sep + 4..];
+
+                if head.starts_with("GET /ws/webclient?sessionId=sk-1&pass=p-1 ") {
+                    let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
+                    stream.write_all(upgrade.as_bytes()).unwrap();
+                    stream
+                        .write_all(&encode_server_ws_frame(0x1, b"START"))
+                        .unwrap();
+                    stream.flush().unwrap();
+                    let rx = ws_push_rx;
+                    ws_thread = Some(std::thread::spawn(move || {
+                        while let Ok(frame) = rx.recv() {
+                            if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                    break;
+                }
+
                 let (ct, resp_body): (&str, Vec<u8>) = if head.starts_with("POST /connect/token ") {
                     let body_str = std::str::from_utf8(body).unwrap();
                     assert!(body_str.contains("grant_type=refresh_token"));
@@ -852,55 +1460,10 @@ mod tests {
                     assert!(head.contains("Authorization: Bearer at-1"));
                     (
                         "application/json",
-                        br#"{"sessionKey":"sk-1","pass":"p"}"#.to_vec(),
+                        br#"{"sessionKey":"sk-1","pass":"p-1"}"#.to_vec(),
                     )
-                } else if head.starts_with("POST /MyPhone/MPWebService.asmx ") {
-                    assert!(head.contains("MyPhoneSession: sk-1"));
-                    let top = read_fields(body).unwrap();
-                    let msg_id = match top[0] {
-                        (1, FieldVal::Varint(v)) => v,
-                        _ => 0,
-                    };
-                    if msg_id == 102 {
-                        let mut items = Vec::new();
-                        for (id, name) in [(10, "Available"), (11, "Away"), (12, "Out of office")] {
-                            let mut p = Vec::new();
-                            push_tag(&mut p, 2, 0);
-                            push_varint(&mut p, id);
-                            push_bytes(&mut p, 3, name.as_bytes());
-                            push_bytes(&mut items, 2, &p);
-                        }
-                        let mut info = Vec::new();
-                        push_tag(&mut info, 10, 0);
-                        push_varint(&mut info, active_profile as u64);
-                        push_bytes(&mut info, 13, &items);
-                        let mut msg = Vec::new();
-                        push_tag(&mut msg, 1, 0);
-                        push_varint(&mut msg, 201);
-                        push_bytes(&mut msg, 201, &info);
-                        ("application/x-protobuf", msg)
-                    } else {
-                        assert_eq!(msg_id, 103);
-                        if let (103, FieldVal::Bytes(ch)) = top[1] {
-                            for (f, v) in read_fields(ch).unwrap() {
-                                if f == 1 {
-                                    if let FieldVal::Varint(id) = v {
-                                        active_profile = id as i32;
-                                    }
-                                }
-                            }
-                        }
-                        let mut ack = Vec::new();
-                        push_tag(&mut ack, 1, 0);
-                        push_varint(&mut ack, 1);
-                        let mut msg = Vec::new();
-                        push_tag(&mut msg, 1, 0);
-                        push_varint(&mut msg, 207);
-                        push_bytes(&mut msg, 207, &ack);
-                        ("application/x-protobuf", msg)
-                    }
                 } else {
-                    panic!("unexpected request: {head}");
+                    panic!("unexpected early request: {head}");
                 };
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -909,6 +1472,95 @@ mod tests {
                 stream.write_all(reply.as_bytes()).unwrap();
                 stream.write_all(&resp_body).unwrap();
                 stream.flush().unwrap();
+            }
+
+            // Now handle the 2 MPWebService.asmx POST calls while WS stays open.
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                let mut stream =
+                    StreamOwned::new(ServerConnection::new(Arc::clone(&server_cfg)).unwrap(), tcp);
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let req = &buf[..n];
+                let sep = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let head = std::str::from_utf8(&req[..sep]).unwrap();
+                let body = &req[sep + 4..];
+                assert!(head.starts_with("POST /MyPhone/MPWebService.asmx "));
+                assert!(head.contains("MyPhoneSession: sk-1"));
+                let top = read_fields(body).unwrap();
+                let msg_id = match top[0] {
+                    (1, FieldVal::Varint(v)) => v,
+                    _ => 0,
+                };
+                if msg_id == 102 {
+                    // Push unrelated GroupsInfo (208), ADDP keepalive, then 201 MyInfo over WS!
+                    let mut grp = Vec::new();
+                    push_tag(&mut grp, 1, 0);
+                    push_varint(&mut grp, 208);
+                    push_bytes(&mut grp, 208, &[0x08, 0x01]);
+                    ws_push_tx.send(encode_server_ws_frame(0x2, &grp)).unwrap();
+                    ws_push_tx
+                        .send(encode_server_ws_frame(0x1, b"ADDP"))
+                        .unwrap();
+
+                    let mut items = Vec::new();
+                    push_tag(&mut items, 1, 0);
+                    push_varint(&mut items, 1);
+                    for (id, name) in [(10, "Available"), (11, "Away"), (12, "Out of office")] {
+                        let mut p = Vec::new();
+                        push_tag(&mut p, 2, 0);
+                        push_varint(&mut p, id);
+                        push_bytes(&mut p, 3, name.as_bytes());
+                        push_bytes(&mut items, 2, &p);
+                    }
+                    let mut info = Vec::new();
+                    push_tag(&mut info, 1, 0);
+                    push_varint(&mut info, 1);
+                    push_tag(&mut info, 10, 0);
+                    push_varint(&mut info, active_profile as u64);
+                    push_bytes(&mut info, 13, &items);
+                    let mut msg = Vec::new();
+                    push_tag(&mut msg, 1, 0);
+                    push_varint(&mut msg, 201);
+                    push_bytes(&mut msg, 201, &info);
+                    ws_push_tx.send(encode_server_ws_frame(0x2, &msg)).unwrap();
+                } else {
+                    assert_eq!(msg_id, 103);
+                    if let (103, FieldVal::Bytes(ch)) = top[1] {
+                        for (f, v) in read_fields(ch).unwrap() {
+                            if f == 1 {
+                                if let FieldVal::Varint(id) = v {
+                                    active_profile = id as i32;
+                                }
+                            }
+                        }
+                    }
+                    // Push remote delta (Action=3 Updated, CurrentProfile=11 Away) to verify live sync!
+                    let mut delta = Vec::new();
+                    push_tag(&mut delta, 1, 0);
+                    push_varint(&mut delta, 3);
+                    push_tag(&mut delta, 10, 0);
+                    push_varint(&mut delta, 11);
+                    let mut msg = Vec::new();
+                    push_tag(&mut msg, 1, 0);
+                    push_varint(&mut msg, 201);
+                    push_bytes(&mut msg, 201, &delta);
+                    ws_push_tx.send(encode_server_ws_frame(0x2, &msg)).unwrap();
+                }
+
+                let ack = encode_ack(true, "Request has been processed successfully");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ack.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.write_all(&ack).unwrap();
+                stream.flush().unwrap();
+            }
+
+            drop(ws_push_tx);
+            if let Some(t) = ws_thread {
+                let _ = t.join();
             }
             active_profile
         });
@@ -923,7 +1575,11 @@ mod tests {
         let (initial, rotated) = client.fetch_presence().unwrap();
         assert_eq!(initial, PresenceProfile::Available);
         assert_eq!(rotated.unwrap().expose_secret(), "rt-2");
+        assert!(client.is_connected());
         assert!(client.set_presence(PresenceProfile::Dnd).unwrap().is_none());
+        let pushed = client.poll_remote_update(Duration::from_secs(2)).unwrap();
+        assert_eq!(pushed, Some(PresenceProfile::Away));
+        client.close();
         assert_eq!(handle.join().unwrap(), 12);
     }
 }

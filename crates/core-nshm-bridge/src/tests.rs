@@ -480,7 +480,7 @@ fn strict_typescript_examples_round_trip_exactly() {
     let examples: Value = serde_json::from_str(json).unwrap();
     check::<UiCommand>(&examples["commands"], 21);
     check::<UiResponse>(&examples["responses"], 8);
-    check::<UiEvent>(&examples["events"], 9);
+    check::<UiEvent>(&examples["events"], 10);
 }
 
 #[test]

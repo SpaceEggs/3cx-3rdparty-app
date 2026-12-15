@@ -312,8 +312,21 @@ impl SoftphoneDesktopRuntime {
             UiCommand::SetPresence { profile, .. } => Some(*profile),
             _ => None,
         };
+        let sync_history_cmd = matches!(
+            &command,
+            UiCommand::ListHistory {
+                cursor: None,
+                query: None,
+                ..
+            }
+        );
         let generation = c.host.generation();
         let response = c.host.dispatch(command)?;
+        if sync_history_cmd {
+            if let Some(p) = &c.presence {
+                p.sync_history();
+            }
+        }
         if let Some(profile) = presence_cmd {
             if matches!(response, UiResponse::Ok {}) {
                 if let Some(p) = &c.presence {

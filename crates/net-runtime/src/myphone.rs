@@ -3,12 +3,16 @@
 //! and never prints or logs tokens, cookies, or session keys.
 
 use core_account::SecretString;
-use core_model::{PresenceProfile, ProfileLabels};
+use core_model::{
+    AccountId, CallDirection, CallHistoryItem, CallResult, HistorySource, PresenceProfile,
+    ProfileLabels, SyncStatus,
+};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
 };
 use std::{
+    collections::{BTreeMap, HashMap},
     io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::Arc,
@@ -18,6 +22,8 @@ use zeroize::Zeroizing;
 
 const MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
 const MAX_WS_MESSAGE: usize = 2 * 1024 * 1024;
+const MAX_AVATAR_BYTES: usize = 256 * 1024;
+const MAX_PEER_AVATARS: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,11 +52,23 @@ pub struct SystemParameters {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MyInfoUpdate {
     pub action: Option<i32>,
+    pub number: Option<String>,
     pub current_profile: Option<i32>,
     pub has_override: Option<bool>,
     pub override_profile: Option<i32>,
+    pub missed_calls_count: Option<i32>,
+    pub contact_image: Option<String>,
+    pub has_connections: bool,
     pub profiles_action: Option<i32>,
     pub profiles: Vec<ProfileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUpdate {
+    pub presence: PresenceProfile,
+    pub labels: ProfileLabels,
+    pub history_hint: bool,
+    pub avatars_changed: bool,
 }
 
 struct MyPhoneSession {
@@ -316,6 +334,13 @@ pub struct MyPhoneClient {
     current_profile: Option<i32>,
     has_override: bool,
     override_profile: Option<i32>,
+    extension_number: Option<String>,
+    missed_calls_count: Option<i32>,
+    own_contact_image: Option<String>,
+    peer_contact_images: BTreeMap<String, String>,
+    image_cache: HashMap<String, Option<String>>,
+    avatar: Option<String>,
+    peer_avatars: BTreeMap<String, String>,
     last_ws_activity: Instant,
 }
 
@@ -361,6 +386,13 @@ impl MyPhoneClient {
             current_profile: None,
             has_override: false,
             override_profile: None,
+            extension_number: None,
+            missed_calls_count: None,
+            own_contact_image: None,
+            peer_contact_images: BTreeMap::new(),
+            image_cache: HashMap::new(),
+            avatar: None,
+            peer_avatars: BTreeMap::new(),
             last_ws_activity: Instant::now(),
         })
     }
@@ -481,6 +513,7 @@ impl MyPhoneClient {
                     }
                     Ok(Some(WsMessage::Binary(bytes))) => {
                         self.apply_parameters(&bytes);
+                        self.apply_group_avatars(&bytes);
                         if let Some(update) = decode_my_info_update(&bytes)? {
                             self.apply_my_info_update(update);
                             if !self.profiles.is_empty() || self.current_profile.is_some() {
@@ -511,11 +544,11 @@ impl MyPhoneClient {
     }
 
     /// Non-blocking (bounded by `timeout`) poll of the live `/ws/webclient` stream for
-    /// server-pushed MyInfo or SystemParameters changes.
+    /// server-pushed MyInfo, GroupsInfo, or SystemParameters changes.
     pub fn poll_remote_update(
         &mut self,
         timeout: Duration,
-    ) -> Result<Option<(PresenceProfile, ProfileLabels)>, MyPhoneError> {
+    ) -> Result<Option<RemoteUpdate>, MyPhoneError> {
         let Some(ws) = self.ws.as_mut() else {
             return Err(MyPhoneError::Network);
         };
@@ -537,22 +570,104 @@ impl MyPhoneClient {
             }
             Ok(Some(WsMessage::Binary(bytes))) => {
                 self.last_ws_activity = Instant::now();
-                let params_received = self.apply_parameters(&bytes);
+                let params_changed = self.apply_parameters(&bytes);
+                let mut avatars_changed = self.apply_group_avatars(&bytes);
+                let mut history_hint = false;
+                let mut presence_changed = false;
                 if let Some(update) = decode_my_info_update(&bytes)? {
-                    self.apply_my_info_update(update);
-                } else if !params_received {
+                    let (hist, av) = self.apply_my_info_update(update);
+                    history_hint = hist;
+                    avatars_changed |= av;
+                    presence_changed = true;
+                }
+                if !presence_changed && !params_changed && !avatars_changed {
                     return Ok(None);
                 }
-                Ok(Some((
-                    self.active_presence().unwrap_or(PresenceProfile::Available),
-                    self.profile_labels(),
-                )))
+                Ok(Some(RemoteUpdate {
+                    presence: self.active_presence().unwrap_or(PresenceProfile::Available),
+                    labels: self.profile_labels(),
+                    history_hint,
+                    avatars_changed,
+                }))
             }
             Err(e) => {
                 self.close();
                 Err(e)
             }
         }
+    }
+
+    /// Fetch call history records from 3CX PBX (`106 RequestCallHistory` -> `204 CallHistory`).
+    pub fn fetch_call_history(
+        &mut self,
+        account_id: &AccountId,
+        extension_fallback: &str,
+        limit: i32,
+    ) -> Result<(Vec<CallHistoryItem>, bool, Option<SecretString>), MyPhoneError> {
+        let mut rotated = None;
+        for attempt in 0..2 {
+            if !self.is_connected() {
+                let (_, _, r) = self.fetch_presence()?;
+                if r.is_some() {
+                    rotated = r;
+                }
+            }
+            let dn_owner = self
+                .extension_number
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let t = extension_fallback.trim();
+                    (!t.is_empty()).then_some(t)
+                });
+            let payload = encode_get_call_history(dn_owner, limit.clamp(1, 200), 0);
+            match self.mp_post_once(&payload) {
+                Ok((raw, r2)) => {
+                    if r2.is_some() {
+                        rotated = r2;
+                    }
+                    let Some((rows, images)) = decode_call_history(&raw, account_id)? else {
+                        return Err(MyPhoneError::Protocol);
+                    };
+                    let mut avatars_changed = false;
+                    for (peer, img) in images {
+                        if self.record_peer_image(&peer, &img) {
+                            avatars_changed = true;
+                        }
+                    }
+                    return Ok((rows, avatars_changed, rotated));
+                }
+                Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
+                    self.close();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(MyPhoneError::Auth)
+    }
+
+    /// Resolve own and discovered peer `ContactImage` URLs into validated `data:image/...` URIs.
+    pub fn resolve_avatars(&mut self) -> (Option<String>, BTreeMap<String, String>) {
+        if let Some(raw) = self.own_contact_image.clone() {
+            self.avatar = self.fetch_cached_image(&raw);
+        } else {
+            self.avatar = None;
+        }
+        let mut peers = BTreeMap::new();
+        let entries: Vec<(String, String)> = self
+            .peer_contact_images
+            .iter()
+            .take(MAX_PEER_AVATARS)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (peer, raw) in entries {
+            if let Some(data_url) = self.fetch_cached_image(&raw) {
+                peers.insert(peer, data_url);
+            }
+        }
+        self.peer_avatars = peers;
+        (self.avatar.clone(), self.peer_avatars.clone())
     }
 
     /// Switch the extension's active forwarding profile on 3CX PBX.
@@ -593,7 +708,7 @@ impl MyPhoneClient {
         Err(MyPhoneError::Auth)
     }
 
-    fn apply_my_info_update(&mut self, update: MyInfoUpdate) {
+    fn apply_my_info_update(&mut self, update: MyInfoUpdate) -> (bool, bool) {
         if !update.profiles.is_empty() {
             if update.profiles_action == Some(1)
                 || update.action == Some(1)
@@ -615,6 +730,9 @@ impl MyPhoneClient {
                 }
             }
         }
+        if let Some(num) = update.number.filter(|s| !s.trim().is_empty()) {
+            self.extension_number = Some(num);
+        }
         if let Some(cp) = update.current_profile {
             self.current_profile = Some(cp);
         }
@@ -624,6 +742,134 @@ impl MyPhoneClient {
         if let Some(op) = update.override_profile {
             self.override_profile = Some(op);
         }
+        let mut history_hint = update.has_connections;
+        if let Some(missed) = update.missed_calls_count {
+            if self.missed_calls_count.is_some() && self.missed_calls_count != Some(missed) {
+                history_hint = true;
+            }
+            self.missed_calls_count = Some(missed);
+        }
+        let mut avatar_changed = false;
+        if let Some(img) = update.contact_image {
+            let trimmed = img.trim();
+            let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            if self.own_contact_image != next {
+                self.own_contact_image = next;
+                avatar_changed = true;
+            }
+        }
+        (history_hint, avatar_changed)
+    }
+
+    fn apply_group_avatars(&mut self, raw: &[u8]) -> bool {
+        let Ok(pairs) = decode_group_avatars(raw) else {
+            return false;
+        };
+        let mut changed = false;
+        for (ext, img) in pairs {
+            if self.record_peer_image(&ext, &img) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn record_peer_image(&mut self, peer: &str, raw_image: &str) -> bool {
+        let peer = peer.trim();
+        let img = raw_image.trim();
+        if peer.is_empty() || img.is_empty() {
+            return false;
+        }
+        if self.peer_contact_images.get(peer).map(String::as_str) == Some(img) {
+            return false;
+        }
+        if self.peer_contact_images.len() >= MAX_PEER_AVATARS
+            && !self.peer_contact_images.contains_key(peer)
+        {
+            return false;
+        }
+        self.peer_contact_images
+            .insert(peer.to_owned(), img.to_owned());
+        true
+    }
+
+    fn fetch_cached_image(&mut self, raw: &str) -> Option<String> {
+        let key = raw.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.image_cache.get(key) {
+            return cached.clone();
+        }
+        let fetched = self.download_image_data_url(key);
+        if self.image_cache.len() >= MAX_PEER_AVATARS * 2 {
+            self.image_cache.clear();
+        }
+        self.image_cache.insert(key.to_owned(), fetched.clone());
+        fetched
+    }
+
+    fn download_image_data_url(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(data) = sanitize_inline_image_data_url(trimmed) {
+            return Some(data);
+        }
+        let mut target = resolve_https_image_target(&self.host, self.port, trimmed)?;
+        for _ in 0..3 {
+            let same_origin = target.0.eq_ignore_ascii_case(&self.host) && target.1 == self.port;
+            let mut headers: Vec<(&str, &str)> = vec![("Accept", "image/*")];
+            if same_origin {
+                headers.push(("ngsw-bypass", "bypass"));
+            }
+            let Ok((status, location, body)) =
+                self.https_get(&target.0, target.1, &target.2, &headers, MAX_AVATAR_BYTES)
+            else {
+                return None;
+            };
+            let (status, location, body) = if same_origin && matches!(status, 401 | 403) {
+                let auth_val = self
+                    .access_token
+                    .as_ref()
+                    .map(|(t, _)| Zeroizing::new(format!("Bearer {}", t.expose_secret())));
+                let sess_val = self
+                    .session
+                    .as_ref()
+                    .map(|s| Zeroizing::new(s.key.expose_secret().to_owned()));
+                let mut auth_headers = headers.clone();
+                if let Some(a) = &auth_val {
+                    auth_headers.push(("Authorization", a.as_str()));
+                }
+                if let Some(s) = &sess_val {
+                    auth_headers.push(("MyPhoneSession", s.as_str()));
+                }
+                match self.https_get(
+                    &target.0,
+                    target.1,
+                    &target.2,
+                    &auth_headers,
+                    MAX_AVATAR_BYTES,
+                ) {
+                    Ok(res) => res,
+                    Err(_) => return None,
+                }
+            } else {
+                (status, location, body)
+            };
+            if matches!(status, 301 | 302 | 307 | 308) {
+                let loc = location?;
+                target = resolve_https_image_target(&target.0, target.1, &loc)?;
+                continue;
+            }
+            if status != 200 || body.is_empty() || body.len() > MAX_AVATAR_BYTES {
+                return None;
+            }
+            let mime = detect_image_mime(&body)?;
+            return Some(format!("data:{mime};base64,{}", base64_encode(&body)));
+        }
+        None
     }
 
     fn active_profile_id(&self) -> Option<i32> {
@@ -841,6 +1087,46 @@ impl MyPhoneClient {
         }
         parse_http_response(&raw)
     }
+
+    fn https_get(
+        &self,
+        host: &str,
+        port: u16,
+        path: &str,
+        headers: &[(&str, &str)],
+        max_body: usize,
+    ) -> Result<(u16, Option<String>, Vec<u8>), MyPhoneError> {
+        let mut tls = connect_tls(host, port, &self.tls)?;
+        let host_header = format_host_header(host, port);
+        let mut req = Zeroizing::new(Vec::with_capacity(256 + path.len()));
+        let _ = write!(
+            req,
+            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
+        );
+        for (k, v) in headers {
+            let _ = write!(req, "{k}: {v}\r\n");
+        }
+        req.extend_from_slice(b"\r\n");
+        tls.write_all(&req).map_err(|_| MyPhoneError::Network)?;
+        tls.flush().map_err(|_| MyPhoneError::Network)?;
+
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len() + n > max_body + 16_384 {
+                        return Err(MyPhoneError::Protocol);
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(_) => return Err(MyPhoneError::Network),
+            }
+        }
+        parse_http_response_full(&raw, max_body)
+    }
 }
 
 fn wait_for_ws_start(ws: &mut WsStream, timeout: Duration) -> Result<(), MyPhoneError> {
@@ -959,6 +1245,14 @@ fn percent_encode(input: &str) -> String {
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), MyPhoneError> {
+    let (status, _, body) = parse_http_response_full(raw, MAX_HTTP_BODY)?;
+    Ok((status, body))
+}
+
+fn parse_http_response_full(
+    raw: &[u8],
+    max_body: usize,
+) -> Result<(u16, Option<String>, Vec<u8>), MyPhoneError> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -973,6 +1267,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), MyPhoneError> {
         .ok_or(MyPhoneError::Protocol)?;
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
+    let mut location: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("transfer-encoding")
@@ -981,24 +1276,108 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), MyPhoneError> {
                 chunked = true;
             } else if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse::<usize>().ok();
+            } else if k.eq_ignore_ascii_case("location") {
+                let loc = v.trim();
+                if !loc.is_empty() {
+                    location = Some(loc.to_owned());
+                }
             }
         }
     }
     let body_raw = &raw[sep + 4..];
     let body = if chunked {
-        decode_chunked(body_raw)?
+        let decoded = decode_chunked(body_raw)?;
+        if decoded.len() > max_body {
+            return Err(MyPhoneError::Protocol);
+        }
+        decoded
     } else if let Some(len) = content_length {
-        if len > MAX_HTTP_BODY || body_raw.len() < len {
+        if len > max_body || body_raw.len() < len {
             return Err(MyPhoneError::Protocol);
         }
         body_raw[..len].to_vec()
     } else {
-        if body_raw.len() > MAX_HTTP_BODY {
+        if body_raw.len() > max_body {
             return Err(MyPhoneError::Protocol);
         }
         body_raw.to_vec()
     };
-    Ok((status, body))
+    Ok((status, location, body))
+}
+
+fn sanitize_inline_image_data_url(raw: &str) -> Option<String> {
+    if raw.len() > MAX_AVATAR_BYTES * 4 / 3 + 64 {
+        return None;
+    }
+    let lower = raw.get(..32).unwrap_or(raw).to_ascii_lowercase();
+    if [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+    {
+        return Some(raw.to_owned());
+    }
+    None
+}
+
+fn resolve_https_image_target(
+    base_host: &str,
+    base_port: u16,
+    raw: &str,
+) -> Option<(String, u16, String)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        return Some((base_host.to_owned(), base_port, raw.to_owned()));
+    }
+    let rest = raw.strip_prefix("https://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
+        let end = h.find(']')?;
+        let host = &h[..end];
+        let after = &h[end + 1..];
+        let port = if after.is_empty() {
+            443
+        } else {
+            after.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse::<u16>().ok()?)
+    } else {
+        (authority, 443)
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_owned(), port, path.to_owned()))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>, MyPhoneError> {
@@ -1161,6 +1540,26 @@ pub fn encode_get_my_info() -> Vec<u8> {
     msg
 }
 
+/// GenericMessage { MessageId: 106, GetCallHistory: RequestCallHistory { CallType: 0, DnOwner?, RecordLimit, RecordOffset } }
+pub fn encode_get_call_history(dn_owner: Option<&str>, limit: i32, offset: i32) -> Vec<u8> {
+    let mut inner = Vec::new();
+    // Field 1: CallType = 0 (AllCalls)
+    push_tag(&mut inner, 1, 0);
+    push_varint(&mut inner, 0);
+    if let Some(dn) = dn_owner.map(str::trim).filter(|s| !s.is_empty()) {
+        push_bytes(&mut inner, 2, dn.as_bytes());
+    }
+    push_tag(&mut inner, 3, 0);
+    push_varint(&mut inner, limit.max(1) as u64);
+    push_tag(&mut inner, 4, 0);
+    push_varint(&mut inner, offset.max(0) as u64);
+    let mut msg = Vec::new();
+    push_tag(&mut msg, 1, 0);
+    push_varint(&mut msg, 106);
+    push_bytes(&mut msg, 106, &inner);
+    msg
+}
+
 /// GenericMessage { MessageId: 103, ChangeStatus: RequestChangeStatus { ProfileId, OverrideProfileAction: 1 } }
 pub fn encode_change_status(profile_id: i32) -> Vec<u8> {
     let mut inner = Vec::new();
@@ -1201,17 +1600,29 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
         if field == 201 {
             if let FieldVal::Bytes(info_bytes) = val {
                 let mut action = None;
+                let mut number = None;
                 let mut current_profile = None;
                 let mut has_override = None;
                 let mut override_profile = None;
+                let mut missed_calls_count = None;
+                let mut contact_image = None;
+                let mut has_connections = false;
                 let mut profiles_action = None;
                 let mut profiles = Vec::new();
                 for (f2, v2) in read_fields(info_bytes)? {
                     match (f2, v2) {
                         (1, FieldVal::Varint(v)) => action = Some(v as i32),
+                        (3, FieldVal::Bytes(b)) => {
+                            number = Some(String::from_utf8_lossy(b).into_owned())
+                        }
                         (10, FieldVal::Varint(v)) => current_profile = Some(v as i32),
+                        (18, FieldVal::Bytes(_)) => has_connections = true,
+                        (24, FieldVal::Varint(v)) => missed_calls_count = Some(v as i32),
                         (27, FieldVal::Varint(v)) => has_override = Some(v != 0),
                         (28, FieldVal::Varint(v)) => override_profile = Some(v as i32),
+                        (38, FieldVal::Bytes(b)) => {
+                            contact_image = Some(String::from_utf8_lossy(b).into_owned())
+                        }
                         (13, FieldVal::Bytes(fp_bytes)) => {
                             for (f3, v3) in read_fields(fp_bytes)? {
                                 match (f3, v3) {
@@ -1251,13 +1662,304 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
                 }
                 return Ok(Some(MyInfoUpdate {
                     action,
+                    number,
                     current_profile,
                     has_override,
                     override_profile,
+                    missed_calls_count,
+                    contact_image,
+                    has_connections,
                     profiles_action,
                     profiles,
                 }));
             }
+        }
+    }
+    Ok(None)
+}
+
+/// Extract `(extension_number, contact_image)` pairs from `208 GroupsInfo`.
+pub fn decode_group_avatars(raw: &[u8]) -> Result<Vec<(String, String)>, MyPhoneError> {
+    let mut out = Vec::new();
+    for (field, val) in read_fields(raw)? {
+        if let (208, FieldVal::Bytes(groups_bytes)) = (field, val) {
+            for (f2, v2) in read_fields(groups_bytes)? {
+                if let (2, FieldVal::Bytes(group_bytes)) = (f2, v2) {
+                    for (f3, v3) in read_fields(group_bytes)? {
+                        if let (5, FieldVal::Bytes(members_bytes)) = (f3, v3) {
+                            for (f4, v4) in read_fields(members_bytes)? {
+                                if let (2, FieldVal::Bytes(member_bytes)) = (f4, v4) {
+                                    let mut ext = String::new();
+                                    let mut img = String::new();
+                                    for (f5, v5) in read_fields(member_bytes)? {
+                                        if let FieldVal::Bytes(b) = v5 {
+                                            match f5 {
+                                                3 => ext = String::from_utf8_lossy(b).into_owned(),
+                                                28 => img = String::from_utf8_lossy(b).into_owned(),
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    if !ext.trim().is_empty() && !img.trim().is_empty() {
+                                        out.push((ext, img));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct DecodedContact {
+    first_name: String,
+    last_name: String,
+    number: String,
+    extension_number: String,
+    contact_image: String,
+}
+
+impl DecodedContact {
+    fn full_name(&self) -> Option<String> {
+        let first = self.first_name.trim();
+        let last = self.last_name.trim();
+        let combined = match (first.is_empty(), last.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => first.to_owned(),
+            (true, false) => last.to_owned(),
+            (false, false) => format!("{first} {last}"),
+        };
+        (!combined.is_empty()).then_some(combined)
+    }
+}
+
+fn decode_contact(raw: &[u8]) -> Result<DecodedContact, MyPhoneError> {
+    let mut c = DecodedContact::default();
+    for (f, v) in read_fields(raw)? {
+        if let FieldVal::Bytes(b) = v {
+            match f {
+                2 => c.first_name = String::from_utf8_lossy(b).into_owned(),
+                3 => c.last_name = String::from_utf8_lossy(b).into_owned(),
+                4 => c.number = String::from_utf8_lossy(b).into_owned(),
+                5 => c.extension_number = String::from_utf8_lossy(b).into_owned(),
+                19 => c.contact_image = String::from_utf8_lossy(b).into_owned(),
+                _ => {}
+            }
+        }
+    }
+    Ok(c)
+}
+
+fn decode_datetime_utc(raw: &[u8]) -> Result<Option<i64>, MyPhoneError> {
+    let (mut y, mut m, mut d, mut hh, mut mm, mut ss) = (0i32, 0i32, 0i32, 0i32, 0i32, 0i32);
+    for (f, v) in read_fields(raw)? {
+        if let FieldVal::Varint(n) = v {
+            match f {
+                1 => y = n as i32,
+                2 => m = n as i32,
+                3 => d = n as i32,
+                4 => hh = n as i32,
+                5 => mm = n as i32,
+                6 => ss = n as i32,
+                _ => {}
+            }
+        }
+    }
+    if y < 1970 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return Ok(None);
+    }
+    let days = days_from_civil(y as i64, m as u32, d as u32);
+    let secs = days * 86_400
+        + (hh.clamp(0, 23) as i64) * 3600
+        + (mm.clamp(0, 59) as i64) * 60
+        + (ss.clamp(0, 59) as i64);
+    Ok(Some(secs))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn is_anonymous_number(s: &str) -> bool {
+    let t = s.trim().to_ascii_lowercase();
+    t.is_empty()
+        || matches!(
+            t.as_str(),
+            "anonymous" | "unknown" | "private" | "restricted" | "unavailable" | "withheld"
+        )
+}
+
+pub type DecodedCallHistory = (Vec<CallHistoryItem>, Vec<(String, String)>);
+
+/// Decode `204 CallHistory` (`ResponseCallHistory`) into normalized `CallHistoryItem`s and
+/// any `(peer_number, contact_image)` hints discovered on `PartyContact`.
+pub fn decode_call_history(
+    raw: &[u8],
+    account_id: &AccountId,
+) -> Result<Option<DecodedCallHistory>, MyPhoneError> {
+    for (field, val) in read_fields(raw)? {
+        if let (204, FieldVal::Bytes(resp_bytes)) = (field, val) {
+            let mut items = Vec::new();
+            let mut images = Vec::new();
+            for (f2, v2) in read_fields(resp_bytes)? {
+                if let (1, FieldVal::Bytes(rec_bytes)) = (f2, v2) {
+                    let mut rec_id = 0i32;
+                    let mut conn_bytes: Option<&[u8]> = None;
+                    for (f3, v3) in read_fields(rec_bytes)? {
+                        match (f3, v3) {
+                            (2, FieldVal::Varint(v)) => rec_id = v as i32,
+                            (3, FieldVal::Bytes(b)) => conn_bytes = Some(b),
+                            _ => {}
+                        }
+                    }
+                    let Some(cb) = conn_bytes else {
+                        continue;
+                    };
+                    for (f4, v4) in read_fields(cb)? {
+                        if let (1, FieldVal::Bytes(party_bytes)) = (f4, v4) {
+                            let mut party_id = 0i32;
+                            let mut started = None;
+                            let mut connected = None;
+                            let mut ended = None;
+                            let mut party_dn = String::new();
+                            let mut party_dn_type = 0i32;
+                            let mut party_dn_name = String::new();
+                            let mut party_caller_id = String::new();
+                            let mut call_type = 0i32;
+                            let mut contact: Option<DecodedContact> = None;
+
+                            for (f5, v5) in read_fields(party_bytes)? {
+                                match (f5, v5) {
+                                    (1, FieldVal::Varint(v)) => party_id = v as i32,
+                                    (2, FieldVal::Bytes(b)) => started = decode_datetime_utc(b)?,
+                                    (3, FieldVal::Bytes(b)) => connected = decode_datetime_utc(b)?,
+                                    (4, FieldVal::Bytes(b)) => ended = decode_datetime_utc(b)?,
+                                    (5, FieldVal::Bytes(b)) => {
+                                        party_dn = String::from_utf8_lossy(b).into_owned()
+                                    }
+                                    (6, FieldVal::Varint(v)) => party_dn_type = v as i32,
+                                    (7, FieldVal::Bytes(b)) => {
+                                        party_dn_name = String::from_utf8_lossy(b).into_owned()
+                                    }
+                                    (8, FieldVal::Bytes(b)) => {
+                                        party_caller_id = String::from_utf8_lossy(b).into_owned()
+                                    }
+                                    (14, FieldVal::Varint(v)) => call_type = v as i32,
+                                    (15, FieldVal::Bytes(b)) => {
+                                        contact = Some(decode_contact(b)?);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let Some(started_at_utc) = started else {
+                                continue;
+                            };
+                            let (direction, result) = match call_type {
+                                1 => (CallDirection::Incoming, CallResult::Missed),
+                                2 => (
+                                    CallDirection::Incoming,
+                                    if connected.is_some() {
+                                        CallResult::Answered
+                                    } else {
+                                        CallResult::Missed
+                                    },
+                                ),
+                                3 => (
+                                    CallDirection::Outgoing,
+                                    if connected.is_some() {
+                                        CallResult::Answered
+                                    } else {
+                                        CallResult::NoAnswer
+                                    },
+                                ),
+                                _ => (
+                                    CallDirection::Incoming,
+                                    if connected.is_some() {
+                                        CallResult::Answered
+                                    } else {
+                                        CallResult::Missed
+                                    },
+                                ),
+                            };
+                            let raw_number = if party_dn_type == 128 {
+                                [
+                                    party_caller_id.trim(),
+                                    contact.as_ref().map_or("", |c| c.number.trim()),
+                                    party_dn.trim(),
+                                ]
+                                .into_iter()
+                                .find(|s| !s.is_empty())
+                                .unwrap_or("")
+                                .to_owned()
+                            } else {
+                                [
+                                    party_dn.trim(),
+                                    party_caller_id.trim(),
+                                    contact.as_ref().map_or("", |c| c.extension_number.trim()),
+                                    contact.as_ref().map_or("", |c| c.number.trim()),
+                                ]
+                                .into_iter()
+                                .find(|s| !s.is_empty())
+                                .unwrap_or("")
+                                .to_owned()
+                            };
+                            let anonymous = is_anonymous_number(&raw_number);
+                            let peer_number = if anonymous { String::new() } else { raw_number };
+                            let peer_name = if anonymous {
+                                None
+                            } else {
+                                contact
+                                    .as_ref()
+                                    .and_then(DecodedContact::full_name)
+                                    .or_else(|| {
+                                        let n = party_dn_name.trim();
+                                        (!n.is_empty() && n != peer_number).then(|| n.to_owned())
+                                    })
+                            };
+                            if !peer_number.is_empty() {
+                                if let Some(img) = contact
+                                    .as_ref()
+                                    .map(|c| c.contact_image.trim())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    images.push((peer_number.clone(), img.to_owned()));
+                                }
+                            }
+                            let duration_sec = match (connected, ended) {
+                                (Some(a), Some(e)) if e >= a => (e - a) as u64,
+                                _ => 0,
+                            };
+                            items.push(CallHistoryItem {
+                                account_id: account_id.clone(),
+                                server_id: Some(format!("3cx:{rec_id}:{party_id}")),
+                                call_id: None,
+                                direction,
+                                peer_name,
+                                peer_number,
+                                anonymous,
+                                result,
+                                started_at_utc,
+                                answered_at_utc: connected,
+                                ended_at_utc: ended,
+                                duration_sec,
+                                source: HistorySource::Server,
+                                sync_status: SyncStatus::Synced,
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(Some((items, images)));
         }
     }
     Ok(None)
@@ -1799,19 +2501,187 @@ mod tests {
             PresenceProfile::Custom2,
             PresenceProfile::Away,
         ] {
-            let (profile, labels) = client
+            let upd = client
                 .poll_remote_update(Duration::from_secs(2))
                 .unwrap()
                 .unwrap();
-            assert_eq!(profile, expected);
-            assert_eq!(labels.custom1.as_deref(), Some("Lunch 23"));
+            assert_eq!(upd.presence, expected);
+            assert_eq!(upd.labels.custom1.as_deref(), Some("Lunch 23"));
             if delivery == "omitted" {
-                assert_eq!(labels.custom2, None);
+                assert_eq!(upd.labels.custom2, None);
             } else {
-                assert_eq!(labels.custom2.as_deref(), Some("Bussiness Trip"));
+                assert_eq!(upd.labels.custom2.as_deref(), Some("Bussiness Trip"));
             }
         }
         client.close();
         assert_eq!(handle.join().unwrap(), 10);
+    }
+
+    fn encode_dt(y: u64, m: u64, d: u64, hh: u64, mm: u64, ss: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (f, v) in [(1, y), (2, m), (3, d), (4, hh), (5, mm), (6, ss)] {
+            push_tag(&mut out, f, 0);
+            push_varint(&mut out, v);
+        }
+        out
+    }
+
+    #[test]
+    fn call_history_decoding_and_avatar_fetching() {
+        use rustls::{
+            pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+            ServerConfig, ServerConnection,
+        };
+        use std::net::TcpListener;
+
+        let account = AccountId("acct-105".into());
+        // Build 204 CallHistory with 3 parties:
+        // 1) Internal answered incoming call from 805 (with PartyContact + ContactImage)
+        // 2) External outgoing missed/unanswered call (PartyDNType=128 -> use PartyCallerId)
+        // 3) Anonymous missed incoming call
+        let mut contact = Vec::new();
+        push_bytes(&mut contact, 2, b"Lin");
+        push_bytes(&mut contact, 3, b"Tony");
+        push_bytes(&mut contact, 5, b"805");
+        push_bytes(&mut contact, 19, b"/images/805.png");
+
+        let mut p1 = Vec::new();
+        push_tag(&mut p1, 1, 0);
+        push_varint(&mut p1, 101);
+        push_bytes(&mut p1, 2, &encode_dt(2026, 12, 15, 10, 0, 0));
+        push_bytes(&mut p1, 3, &encode_dt(2026, 12, 15, 10, 0, 5));
+        push_bytes(&mut p1, 4, &encode_dt(2026, 12, 15, 10, 1, 20));
+        push_bytes(&mut p1, 5, b"805");
+        push_tag(&mut p1, 6, 0);
+        push_varint(&mut p1, 1);
+        push_tag(&mut p1, 14, 0);
+        push_varint(&mut p1, 2); // Received
+        push_bytes(&mut p1, 15, &contact);
+
+        let mut p2 = Vec::new();
+        push_tag(&mut p2, 1, 0);
+        push_varint(&mut p2, 102);
+        push_bytes(&mut p2, 2, &encode_dt(2026, 12, 15, 9, 0, 0));
+        push_bytes(&mut p2, 3, &encode_dt(1, 1, 1, 0, 0, 0)); // unset ConnectedAt
+        push_bytes(&mut p2, 4, &encode_dt(2026, 12, 15, 9, 0, 18));
+        push_bytes(&mut p2, 5, b"10000"); // trunk DN
+        push_tag(&mut p2, 6, 0);
+        push_varint(&mut p2, 128); // ExternalLine
+        push_bytes(&mut p2, 8, b"+8613800138000");
+        push_tag(&mut p2, 14, 0);
+        push_varint(&mut p2, 3); // Outgoing
+
+        let mut p3 = Vec::new();
+        push_tag(&mut p3, 1, 0);
+        push_varint(&mut p3, 103);
+        push_bytes(&mut p3, 2, &encode_dt(2026, 12, 15, 8, 30, 0));
+        push_bytes(&mut p3, 5, b"Anonymous");
+        push_tag(&mut p3, 14, 0);
+        push_varint(&mut p3, 1); // Missed
+
+        let mut conns = Vec::new();
+        for p in [&p1, &p2, &p3] {
+            push_bytes(&mut conns, 1, p);
+        }
+        let mut rec = Vec::new();
+        push_tag(&mut rec, 2, 0);
+        push_varint(&mut rec, 77);
+        push_bytes(&mut rec, 3, &conns);
+        let mut hist = Vec::new();
+        push_bytes(&mut hist, 1, &rec);
+        let mut msg204 = Vec::new();
+        push_tag(&mut msg204, 1, 0);
+        push_varint(&mut msg204, 204);
+        push_bytes(&mut msg204, 204, &hist);
+
+        let (rows, imgs) = decode_call_history(&msg204, &account).unwrap().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].server_id.as_deref(), Some("3cx:77:101"));
+        assert_eq!(rows[0].direction, CallDirection::Incoming);
+        assert_eq!(rows[0].result, CallResult::Answered);
+        assert_eq!(rows[0].peer_number, "805");
+        assert_eq!(rows[0].peer_name.as_deref(), Some("Lin Tony"));
+        assert_eq!(rows[0].duration_sec, 75);
+        assert_eq!(imgs, vec![("805".into(), "/images/805.png".into())]);
+
+        assert_eq!(rows[1].direction, CallDirection::Outgoing);
+        assert_eq!(rows[1].result, CallResult::NoAnswer);
+        assert_eq!(rows[1].peer_number, "+8613800138000");
+        assert_eq!(rows[1].answered_at_utc, None);
+        assert_eq!(rows[1].duration_sec, 0);
+
+        assert!(rows[2].anonymous);
+        assert_eq!(rows[2].peer_number, "");
+        assert_eq!(rows[2].result, CallResult::Missed);
+
+        // Verify loopback HTTPS image fetch with 401 -> Bearer retry + PNG sniffing.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3];
+        let png_clone = fake_png.clone();
+        let handle = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                let mut stream =
+                    StreamOwned::new(ServerConnection::new(Arc::clone(&server_cfg)).unwrap(), tcp);
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let head = std::str::from_utf8(&buf[..n]).unwrap();
+                assert!(head.starts_with("GET /images/me.png "));
+                if attempt == 0 {
+                    stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                } else {
+                    assert!(head.contains("Authorization: Bearer at-99"));
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_clone.len()
+                    );
+                    stream.write_all(hdr.as_bytes()).unwrap();
+                    stream.write_all(&png_clone).unwrap();
+                }
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut client = MyPhoneClient::with_roots(
+            "localhost".into(),
+            port,
+            SecretString::new("rt".into()),
+            roots,
+        )
+        .unwrap();
+        client.access_token = Some((
+            SecretString::new("at-99".into()),
+            Instant::now() + Duration::from_secs(60),
+        ));
+        client.own_contact_image = Some("/images/me.png".into());
+        client.record_peer_image("805", "data:image/png;base64,iVBORw0KGgo=");
+        let (me, peers) = client.resolve_avatars();
+        assert_eq!(
+            me.as_deref(),
+            Some(format!("data:image/png;base64,{}", base64_encode(&fake_png)).as_str())
+        );
+        assert_eq!(
+            peers.get("805").map(String::as_str),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        handle.join().unwrap();
     }
 }

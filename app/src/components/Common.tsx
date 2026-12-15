@@ -77,6 +77,53 @@ export function CallPrimaryPill(p: {
     </View>
   );
 }
+export function Avatar(p: {
+  uri?: string | null;
+  fallback: string;
+  size: number;
+  tint?: boolean;
+}) {
+  const failed = signal<string | null>(null);
+  const src = () => {
+    const u = p.uri?.trim();
+    return u && failed() !== u ? u : null;
+  };
+  return (
+    <View
+      style={{
+        width: p.size,
+        height: p.size,
+        borderRadius: Math.ceil(p.size / 2),
+        overflow: "hidden",
+        justifyContent: "center",
+        alignItems: "center",
+        backgroundColor: p.tint ? t().tint : t().selected,
+      }}
+    >
+      <If
+        when={src()}
+        else={
+          <Text style={{ color: t().accent, fontSize: Math.round(p.size * 0.45), fontWeight: "600" }}>
+            {p.fallback}
+          </Text>
+        }
+      >
+        {(u) => (
+          <Image
+            src={u()}
+            onError={() => failed.set(u())}
+            style={{
+              width: p.size,
+              height: p.size,
+              borderRadius: Math.ceil(p.size / 2),
+              objectFit: "cover",
+            }}
+          />
+        )}
+      </If>
+    </View>
+  );
+}
 export function Label(p: { children: JSX.Element; small?: boolean; title?: boolean; danger?: boolean }) {
   return (
     <Text

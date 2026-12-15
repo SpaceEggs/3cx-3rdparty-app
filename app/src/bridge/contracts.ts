@@ -89,6 +89,8 @@ export interface UiSnapshot {
   account: AccountState | null;
   profile: PresenceProfile;
   profile_labels?: ProfileLabels;
+  avatar?: string | null;
+  peer_avatars?: Record<string, string>;
   health: ConnectionHealth;
   status: PrimaryStatus;
   calls: LiveCall[];
@@ -146,6 +148,7 @@ export type EngineEvent =
   | { type: "mediaChanged"; call_id: CallId | null; route: AudioRoute; fallback_notice: boolean }
   | { type: "transferChanged"; orig_call_id: CallId; consult_call_id: CallId | null; state: TransferState }
   | { type: "historyChanged"; missed_count: number }
+  | { type: "avatarsChanged"; avatar?: string | null; peer_avatars?: Record<string, string> }
   | { type: "actionFailed"; error: EngineError };
 
 export interface EventEnvelope<T> {

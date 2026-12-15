@@ -28,7 +28,7 @@ import {
   os,
   incoming,
 } from "./state/store";
-import { row, Button, Label, Sheet, dismiss } from "./components/Common";
+import { row, Avatar, Button, Label, Sheet, dismiss } from "./components/Common";
 import { incomingBanner } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
 import { HistoryPanel } from "./components/HistoryPanel";
@@ -135,20 +135,11 @@ function App() {
         else={
           <View style={{ flex: 1, gap: 12 }}>
             <View style={row}>
-              <View
-                style={{
-                  width: 42,
-                  height: 42,
-                  borderRadius: 22,
-                  justifyContent: "center",
-                  alignItems: "center",
-                  backgroundColor: t().selected,
-                }}
-              >
-                <Text style={{ color: t().accent, fontSize: 19 }}>
-                  {state()?.account?.preview.account_name?.slice(0, 1) || "☎"}
-                </Text>
-              </View>
+              <Avatar
+                uri={state()?.avatar}
+                fallback={state()?.account?.preview.account_name?.slice(0, 1) || "☎"}
+                size={42}
+              />
               <View style={{ flex: 1, gap: 3 }}>
                 <Label>{state()?.account?.preview.account_name || "分机"}</Label>
                 <Label small>{state()?.account?.preview.extension || "未登录"}</Label>

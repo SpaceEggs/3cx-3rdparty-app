@@ -72,8 +72,31 @@ test("label-only updates reach the store and account removal clears them", async
   const labels = { custom1: "Lunch 22", custom2: "Bussiness Trip" };
   await client.receive(event(2, { type: "reachabilityChanged", profile, health, status, profile_labels: labels }));
   expect(states.at(-1)?.profile_labels).toEqual(labels);
-  await client.receive(event(3, { type: "accountChanged", account: null }));
+  await client.receive(
+    event(3, {
+      type: "avatarsChanged",
+      avatar: "data:image/png;base64,AA==",
+      peer_avatars: { "805": "data:image/png;base64,BB==" },
+    }),
+  );
+  expect(states.at(-1)?.avatar).toBe("data:image/png;base64,AA==");
+  expect(states.at(-1)?.peer_avatars).toEqual({ "805": "data:image/png;base64,BB==" });
+  // Same-account capability update preserves profile_labels and avatars.
+  const sameAcct = states.at(-1)?.account;
+  if (sameAcct) {
+    await client.receive(
+      event(4, {
+        type: "accountChanged",
+        account: { ...sameAcct, capabilities: { ...sameAcct.capabilities, history: "Verified" } },
+      }),
+    );
+    expect(states.at(-1)?.profile_labels).toEqual(labels);
+    expect(states.at(-1)?.avatar).toBe("data:image/png;base64,AA==");
+  }
+  await client.receive(event(sameAcct ? 5 : 4, { type: "accountChanged", account: null }));
   expect(states.at(-1)?.profile_labels).toEqual({});
+  expect(states.at(-1)?.avatar).toBeNull();
+  expect(states.at(-1)?.peer_avatars).toEqual({});
 });
 test("gap snapshot supersedes buffered and duplicate events", async () => {
   const { client, advance, states, commands } = setup();

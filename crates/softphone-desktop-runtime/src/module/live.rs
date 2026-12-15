@@ -154,6 +154,7 @@ impl Link {
 }
 pub(super) enum PresenceCmd {
     Set(PresenceProfile),
+    SyncHistory,
     Shutdown,
 }
 pub(super) struct PresenceLink {
@@ -162,6 +163,9 @@ pub(super) struct PresenceLink {
 impl PresenceLink {
     pub(super) fn set(&self, profile: PresenceProfile) {
         let _ = self.tx.send(PresenceCmd::Set(profile));
+    }
+    pub(super) fn sync_history(&self) {
+        let _ = self.tx.send(PresenceCmd::SyncHistory);
     }
     pub(super) fn shutdown(&self) {
         let _ = self.tx.send(PresenceCmd::Shutdown);
@@ -189,13 +193,18 @@ impl SoftphoneDesktopRuntime {
         }
         if let Some((host, port, rt)) = myphone {
             if let Ok(client) = MyPhoneClient::new(host, port, rt) {
+                let account_meta = c
+                    .host
+                    .snapshot()
+                    .account
+                    .map(|a| (a.account_id, a.preview.extension));
                 let (ptx, prx) = mpsc::channel();
                 c.presence = Some(PresenceLink { tx: ptx });
                 let weak = Arc::downgrade(&self.control);
                 let _ = std::thread::Builder::new()
                     .name("softphone-presence".into())
                     .spawn(move || {
-                        run_presence_worker(client, prx, weak, generation);
+                        run_presence_worker(client, prx, weak, generation, account_meta);
                     });
             }
         }
@@ -378,6 +387,9 @@ impl Control {
                 link.incoming = None;
                 link.hold = None;
                 link.refer = None;
+                if let Some(p) = &self.presence {
+                    p.sync_history();
+                }
                 health.media = MediaState::Ready;
                 self.host.health(health)?;
             }
@@ -410,10 +422,13 @@ fn run_presence_worker(
     prx: mpsc::Receiver<PresenceCmd>,
     weak: std::sync::Weak<Mutex<Control>>,
     generation: u64,
+    account_meta: Option<(AccountId, String)>,
 ) {
     let mut last_synced: Option<PresenceProfile> = None;
     let mut next_reconnect = std::time::Instant::now();
     let mut auth_failed = false;
+    let mut pending_history_at: Option<std::time::Instant> = None;
+    let mut last_history_sync: Option<std::time::Instant> = None;
 
     loop {
         let mut pending_set: Option<PresenceProfile> = None;
@@ -426,6 +441,17 @@ fn run_presence_worker(
                 }
                 Ok(PresenceCmd::Set(target)) => {
                     pending_set = Some(target);
+                }
+                Ok(PresenceCmd::SyncHistory) => {
+                    let earliest = last_history_sync
+                        .map(|t| t + Duration::from_secs(3))
+                        .unwrap_or_else(std::time::Instant::now);
+                    let target =
+                        earliest.max(std::time::Instant::now() + Duration::from_millis(800));
+                    pending_history_at = Some(match pending_history_at {
+                        Some(prev) => prev.min(target),
+                        None => target,
+                    });
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
@@ -464,16 +490,45 @@ fn run_presence_worker(
         }
 
         if client.is_connected() {
+            if let Some(due) = pending_history_at {
+                if std::time::Instant::now() >= due {
+                    pending_history_at = None;
+                    if let Some((ref acct_id, ref ext)) = account_meta {
+                        last_history_sync = Some(std::time::Instant::now());
+                        sync_history_and_avatars(&mut client, acct_id, ext, &weak, generation);
+                    }
+                }
+            }
             match client.poll_remote_update(Duration::from_millis(150)) {
-                Ok(Some((remote, labels))) => {
+                Ok(Some(upd)) => {
                     // The bridge deduplicates both profile and label-only changes.
-                    last_synced = Some(remote);
+                    last_synced = Some(upd.presence);
                     if let Some(control) = weak.upgrade() {
                         if let Ok(c) = control.lock() {
                             if !c.stopped && c.host.generation() == generation {
-                                let _ = c.host.sync_presence(generation, remote, labels);
+                                let _ = c.host.sync_presence(generation, upd.presence, upd.labels);
                             }
                         }
+                    }
+                    if upd.avatars_changed {
+                        let (avatar, peers) = client.resolve_avatars();
+                        if let Some(control) = weak.upgrade() {
+                            if let Ok(c) = control.lock() {
+                                if !c.stopped && c.host.generation() == generation {
+                                    let _ = c.host.sync_avatars(generation, avatar, peers);
+                                }
+                            }
+                        }
+                    }
+                    if upd.history_hint {
+                        let due = last_history_sync
+                            .map(|t| t + Duration::from_secs(3))
+                            .unwrap_or_else(std::time::Instant::now)
+                            .max(std::time::Instant::now() + Duration::from_millis(1500));
+                        pending_history_at = Some(match pending_history_at {
+                            Some(prev) => prev.min(due),
+                            None => due,
+                        });
                     }
                 }
                 Ok(None) => {}
@@ -496,6 +551,19 @@ fn run_presence_worker(
                                     let _ = c.host.update_refresh_token(generation, tok);
                                 }
                                 let _ = c.host.sync_presence(generation, remote, labels);
+                            }
+                        }
+                    }
+                    if let Some((ref acct_id, ref ext)) = account_meta {
+                        last_history_sync = Some(std::time::Instant::now());
+                        sync_history_and_avatars(&mut client, acct_id, ext, &weak, generation);
+                    } else {
+                        let (avatar, peers) = client.resolve_avatars();
+                        if let Some(control) = weak.upgrade() {
+                            if let Ok(c) = control.lock() {
+                                if !c.stopped && c.host.generation() == generation {
+                                    let _ = c.host.sync_avatars(generation, avatar, peers);
+                                }
                             }
                         }
                     }
@@ -528,7 +596,43 @@ fn run_presence_worker(
                         break;
                     }
                 }
+                Ok(PresenceCmd::SyncHistory) => {
+                    pending_history_at = Some(std::time::Instant::now());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+fn sync_history_and_avatars(
+    client: &mut MyPhoneClient,
+    account_id: &AccountId,
+    extension: &str,
+    weak: &std::sync::Weak<Mutex<Control>>,
+    generation: u64,
+) {
+    if let Ok((rows, _avatars_changed, rotated)) =
+        client.fetch_call_history(account_id, extension, 100)
+    {
+        if let Some(control) = weak.upgrade() {
+            if let Ok(mut c) = control.lock() {
+                if !c.stopped && c.host.generation() == generation {
+                    if let Some(tok) = rotated {
+                        let _ = c.host.update_refresh_token(generation, tok);
+                    }
+                    if let Ok(true) = c.host.sync_history_snapshot(generation, account_id, rows) {
+                        let _ = c.persist();
+                    }
+                }
+            }
+        }
+    }
+    let (avatar, peers) = client.resolve_avatars();
+    if let Some(control) = weak.upgrade() {
+        if let Ok(c) = control.lock() {
+            if !c.stopped && c.host.generation() == generation {
+                let _ = c.host.sync_avatars(generation, avatar, peers);
             }
         }
     }

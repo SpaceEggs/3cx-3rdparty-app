@@ -207,6 +207,15 @@ impl<
         self.running()?;
         Ok(self.lock().export_history(id)?)
     }
+    pub fn sync_history_snapshot(
+        &mut self,
+        generation: u64,
+        id: &AccountId,
+        rows: Vec<CallHistoryItem>,
+    ) -> Result<bool> {
+        self.current(generation)?;
+        Ok(self.lock().sync_history_snapshot(id, rows)?)
+    }
     pub fn commit_history_page(
         &mut self,
         generation: u64,
@@ -295,6 +304,15 @@ impl<
     ) -> Result<()> {
         self.current(generation)?;
         Ok(self.lock().sync_presence(profile, labels)?)
+    }
+    pub fn sync_avatars(
+        &self,
+        generation: u64,
+        avatar: Option<String>,
+        peer_avatars: std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().sync_avatars(avatar, peer_avatars)?)
     }
     pub fn action_failed(
         &self,

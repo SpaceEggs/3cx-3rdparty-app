@@ -1,4 +1,4 @@
-import { View, Scroll, Text } from "nsh";
+import { View, Scroll } from "nsh";
 import {
   history,
   query,
@@ -15,7 +15,7 @@ import {
   theme as t,
 } from "../state/store";
 import { historyRow, resultName, direction, duration } from "../state/models";
-import { Button, Field, Label, row } from "./Common";
+import { Avatar, Button, Field, Label, row } from "./Common";
 export function HistoryPanel() {
   return (
     <View style={{ ...t().panel, flex: 1, padding: 16, gap: 12 }}>
@@ -73,21 +73,15 @@ export function HistoryPanel() {
                     backgroundColor: t().windows && active() ? t().accent : "transparent",
                   }}
                 />
-                <View
-                  style={{
-                    width: 38,
-                    height: 38,
-                    borderRadius: 20,
-                    backgroundColor: t().tint,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text style={{ color: t().accent, fontSize: 18 }}>
-                    {item().peer_name?.trim().slice(0, 1) ||
-                      (item().direction === "Incoming" ? "↙" : "↗")}
-                  </Text>
-                </View>
+                <Avatar
+                  uri={item().anonymous ? null : state()?.peer_avatars?.[item().peer_number]}
+                  fallback={
+                    item().peer_name?.trim().slice(0, 1) ||
+                    (item().direction === "Incoming" ? "↙" : "↗")
+                  }
+                  size={38}
+                  tint
+                />
                 <View style={{ flex: 1, gap: 4 }}>
                   <Label danger={item().result === "Missed"}>{h().title}</Label>
                   <Label small>{h().subtitle}</Label>

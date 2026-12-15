@@ -1,6 +1,7 @@
 use core_account::{ImportPreview, PreviewId};
 use core_model::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +160,10 @@ pub struct UiSnapshot {
     pub profile: PresenceProfile,
     #[serde(default)]
     pub profile_labels: ProfileLabels,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_avatars: BTreeMap<String, String>,
     pub health: ConnectionHealth,
     pub status: PrimaryStatus,
     pub calls: Vec<LiveCall>,
@@ -235,6 +240,12 @@ pub enum EngineEvent {
     },
     HistoryChanged {
         missed_count: usize,
+    },
+    AvatarsChanged {
+        #[serde(default)]
+        avatar: Option<String>,
+        #[serde(default)]
+        peer_avatars: BTreeMap<String, String>,
     },
     ActionFailed {
         error: EngineError,

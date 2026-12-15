@@ -120,6 +120,8 @@ pub struct SoftphoneEngine {
     health: ConnectionHealth,
     profile: PresenceProfile,
     profile_labels: ProfileLabels,
+    avatar: Option<String>,
+    peer_avatars: std::collections::BTreeMap<String, String>,
     calls: CallManager,
     live: HashMap<CallId, CallHistoryItem>,
     transfers: HashMap<CallId, (TransferState, Option<CallId>)>,
@@ -152,6 +154,8 @@ impl SoftphoneEngine {
             health: offline(),
             profile: PresenceProfile::Available,
             profile_labels: ProfileLabels::default(),
+            avatar: None,
+            peer_avatars: std::collections::BTreeMap::new(),
             calls: CallManager::default(),
             live: HashMap::new(),
             transfers: HashMap::new(),
@@ -223,13 +227,25 @@ impl SoftphoneEngine {
     fn missed(&self) -> usize {
         self.active().map_or(0, |id| self.history.missed_count(id))
     }
+    fn account_view(&self) -> Option<AccountState> {
+        let mut acct = self.accounts.active_account()?.clone();
+        let progress = self.history.progress(&acct.account_id);
+        if progress.last_success_utc.is_some() {
+            acct.capabilities.history = CapabilityStatus::Verified;
+        } else if progress.unavailable {
+            acct.capabilities.history = CapabilityStatus::Failed;
+        }
+        Some(acct)
+    }
     pub fn snapshot(&mut self) -> UiSnapshot {
         self.purge_expired();
         UiSnapshot {
             revision: self.revision,
-            account: self.accounts.active_account().cloned(),
+            account: self.account_view(),
             profile: self.profile,
             profile_labels: self.profile_labels.clone(),
+            avatar: self.avatar.clone(),
+            peer_avatars: self.peer_avatars.clone(),
             health: self.health.clone(),
             status: self.status(),
             calls: self
@@ -290,11 +306,13 @@ impl SoftphoneEngine {
             self.diagnostics = Diagnostics::default();
         }
         self.profile_labels = ProfileLabels::default();
+        self.avatar = None;
+        self.peer_avatars.clear();
         self.health = offline();
         self.emit(
             Some(req),
             EngineEvent::AccountChanged {
-                account: self.accounts.active_account().cloned(),
+                account: self.account_view(),
             },
         );
         self.reachability(Some(req));

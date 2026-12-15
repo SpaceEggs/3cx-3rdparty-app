@@ -44,7 +44,8 @@ const examples = {
     {"revision":6,"request_id":null,"payload":{"type":"mediaChanged","call_id":"c","route":{"DesktopDevice":"abc"},"fallback_notice":false}},
     {"revision":7,"request_id":null,"payload":{"type":"transferChanged","orig_call_id":"c","consult_call_id":"d","state":"Consulting"}},
     {"revision":8,"request_id":null,"payload":{"type":"historyChanged","missed_count":0}},
-    {"revision":9,"request_id":null,"payload":{"type":"actionFailed","error":{"code":"busy","retryable":true,"user_action":"Retry","diag_id":"abcd"}}}
+    {"revision":9,"request_id":null,"payload":{"type":"avatarsChanged","avatar":"data:image/png;base64,AA==","peer_avatars":{"805":"data:image/png;base64,AA=="}}},
+    {"revision":10,"request_id":null,"payload":{"type":"actionFailed","error":{"code":"busy","retryable":true,"user_action":"Retry","diag_id":"abcd"}}}
   ]
 } satisfies { commands: UiCommand[]; responses: UiResponse[]; events: UiEvent[] };
 

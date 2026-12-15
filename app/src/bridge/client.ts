@@ -24,8 +24,12 @@ function wire(command: Command): UiCommand {
 export function reduceEvent(s: UiSnapshot, { revision, payload: e }: UiEvent): UiSnapshot {
   const next = { ...s, revision };
   switch (e.type) {
-    case "accountChanged":
-      return { ...next, account: e.account, profile_labels: {} };
+    case "accountChanged": {
+      const sameAccount = !!e.account && e.account.account_id === s.account?.account_id;
+      return sameAccount
+        ? { ...next, account: e.account }
+        : { ...next, account: e.account, profile_labels: {}, avatar: null, peer_avatars: {} };
+    }
     case "previewChanged":
       return { ...next, preview: e.preview };
     case "reachabilityChanged":
@@ -41,6 +45,12 @@ export function reduceEvent(s: UiSnapshot, { revision, payload: e }: UiEvent): U
       return { ...next, route: e.route };
     case "historyChanged":
       return { ...next, missed_count: e.missed_count };
+    case "avatarsChanged":
+      return {
+        ...next,
+        avatar: e.avatar ?? null,
+        peer_avatars: e.peer_avatars ?? {},
+      };
     case "transferChanged":
       return {
         ...next,

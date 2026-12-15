@@ -210,6 +210,31 @@ impl SoftphoneEngine {
         }
         Ok(())
     }
+    pub fn sync_avatars(
+        &mut self,
+        avatar: Option<String>,
+        peer_avatars: std::collections::BTreeMap<String, String>,
+    ) -> Outcome<()> {
+        self.active()?;
+        let (avatar, peer_avatars) = if self.health.tunnel == core_model::TunnelState::Disconnected
+        {
+            (None, std::collections::BTreeMap::new())
+        } else {
+            (avatar, peer_avatars)
+        };
+        if self.avatar != avatar || self.peer_avatars != peer_avatars {
+            self.avatar = avatar.clone();
+            self.peer_avatars = peer_avatars.clone();
+            self.emit(
+                None,
+                EngineEvent::AvatarsChanged {
+                    avatar,
+                    peer_avatars,
+                },
+            );
+        }
+        Ok(())
+    }
     pub fn action_failed(&mut self, code: &str, user_action: &str, retryable: bool) {
         self.emit(
             None,
@@ -251,6 +276,46 @@ impl SoftphoneEngine {
                 progress: Default::default(),
             }))
     }
+    pub fn sync_history_snapshot(
+        &mut self,
+        id: &AccountId,
+        mut rows: Vec<CallHistoryItem>,
+    ) -> Outcome<bool> {
+        self.check(id)?;
+        let was_verified = self.history.progress(id).last_success_utc.is_some();
+        let before = self.history.export_account(id).map(|s| s.records);
+        let expected = self.history.progress(id).cursor;
+        for row in &mut rows {
+            if row.anonymous {
+                row.peer_number.clear();
+                row.peer_name = None;
+            }
+        }
+        self.history
+            .commit_page(
+                id,
+                expected.as_deref(),
+                None,
+                utc(),
+                rows.into_iter().map(Ok),
+            )
+            .map_err(|_| error("history_sync", true, "Refresh call history"))?;
+        let after = self.history.export_account(id).map(|s| s.records);
+        let changed = !was_verified || before != after;
+        if !was_verified {
+            let account = self.account_view();
+            self.emit(None, EngineEvent::AccountChanged { account });
+        }
+        if changed {
+            self.emit(
+                None,
+                EngineEvent::HistoryChanged {
+                    missed_count: self.missed(),
+                },
+            );
+        }
+        Ok(changed)
+    }
     pub fn commit_history_page(
         &mut self,
         id: &AccountId,
@@ -259,6 +324,7 @@ impl SoftphoneEngine {
         mut rows: Vec<CallHistoryItem>,
     ) -> Outcome<()> {
         self.check(id)?;
+        let was_verified = self.history.progress(id).last_success_utc.is_some();
         for row in &mut rows {
             if row.anonymous {
                 row.peer_number.clear();
@@ -268,6 +334,10 @@ impl SoftphoneEngine {
         self.history
             .commit_page(id, expected, next, utc(), rows.into_iter().map(Ok))
             .map_err(|_| error("history_sync", true, "Refresh call history"))?;
+        if !was_verified {
+            let account = self.account_view();
+            self.emit(None, EngineEvent::AccountChanged { account });
+        }
         self.emit(
             None,
             EngineEvent::HistoryChanged {

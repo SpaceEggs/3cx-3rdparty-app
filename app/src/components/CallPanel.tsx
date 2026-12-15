@@ -24,7 +24,7 @@ import {
 } from "../state/store";
 import type { AudioRoute } from "../bridge/contracts";
 import { incomingBanner, peer, sanitizeDial } from "../state/models";
-import { Button, CALL_ICONS, CallPrimaryPill, Field, Label, dismiss, row } from "./Common";
+import { Avatar, Button, CALL_ICONS, CallPrimaryPill, Field, Label, dismiss, row } from "./Common";
 import { Pad, padSize } from "./DialpadPanel";
 import { ConsultControls } from "./TransferSheet";
 
@@ -204,20 +204,15 @@ export function IncomingBanner(p: { onReveal: () => void }) {
               onPress={p.onReveal}
               style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 11 }}
             >
-              <View
-                style={{
-                  width: 44,
-                  height: 44,
-                  borderRadius: 22,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: t().selected,
-                }}
-              >
-                <Text style={{ color: t().accent, fontSize: 20, fontWeight: "600" }}>
-                  {info().avatar}
-                </Text>
-              </View>
+              <Avatar
+                uri={
+                  c().peer_number
+                    ? state()?.peer_avatars?.[c().peer_number!]
+                    : undefined
+                }
+                fallback={info().avatar}
+                size={44}
+              />
               <View style={{ flex: 1, gap: 2 }}>
                 <Text
                   style={{
@@ -405,20 +400,15 @@ export function CallPanel() {
                   when={inTransfer()}
                   else={
                     <View style={{ alignItems: "center", justifyContent: "center", gap: 4 }}>
-                      <View
-                        style={{
-                          width: 44,
-                          height: 44,
-                          borderRadius: 22,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          backgroundColor: t().selected,
-                        }}
-                      >
-                        <Text style={{ color: t().accent, fontSize: 20, fontWeight: "600" }}>
-                          {c().peer_name?.slice(0, 1) || "☎"}
-                        </Text>
-                      </View>
+                      <Avatar
+                        uri={
+                          c().peer_number
+                            ? state()?.peer_avatars?.[c().peer_number!]
+                            : undefined
+                        }
+                        fallback={c().peer_name?.slice(0, 1) || "☎"}
+                        size={44}
+                      />
                       <Label title>{peer(c())}</Label>
                       <Label small>{statusLine()}</Label>
                     </View>

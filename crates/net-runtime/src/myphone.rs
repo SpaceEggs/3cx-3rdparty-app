@@ -341,6 +341,7 @@ pub struct MyPhoneClient {
     image_cache: HashMap<String, Option<String>>,
     avatar: Option<String>,
     peer_avatars: BTreeMap<String, String>,
+    peer_names: BTreeMap<String, String>,
     last_ws_activity: Instant,
 }
 
@@ -393,6 +394,7 @@ impl MyPhoneClient {
             image_cache: HashMap::new(),
             avatar: None,
             peer_avatars: BTreeMap::new(),
+            peer_names: BTreeMap::new(),
             last_ws_activity: Instant::now(),
         })
     }
@@ -635,6 +637,17 @@ impl MyPhoneClient {
                             avatars_changed = true;
                         }
                     }
+                    for row in &rows {
+                        if !row.anonymous && !row.peer_number.is_empty() {
+                            if let Some(name) = row.peer_name.as_deref() {
+                                if !self.peer_names.contains_key(&row.peer_number)
+                                    && self.record_peer_name(&row.peer_number, name)
+                                {
+                                    avatars_changed = true;
+                                }
+                            }
+                        }
+                    }
                     return Ok((rows, avatars_changed, rotated));
                 }
                 Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
@@ -668,6 +681,11 @@ impl MyPhoneClient {
         }
         self.peer_avatars = peers;
         (self.avatar.clone(), self.peer_avatars.clone())
+    }
+
+    /// Return known colleague/contact display names keyed by extension or number.
+    pub fn peer_names(&self) -> BTreeMap<String, String> {
+        self.peer_names.clone()
     }
 
     /// Switch the extension's active forwarding profile on 3CX PBX.
@@ -762,16 +780,39 @@ impl MyPhoneClient {
     }
 
     fn apply_group_avatars(&mut self, raw: &[u8]) -> bool {
-        let Ok(pairs) = decode_group_avatars(raw) else {
+        let Ok(members) = decode_group_directory(raw) else {
             return false;
         };
         let mut changed = false;
-        for (ext, img) in pairs {
-            if self.record_peer_image(&ext, &img) {
-                changed = true;
+        for m in members {
+            if let Some(name) = m.display_name {
+                if self.record_peer_name(&m.extension, &name) {
+                    changed = true;
+                }
+            }
+            if let Some(img) = m.contact_image {
+                if self.record_peer_image(&m.extension, &img) {
+                    changed = true;
+                }
             }
         }
         changed
+    }
+
+    fn record_peer_name(&mut self, peer: &str, raw_name: &str) -> bool {
+        let peer = peer.trim();
+        let name = raw_name.trim();
+        if peer.is_empty() || name.is_empty() || name == peer {
+            return false;
+        }
+        if self.peer_names.get(peer).map(String::as_str) == Some(name) {
+            return false;
+        }
+        if self.peer_names.len() >= MAX_PEER_AVATARS * 4 && !self.peer_names.contains_key(peer) {
+            return false;
+        }
+        self.peer_names.insert(peer.to_owned(), name.to_owned());
+        true
     }
 
     fn record_peer_image(&mut self, peer: &str, raw_image: &str) -> bool {
@@ -1096,37 +1137,174 @@ impl MyPhoneClient {
         headers: &[(&str, &str)],
         max_body: usize,
     ) -> Result<(u16, Option<String>, Vec<u8>), MyPhoneError> {
-        let mut tls = connect_tls(host, port, &self.tls)?;
-        let host_header = format_host_header(host, port);
-        let mut req = Zeroizing::new(Vec::with_capacity(256 + path.len()));
-        let _ = write!(
-            req,
-            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
-        );
-        for (k, v) in headers {
-            let _ = write!(req, "{k}: {v}\r\n");
-        }
-        req.extend_from_slice(b"\r\n");
-        tls.write_all(&req).map_err(|_| MyPhoneError::Network)?;
-        tls.flush().map_err(|_| MyPhoneError::Network)?;
-
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match tls.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if raw.len() + n > max_body + 16_384 {
-                        return Err(MyPhoneError::Protocol);
-                    }
-                    raw.extend_from_slice(&chunk[..n]);
-                }
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-                Err(_) => return Err(MyPhoneError::Network),
-            }
-        }
-        parse_http_response_full(&raw, max_body)
+        https_get_tls(&self.tls, host, port, path, headers, max_body)
     }
+}
+
+fn https_get_tls(
+    tls_cfg: &Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    max_body: usize,
+) -> Result<(u16, Option<String>, Vec<u8>), MyPhoneError> {
+    let mut tls = connect_tls(host, port, tls_cfg)?;
+    let host_header = format_host_header(host, port);
+    let mut req = Zeroizing::new(Vec::with_capacity(256 + path.len()));
+    let _ = write!(
+        req,
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
+    );
+    for (k, v) in headers {
+        let _ = write!(req, "{k}: {v}\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+    tls.write_all(&req).map_err(|_| MyPhoneError::Network)?;
+    tls.flush().map_err(|_| MyPhoneError::Network)?;
+
+    let mut raw = Zeroizing::new(Vec::new());
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tls.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > max_body + 16_384 {
+                    return Err(MyPhoneError::Protocol);
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(_) => return Err(MyPhoneError::Network),
+        }
+    }
+    parse_http_response_full(&raw, max_body)
+}
+
+/// Validate a 3CX provisioning URL (or JSON envelope containing `"url"`) and return `(host, port, path_and_query)`.
+pub fn parse_provisioning_target(raw: &str) -> Result<(String, u16, String), MyPhoneError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > core_account::MAX_SIZE {
+        return Err(MyPhoneError::Protocol);
+    }
+    let extracted: Zeroizing<String> = if trimmed.starts_with('{') {
+        let v: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|_| MyPhoneError::Protocol)?;
+        let u = v
+            .get("url")
+            .and_then(|s| s.as_str())
+            .ok_or(MyPhoneError::Protocol)?;
+        Zeroizing::new(u.trim().to_owned())
+    } else {
+        Zeroizing::new(trimmed.to_owned())
+    };
+    if extracted.contains(['\\', '#'])
+        || extracted
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(MyPhoneError::Protocol);
+    }
+    let rest = extracted
+        .strip_prefix("https://")
+        .ok_or(MyPhoneError::Protocol)?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => return Err(MyPhoneError::Protocol),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(MyPhoneError::Protocol);
+    }
+    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
+        let end = h.find(']').ok_or(MyPhoneError::Protocol)?;
+        let host = &h[..end];
+        let after = &h[end + 1..];
+        let port = if after.is_empty() {
+            443
+        } else {
+            after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .ok_or(MyPhoneError::Protocol)?
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse::<u16>().map_err(|_| MyPhoneError::Protocol)?)
+    } else {
+        (authority, 443)
+    };
+    if host.is_empty()
+        || port == 0
+        || host
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')))
+    {
+        return Err(MyPhoneError::Protocol);
+    }
+    let path_only = path_and_query.split('?').next().unwrap_or(path_and_query);
+    let lower_path = path_only.to_ascii_lowercase();
+    let allowed_path = lower_path.starts_with("/provisioning/")
+        || lower_path.starts_with("/p1/")
+        || lower_path.ends_with(".3cxconfig");
+    if !allowed_path || path_only.split('/').any(|seg| seg == "..") {
+        return Err(MyPhoneError::Protocol);
+    }
+    Ok((host.to_owned(), port, path_and_query.to_owned()))
+}
+
+/// Download a 3CX provisioning config over strict system-CA HTTPS (same-origin redirects only).
+pub fn fetch_provisioning_config(raw: &str) -> Result<(String, Zeroizing<Vec<u8>>), MyPhoneError> {
+    let roots = system_roots()?;
+    fetch_provisioning_config_with_roots(raw, roots)
+}
+
+fn fetch_provisioning_config_with_roots(
+    raw: &str,
+    roots: RootCertStore,
+) -> Result<(String, Zeroizing<Vec<u8>>), MyPhoneError> {
+    let (orig_host, orig_port, mut path) = parse_provisioning_target(raw)?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_cfg = Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| MyPhoneError::Network)?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let headers = [("Accept", "application/xml, text/xml, */*")];
+    for _ in 0..=3 {
+        let (status, location, body) = https_get_tls(
+            &tls_cfg,
+            &orig_host,
+            orig_port,
+            &path,
+            &headers,
+            core_account::MAX_SIZE,
+        )?;
+        if matches!(status, 301 | 302 | 307 | 308) {
+            let loc = location.ok_or(MyPhoneError::Protocol)?;
+            let next = if loc.starts_with('/') {
+                format!(
+                    "https://{}{}",
+                    format_host_header(&orig_host, orig_port),
+                    loc
+                )
+            } else {
+                loc
+            };
+            let (next_host, next_port, next_path) = parse_provisioning_target(&next)?;
+            if !next_host.eq_ignore_ascii_case(&orig_host) || next_port != orig_port {
+                return Err(MyPhoneError::Protocol);
+            }
+            path = next_path;
+            continue;
+        }
+        if status != 200 || body.is_empty() || body.len() > core_account::MAX_SIZE {
+            return Err(MyPhoneError::Protocol);
+        }
+        return Ok((orig_host, Zeroizing::new(body)));
+    }
+    Err(MyPhoneError::Protocol)
 }
 
 fn wait_for_ws_start(ws: &mut WsStream, timeout: Duration) -> Result<(), MyPhoneError> {
@@ -1678,8 +1856,15 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
     Ok(None)
 }
 
-/// Extract `(extension_number, contact_image)` pairs from `208 GroupsInfo`.
-pub fn decode_group_avatars(raw: &[u8]) -> Result<Vec<(String, String)>, MyPhoneError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberEntry {
+    pub extension: String,
+    pub display_name: Option<String>,
+    pub contact_image: Option<String>,
+}
+
+/// Extract colleague directory entries from `208 GroupsInfo`.
+pub fn decode_group_directory(raw: &[u8]) -> Result<Vec<GroupMemberEntry>, MyPhoneError> {
     let mut out = Vec::new();
     for (field, val) in read_fields(raw)? {
         if let (208, FieldVal::Bytes(groups_bytes)) = (field, val) {
@@ -1690,18 +1875,42 @@ pub fn decode_group_avatars(raw: &[u8]) -> Result<Vec<(String, String)>, MyPhone
                             for (f4, v4) in read_fields(members_bytes)? {
                                 if let (2, FieldVal::Bytes(member_bytes)) = (f4, v4) {
                                     let mut ext = String::new();
+                                    let mut first = String::new();
+                                    let mut last = String::new();
                                     let mut img = String::new();
                                     for (f5, v5) in read_fields(member_bytes)? {
                                         if let FieldVal::Bytes(b) = v5 {
                                             match f5 {
                                                 3 => ext = String::from_utf8_lossy(b).into_owned(),
+                                                4 => {
+                                                    first = String::from_utf8_lossy(b).into_owned()
+                                                }
+                                                5 => last = String::from_utf8_lossy(b).into_owned(),
                                                 28 => img = String::from_utf8_lossy(b).into_owned(),
                                                 _ => {}
                                             }
                                         }
                                     }
-                                    if !ext.trim().is_empty() && !img.trim().is_empty() {
-                                        out.push((ext, img));
+                                    let ext_trimmed = ext.trim();
+                                    if ext_trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    let f = first.trim();
+                                    let l = last.trim();
+                                    let display_name = match (f.is_empty(), l.is_empty()) {
+                                        (true, true) => None,
+                                        (false, true) => Some(f.to_owned()),
+                                        (true, false) => Some(l.to_owned()),
+                                        (false, false) => Some(format!("{f} {l}")),
+                                    };
+                                    let contact_image =
+                                        (!img.trim().is_empty()).then(|| img.trim().to_owned());
+                                    if display_name.is_some() || contact_image.is_some() {
+                                        out.push(GroupMemberEntry {
+                                            extension: ext_trimmed.to_owned(),
+                                            display_name,
+                                            contact_image,
+                                        });
                                     }
                                 }
                             }
@@ -1712,6 +1921,14 @@ pub fn decode_group_avatars(raw: &[u8]) -> Result<Vec<(String, String)>, MyPhone
         }
     }
     Ok(out)
+}
+
+/// Extract `(extension_number, contact_image)` pairs from `208 GroupsInfo`.
+pub fn decode_group_avatars(raw: &[u8]) -> Result<Vec<(String, String)>, MyPhoneError> {
+    Ok(decode_group_directory(raw)?
+        .into_iter()
+        .filter_map(|m| m.contact_image.map(|i| (m.extension, i)))
+        .collect())
 }
 
 #[derive(Default)]
@@ -2683,5 +2900,57 @@ mod tests {
             Some("data:image/png;base64,iVBORw0KGgo=")
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn group_directory_and_provisioning_url_validation() {
+        // Encode a 208 GroupsInfo packet with member ext 105, FirstName "Alice", LastName "Chen", ContactImage "/a.png".
+        let mut member = Vec::new();
+        push_bytes(&mut member, 3, b"105");
+        push_bytes(&mut member, 4, b"Alice");
+        push_bytes(&mut member, 5, b"Chen");
+        push_bytes(&mut member, 28, b"/a.png");
+        let mut members = Vec::new();
+        push_bytes(&mut members, 2, &member);
+        let mut group = Vec::new();
+        push_bytes(&mut group, 5, &members);
+        let mut groups = Vec::new();
+        push_bytes(&mut groups, 2, &group);
+        let mut envelope = Vec::new();
+        push_bytes(&mut envelope, 208, &groups);
+
+        let dir = decode_group_directory(&envelope).unwrap();
+        assert_eq!(
+            dir,
+            vec![GroupMemberEntry {
+                extension: "105".to_owned(),
+                display_name: Some("Alice Chen".to_owned()),
+                contact_image: Some("/a.png".to_owned()),
+            }]
+        );
+
+        // Provisioning URL validation: accept HTTPS provisioning/p1/config paths & JSON envelope.
+        assert_eq!(
+            parse_provisioning_target("https://pbx.example/provisioning/abc/105.3cxconfig")
+                .unwrap(),
+            (
+                "pbx.example".to_owned(),
+                443,
+                "/provisioning/abc/105.3cxconfig".to_owned()
+            )
+        );
+        assert_eq!(
+            parse_provisioning_target(r#"{"url":"https://pbx.example:8443/p1/token123"}"#).unwrap(),
+            ("pbx.example".to_owned(), 8443, "/p1/token123".to_owned())
+        );
+        // Reject cleartext HTTP, userinfo, traversal, and unrelated paths.
+        assert!(
+            parse_provisioning_target("http://pbx.example/provisioning/a/b.3cxconfig").is_err()
+        );
+        assert!(parse_provisioning_target("https://user@pbx.example/p1/tok").is_err());
+        assert!(
+            parse_provisioning_target("https://pbx.example/provisioning/../etc/passwd").is_err()
+        );
+        assert!(parse_provisioning_target("https://pbx.example/index.html").is_err());
     }
 }

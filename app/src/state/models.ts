@@ -47,13 +47,19 @@ export const resultName = {
   Failed: "失败",
   Unknown: "未知",
 };
-export function historyRow(h: CallHistoryItem, now = new Date()) {
+export function historyRow(
+  h: CallHistoryItem,
+  now = new Date(),
+  peerNames?: Record<string, string>,
+) {
   const date = new Date(h.started_at_utc * 1000);
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
   const day = date.toDateString();
+  const resolvedName =
+    h.peer_name?.trim() || (!h.anonymous ? peerNames?.[h.peer_number]?.trim() : "") || "";
   return {
-    title: h.peer_name?.trim() || (h.anonymous ? "匿名来电" : h.peer_number),
+    title: resolvedName || (h.anonymous ? "匿名来电" : h.peer_number),
     subtitle:
       h.result === "Answered" || h.answered_at_utc !== null
         ? h.duration_sec > 0

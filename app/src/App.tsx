@@ -11,7 +11,7 @@ import {
   signal,
   setColorScheme,
 } from "nsh";
-import { Window, Application, Menu, Tray, displays, titleBar, type WindowRef } from "nsh/desktop";
+import { Window, Application, Menu, Tray, displays, titleBar, type MenuItem, type TrayTitleRun, type WindowRef } from "nsh/desktop";
 import {
   theme as t,
   appearance,
@@ -25,11 +25,13 @@ import {
   notice,
   refresh,
   start,
+  send,
   os,
   incoming,
 } from "./state/store";
+import type { PresenceProfile } from "./bridge/contracts";
 import { row, Avatar, Button, Label, Sheet, dismiss } from "./components/Common";
-import { incomingBanner } from "./state/models";
+import { incomingBanner, presence, profileLabel, profiles } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
@@ -224,12 +226,43 @@ mount(() => {
     }
   });
   if (os === "macos") {
-    Tray.set({title:[{text:"☎"}],tooltip:"Softphone",menu:[
-      {label:"显示 Softphone",onSelect:reveal},
-      {type:"separator"},
-      {label:"退出 Softphone",onSelect:()=>Menu.perform("quit")},
-    ]});
-    cleanup(()=>Tray.set(null));
+    effect(() => {
+      const s = state();
+      const info = presence(s?.status, s?.profile_labels);
+      const missed = s?.missed_count ?? 0;
+      const acct = s?.account?.preview;
+      const title: TrayTitleRun[] = [
+        { text: "☎ " },
+        { text: "●", color: info.color },
+      ];
+      if (missed > 0) title.push({ text: ` ${missed}` });
+      const tooltip = acct
+        ? `${acct.account_name || acct.extension} (${acct.extension}) · ${info.title}${info.subtitle ? ` (${info.subtitle})` : ""}`
+        : "Softphone";
+      const menu: MenuItem[] = [{ label: "显示 Softphone", onSelect: reveal }];
+      if (acct) {
+        menu.push(
+          { type: "separator" },
+          {
+            label: `${acct.account_name || acct.extension} · ${info.title}${info.subtitle ? ` (${info.subtitle})` : ""}`,
+            disabled: true,
+          },
+          ...(Object.keys(profiles) as PresenceProfile[]).map((p) => ({
+            label: profileLabel(p, s?.profile_labels),
+            checked: s?.profile === p,
+            onSelect: () => {
+              void send({ type: "setPresence", profile: p });
+            },
+          })),
+        );
+      }
+      menu.push(
+        { type: "separator" },
+        { label: "退出 Softphone", onSelect: () => Menu.perform("quit") },
+      );
+      Tray.set({ title, tooltip, menu });
+    });
+    cleanup(() => Tray.set(null));
   }
   let ringingId: string | undefined;
   let notifiedKey: string | undefined;

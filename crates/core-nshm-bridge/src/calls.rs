@@ -80,7 +80,10 @@ impl SoftphoneEngine {
                 .calls
                 .call(&summary.call_id)
                 .map_or(0, |c| c.duration_ms(self.now_ms())),
-            peer_name: row.and_then(|r| r.peer_name.clone()),
+            peer_name: row.and_then(|r| r.peer_name.clone()).or_else(|| {
+                row.filter(|r| !r.anonymous)
+                    .and_then(|r| self.peer_names.get(&r.peer_number).cloned())
+            }),
             peer_number: row.filter(|r| !r.anonymous).map(|r| r.peer_number.clone()),
             summary,
         }

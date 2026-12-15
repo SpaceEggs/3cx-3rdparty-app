@@ -12,7 +12,7 @@ import { duration, phase, hold, peer, sanitizeDial } from "./models";
 
 // Host pickers register sources directly with the engine and return opaque handles only.
 export interface Host extends Transport {
-  pickSource(method: "file" | "camera" | "image" | "share" | "drop"): Promise<string | null>;
+  pickSource(method: "file" | "camera" | "image" | "link" | "share" | "drop"): Promise<string | null>;
   saveDiagnostics(json: string): Promise<boolean>;
   testMicrophone(): Promise<boolean>;
   openSettings(): Promise<void>;

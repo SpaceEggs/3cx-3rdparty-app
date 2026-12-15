@@ -671,6 +671,70 @@ fn live_session_duplex_dialog_and_contact_logout() {
     };
     worker.send(C::Reject { call_id, code: 486 }).unwrap();
     assert!(matches!(next(), U::CallEnded { .. }));
+
+    // Third incoming call cancelled by PBX with Reason: completed elsewhere.
+    let U::IncomingCall { .. } = next() else {
+        panic!("missing answered-elsewhere incoming call")
+    };
+    assert!(matches!(
+        next(),
+        U::CallEnded {
+            reason: crate::session::EndReason::AnsweredElsewhere,
+            ..
+        }
+    ));
+
+    // Consultative transfer: hold leg 1 -> dial leg 2 -> AttendedTransfer (Replaces) -> NOTIFY 200 -> both legs end.
+    worker
+        .send(C::Dial {
+            call_id: "leg-1".into(),
+            target: "601".into(),
+        })
+        .unwrap();
+    assert!(matches!(next(), U::CallConnected { ref call_id, .. } if call_id == "leg-1"));
+    worker
+        .send(C::SetHold {
+            call_id: "leg-1".into(),
+            held: true,
+        })
+        .unwrap();
+    loop {
+        match next() {
+            U::CallHeld {
+                ref call_id,
+                held: true,
+            } if call_id == "leg-1" => break,
+            U::CallMedia { .. } => {}
+            _ => panic!("expected leg-1 held"),
+        }
+    }
+    worker
+        .send(C::Dial {
+            call_id: "leg-2".into(),
+            target: "602".into(),
+        })
+        .unwrap();
+    assert!(matches!(next(), U::CallConnected { ref call_id, .. } if call_id == "leg-2"));
+    worker
+        .send(C::AttendedTransfer {
+            call_id: "leg-1".into(),
+            consult_call_id: "leg-2".into(),
+        })
+        .unwrap();
+    let mut attended_progress = vec![];
+    let mut ended = vec![];
+    while ended.len() < 2 {
+        match next() {
+            U::TransferProgress { code, .. } => attended_progress.push(code),
+            U::CallMedia { .. } => {}
+            U::CallEnded { call_id, .. } => ended.push(call_id),
+            _ => panic!("attended transfer failed"),
+        }
+    }
+    assert_eq!(attended_progress, [202, 200]);
+    ended.sort();
+    assert_eq!(ended, ["leg-1", "leg-2"]);
+
     worker.shutdown().unwrap();
     assert!(matches!(next(), U::Offline { reason: None }));
     remote.join().unwrap();
@@ -841,6 +905,135 @@ fn serve_dialog(s: &mut (impl Read + Write)) {
         let notify_ok = read_sip(s);
         assert_eq!(notify_ok.status(), Some(200));
         assert_eq!(notify_ok.values("Via").count(), 2);
+        let bye = read_sip(s);
+        assert_eq!(bye.method(), Some("BYE"));
+        send(s, bye.reply(200, "OK").unwrap().frame().unwrap().payload());
+    }
+
+    // Send a 3rd incoming INVITE and immediately CANCEL with Reason: SIP;cause=200;text="Call completed elsewhere".
+    let cancel_invite = Message::request("INVITE", "sip:101@127.0.0.1")
+        .unwrap()
+        .header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-elsewhere")
+        .unwrap()
+        .header("Max-Forwards", "70")
+        .unwrap()
+        .header("Call-ID", "in-elsewhere")
+        .unwrap()
+        .header("From", "Caller <sip:304@127.0.0.1>;tag=elsewhere")
+        .unwrap()
+        .header("To", "<sip:101@127.0.0.1>")
+        .unwrap()
+        .header("Contact", "<sip:304@127.0.0.1>")
+        .unwrap()
+        .header("CSeq", "1 INVITE")
+        .unwrap()
+        .with_body("application/sdp", sdp)
+        .unwrap();
+    send(s, cancel_invite.frame().unwrap().payload());
+    assert_eq!(read_sip(s).status(), Some(100));
+    assert_eq!(read_sip(s).status(), Some(180));
+    let cancel_req = Message::request("CANCEL", "sip:101@127.0.0.1")
+        .unwrap()
+        .header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-elsewhere")
+        .unwrap()
+        .header("Max-Forwards", "70")
+        .unwrap()
+        .header("Call-ID", "in-elsewhere")
+        .unwrap()
+        .header("From", "Caller <sip:304@127.0.0.1>;tag=elsewhere")
+        .unwrap()
+        .header("To", "<sip:101@127.0.0.1>")
+        .unwrap()
+        .header("CSeq", "1 CANCEL")
+        .unwrap()
+        .header("Reason", r#"SIP;cause=200;text="Call completed elsewhere""#)
+        .unwrap();
+    send(s, cancel_req.frame().unwrap().payload());
+    assert_eq!(read_sip(s).status(), Some(200));
+    assert_eq!(read_sip(s).status(), Some(487));
+
+    // Serve two-call consultative transfer: leg-1 INVITE -> hold re-INVITE -> leg-2 INVITE -> REFER (Replaces) -> NOTIFY 200 -> 2x BYE.
+    let inv1 = read_sip(s);
+    assert_eq!(inv1.method(), Some("INVITE"));
+    let ok1 = inv1
+        .reply_with_tag(200, "OK", "tag-leg1")
+        .unwrap()
+        .header("Contact", "<sip:601@127.0.0.1>")
+        .unwrap()
+        .with_body("application/sdp", sdp)
+        .unwrap();
+    send(s, ok1.frame().unwrap().payload());
+    assert_eq!(read_sip(s).method(), Some("ACK"));
+
+    let hold1 = read_sip(s);
+    assert_eq!(hold1.method(), Some("INVITE"));
+    assert!(std::str::from_utf8(hold1.body())
+        .unwrap()
+        .contains("a=sendonly"));
+    let hold_ok = hold1
+        .reply(200, "OK")
+        .unwrap()
+        .header("Contact", "<sip:601@127.0.0.1>")
+        .unwrap()
+        .with_body("application/sdp", sdp)
+        .unwrap();
+    send(s, hold_ok.frame().unwrap().payload());
+    assert_eq!(read_sip(s).method(), Some("ACK"));
+
+    let inv2 = read_sip(s);
+    assert_eq!(inv2.method(), Some("INVITE"));
+    let leg2_wire_id = inv2.get("Call-ID").unwrap().to_owned();
+    let ok2 = inv2
+        .reply_with_tag(200, "OK", "tag-leg2")
+        .unwrap()
+        .header("Contact", "<sip:602@127.0.0.1>")
+        .unwrap()
+        .with_body("application/sdp", sdp)
+        .unwrap();
+    send(s, ok2.frame().unwrap().payload());
+    assert_eq!(read_sip(s).method(), Some("ACK"));
+
+    let refer = read_sip(s);
+    assert_eq!(refer.method(), Some("REFER"));
+    let refer_to = refer.get("Refer-To").unwrap();
+    assert!(refer_to.contains("sip:602@127.0.0.1?Replaces="));
+    assert!(refer_to.contains("tag-leg2"));
+    assert!(refer_to.contains(&leg2_wire_id.replace('@', "%40")));
+    send(
+        s,
+        refer
+            .reply(202, "Accepted")
+            .unwrap()
+            .frame()
+            .unwrap()
+            .payload(),
+    );
+    let notify = Message::request("NOTIFY", "sip:101@127.0.0.1")
+        .unwrap()
+        .header(
+            "Via",
+            "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-att-notify",
+        )
+        .unwrap()
+        .header("Max-Forwards", "70")
+        .unwrap()
+        .header("Call-ID", inv1.get("Call-ID").unwrap())
+        .unwrap()
+        .header("From", ok1.get("To").unwrap())
+        .unwrap()
+        .header("To", inv1.get("From").unwrap())
+        .unwrap()
+        .header("CSeq", "1 NOTIFY")
+        .unwrap()
+        .header("Event", "refer")
+        .unwrap()
+        .header("Subscription-State", "terminated")
+        .unwrap()
+        .with_body("message/sipfrag", b"SIP/2.0 200 OK\r\n")
+        .unwrap();
+    send(s, notify.frame().unwrap().payload());
+    assert_eq!(read_sip(s).status(), Some(200));
+    for _ in 0..2 {
         let bye = read_sip(s);
         assert_eq!(bye.method(), Some("BYE"));
         send(s, bye.reply(200, "OK").unwrap().frame().unwrap().payload());

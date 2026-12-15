@@ -24,19 +24,45 @@ use std::{
         mpsc, Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
 
 pub enum SessionCommand {
-    Dial { call_id: String, target: String },
-    Answer { call_id: String },
-    Reject { call_id: String, code: u16 },
-    Hangup { call_id: String },
-    SetHold { call_id: String, held: bool },
-    SetMute { call_id: String, muted: bool },
-    SendDtmf { call_id: String, digit: char },
-    BlindTransfer { call_id: String, target: String },
+    Dial {
+        call_id: String,
+        target: String,
+    },
+    Answer {
+        call_id: String,
+    },
+    Reject {
+        call_id: String,
+        code: u16,
+    },
+    Hangup {
+        call_id: String,
+    },
+    SetHold {
+        call_id: String,
+        held: bool,
+    },
+    SetMute {
+        call_id: String,
+        muted: bool,
+    },
+    SendDtmf {
+        call_id: String,
+        digit: char,
+    },
+    BlindTransfer {
+        call_id: String,
+        target: String,
+    },
+    AttendedTransfer {
+        call_id: String,
+        consult_call_id: String,
+    },
     SelectRoute(Route),
     Shutdown,
 }
@@ -44,9 +70,35 @@ pub enum SessionCommand {
 pub enum EndReason {
     Local,
     Remote,
+    AnsweredElsewhere,
     Rejected(u16),
     Timeout,
     Network,
+}
+
+fn is_answered_elsewhere(msg: &Message) -> bool {
+    msg.values("Reason").any(|value| {
+        let lower = value.to_ascii_lowercase();
+        lower.contains("completed elsewhere")
+            || (lower.contains("sip") && lower.contains("cause=200"))
+    })
+}
+
+fn extract_tag(aor: &str) -> Option<&str> {
+    aor.split(';').skip(1).find_map(|param| {
+        let (k, v) = param.trim().split_once('=')?;
+        if k.eq_ignore_ascii_case("tag") {
+            let tag = v.trim().trim_matches('"').trim_end_matches('>');
+            (!tag.is_empty()).then_some(tag)
+        } else {
+            None
+        }
+    })
+}
+
+fn clean_sip_uri(uri: &str) -> &str {
+    let trimmed = uri.trim().trim_start_matches('<').trim_end_matches('>');
+    trimmed.split(['?', ';']).next().unwrap_or(trimmed)
 }
 pub enum SessionUpdate {
     Connecting,
@@ -116,7 +168,7 @@ impl LiveSession {
                     rx,
                     update: Box::new(update),
                     live_audio,
-                    call: None,
+                    calls: Vec::new(),
                     route: Route::Default,
                     stop: flag.clone(),
                 };
@@ -130,7 +182,7 @@ impl LiveSession {
                     |_| {},
                     open,
                 );
-                driver.end(EndReason::Network);
+                driver.end_all(EndReason::Network);
                 (driver.update)(SessionUpdate::Offline {
                     reason: result.err(),
                 });
@@ -262,7 +314,7 @@ struct Call {
     held: bool,
     muted: bool,
     invite: Option<Transaction>,
-    refer: Option<(String, Duration)>,
+    refer: Option<(String, Duration, Option<String>)>,
     deadline: Option<Duration>,
 }
 impl Call {
@@ -310,25 +362,43 @@ impl Call {
             .header("CSeq", format!("{} CANCEL", d.cseq))?)
     }
 }
+const MAX_CALLS: usize = 2;
+
 pub(super) struct Driver {
     rx: mpsc::Receiver<SessionCommand>,
     update: Box<dyn FnMut(SessionUpdate) + Send>,
     live_audio: bool,
-    call: Option<Call>,
+    calls: Vec<Call>,
     route: Route,
     stop: Arc<AtomicBool>,
 }
 impl Driver {
-    fn end(&mut self, reason: EndReason) {
-        if let Some(c) = self.call.take() {
+    fn find_id(&self, id: &str) -> Option<usize> {
+        self.calls.iter().position(|c| c.id == id)
+    }
+    fn find_wire(&self, wire_id: &str) -> Option<usize> {
+        self.calls.iter().position(|c| c.dialog.call_id == wire_id)
+    }
+    fn end_at(&mut self, idx: usize, reason: EndReason) {
+        if idx < self.calls.len() {
+            let c = self.calls.remove(idx);
             (self.update)(SessionUpdate::CallEnded {
                 call_id: c.id,
                 reason,
-            })
+            });
         }
     }
-    fn hangup(&mut self, now: Duration) -> Result<Option<Message>> {
-        let Some(c) = self.call.as_mut() else {
+    fn end_all(&mut self, reason: EndReason) {
+        let calls = std::mem::take(&mut self.calls);
+        for c in calls {
+            (self.update)(SessionUpdate::CallEnded {
+                call_id: c.id,
+                reason,
+            });
+        }
+    }
+    fn hangup_at(&mut self, idx: usize, now: Duration) -> Result<Option<Message>> {
+        let Some(c) = self.calls.get_mut(idx) else {
             return Ok(None);
         };
         let msg = match &c.phase {
@@ -342,8 +412,27 @@ impl Driver {
             Phase::Incoming(inv, tag) => inv.reply_with_tag(603, "Decline", tag)?,
             _ => c.dialog.build_bye(&branch()?)?,
         };
-        self.end(EndReason::Local);
+        self.end_at(idx, EndReason::Local);
         Ok(Some(msg))
+    }
+    fn hangup_all(&mut self, now: Duration) -> Result<Vec<Message>> {
+        let mut msgs = Vec::new();
+        while !self.calls.is_empty() {
+            let idx = self.calls.len() - 1;
+            let is_cancelling = matches!(self.calls[idx].phase, Phase::Cancelling);
+            if is_cancelling {
+                self.end_at(idx, EndReason::Local);
+                continue;
+            }
+            let was_dialing = matches!(self.calls[idx].phase, Phase::Dialing);
+            if let Some(m) = self.hangup_at(idx, now)? {
+                msgs.push(m);
+            }
+            if was_dialing && idx < self.calls.len() {
+                self.end_at(idx, EndReason::Local);
+            }
+        }
+        Ok(msgs)
     }
 
     fn command(
@@ -355,7 +444,10 @@ impl Driver {
         use SessionCommand::*;
         let (a, domain, port, ip, _) = ctx;
         if let Dial { call_id, target } = cmd {
-            if self.call.is_some() || !valid_target(&target) {
+            if self.calls.len() >= MAX_CALLS
+                || self.find_id(&call_id).is_some()
+                || !valid_target(&target)
+            {
                 (self.update)(SessionUpdate::CallEnded {
                     call_id,
                     reason: EndReason::Rejected(486),
@@ -391,109 +483,179 @@ impl Driver {
                 deadline: None,
             };
             let req = c.invite(None, None, now)?;
-            self.call = Some(c);
+            self.calls.push(c);
             return Ok(Some(req));
         }
         if let SelectRoute(route) = cmd {
             if self.route == route {
                 return Ok(None);
             }
-            if let Some(m) = self.call.as_mut().and_then(|c| c.media.as_mut()) {
-                if m.engine.select_route(route.clone()).is_err() {
-                    return Ok(None);
+            for c in &mut self.calls {
+                if let Some(m) = c.media.as_mut() {
+                    if m.engine.select_route(route.clone()).is_err() {
+                        return Ok(None);
+                    }
                 }
             }
             self.route = route;
             return Ok(None);
         }
-        let Some(c) = self.call.as_mut() else {
-            return Ok(None);
-        };
+        if let AttendedTransfer {
+            call_id,
+            consult_call_id,
+        } = cmd
+        {
+            let (Some(orig_idx), Some(consult_idx)) =
+                (self.find_id(&call_id), self.find_id(&consult_call_id))
+            else {
+                (self.update)(SessionUpdate::TransferProgress { call_id, code: 481 });
+                return Ok(None);
+            };
+            if orig_idx == consult_idx {
+                (self.update)(SessionUpdate::TransferProgress { call_id, code: 481 });
+                return Ok(None);
+            }
+            let orig_ready = matches!(self.calls[orig_idx].phase, Phase::Talking)
+                && self.calls[orig_idx].invite.is_none()
+                && self.calls[orig_idx].refer.is_none();
+            let consult_ready = matches!(self.calls[consult_idx].phase, Phase::Talking);
+            if !orig_ready || !consult_ready {
+                (self.update)(SessionUpdate::TransferProgress { call_id, code: 488 });
+                return Ok(None);
+            }
+            let consult = &self.calls[consult_idx].dialog;
+            let (Some(remote_tag), Some(local_tag)) = (
+                extract_tag(&consult.remote_aor_with_tag).map(str::to_owned),
+                extract_tag(&consult.local_aor_with_tag).map(str::to_owned),
+            ) else {
+                (self.update)(SessionUpdate::TransferProgress { call_id, code: 481 });
+                return Ok(None);
+            };
+            let consult_target = clean_sip_uri(&consult.remote_target).to_owned();
+            let consult_wire_id = consult.call_id.clone();
+            let orig = &mut self.calls[orig_idx];
+            let b = branch()?;
+            let referred_by = orig.dialog.local_contact.clone();
+            let req = orig.dialog.build_refer_attended(
+                &b,
+                &consult_target,
+                &consult_wire_id,
+                &remote_tag,
+                &local_tag,
+                &referred_by,
+            )?;
+            orig.refer = Some((b, now + Duration::from_secs(30), Some(consult_call_id)));
+            return Ok(Some(req));
+        }
         match cmd {
-            Hangup { call_id } if call_id == c.id => return self.hangup(now),
-            Reject { call_id, code } if call_id == c.id && (400..=699).contains(&code) => {
-                if let Phase::Incoming(inv, tag) = &c.phase {
-                    let reply = inv.reply_with_tag(code, "Rejected", tag)?;
-                    self.end(EndReason::Rejected(code));
-                    return Ok(Some(reply));
+            Hangup { call_id } => {
+                if let Some(idx) = self.find_id(&call_id) {
+                    return self.hangup_at(idx, now);
                 }
             }
-            Answer { call_id } if call_id == c.id => {
-                if let Phase::Incoming(inv, tag) = &c.phase {
-                    let prepare = || {
-                        let offer = std::str::from_utf8(inv.body()).map_err(|_| Error::Sip)?;
-                        let (n, sdp) = negotiate(a)?
-                            .answer(offer, local_media(ip), None)
-                            .map_err(|_| Error::Sip)?;
-                        let mut media = Media::new(n, offer, self.live_audio, &self.route, now)?;
-                        media.engine.set_local_mute(c.muted);
-                        Ok::<_, Error>((media, sdp))
-                    };
-                    let (media, sdp) = match prepare() {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let code = if err == Error::Control { 480 } else { 488 };
-                            let response = inv.reply_with_tag(code, "Media Unavailable", tag)?;
-                            self.end(EndReason::Rejected(code));
-                            return Ok(Some(response));
-                        }
-                    };
-                    let reply = inv
-                        .reply_with_tag(200, "OK", tag)?
-                        .header("Contact", &c.dialog.local_contact)?
-                        .with_body("application/sdp", sdp.as_bytes())?;
-                    c.sdp = sdp.to_string();
-                    c.phase = Phase::AwaitAck(inv.cseq()?.0);
-                    c.deadline = Some(now + LIMIT);
-                    c.media = Some(media);
-                    return Ok(Some(reply));
-                }
-            }
-            SetMute { call_id, muted } if call_id == c.id => {
-                c.muted = muted;
-                if let Some(m) = &mut c.media {
-                    m.engine.set_local_mute(muted)
-                }
-            }
-            SendDtmf { call_id, digit } if call_id == c.id && !c.held => {
-                if let Some(m) = &mut c.media {
-                    let _ = m.engine.queue_dtmf(digit);
-                }
-            }
-            SetHold { call_id, held }
-                if call_id == c.id
-                    && matches!(c.phase, Phase::Talking)
-                    && c.invite.is_none()
-                    && c.refer.is_none() =>
-            {
-                let dir = if held {
-                    SdpDirection::SendOnly
-                } else {
-                    SdpDirection::SendRecv
-                };
-                c.sdp = sdp_with_direction(&c.sdp, dir, 1);
-                if held {
-                    if let Some(m) = &mut c.media {
-                        m.engine.set_remote_hold(true);
+            Reject { call_id, code } if (400..=699).contains(&code) => {
+                if let Some(idx) = self.find_id(&call_id) {
+                    if let Phase::Incoming(inv, tag) = &self.calls[idx].phase {
+                        let reply = inv.reply_with_tag(code, "Rejected", tag)?;
+                        self.end_at(idx, EndReason::Rejected(code));
+                        return Ok(Some(reply));
                     }
                 }
-                return c.invite(None, Some(held), now).map(Some);
             }
-            BlindTransfer { call_id, target }
-                if call_id == c.id
-                    && matches!(c.phase, Phase::Talking)
-                    && c.invite.is_none()
-                    && c.refer.is_none()
-                    && valid_target(&target) =>
-            {
-                let b = branch()?;
-                let req = c.dialog.build_refer_blind(
-                    &b,
-                    &format!("sip:{target}@{domain}:{port}"),
-                    &c.dialog.local_contact.clone(),
-                )?;
-                c.refer = Some((b, now + Duration::from_secs(30)));
-                return Ok(Some(req));
+            Answer { call_id } => {
+                if let Some(idx) = self.find_id(&call_id) {
+                    if let Phase::Incoming(inv, tag) = &self.calls[idx].phase {
+                        let muted = self.calls[idx].muted;
+                        let prepare = || {
+                            let offer = std::str::from_utf8(inv.body()).map_err(|_| Error::Sip)?;
+                            let (n, sdp) = negotiate(a)?
+                                .answer(offer, local_media(ip), None)
+                                .map_err(|_| Error::Sip)?;
+                            let mut media =
+                                Media::new(n, offer, self.live_audio, &self.route, now)?;
+                            media.engine.set_local_mute(muted);
+                            Ok::<_, Error>((media, sdp))
+                        };
+                        let (media, sdp) = match prepare() {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let code = if err == Error::Control { 480 } else { 488 };
+                                let response =
+                                    inv.reply_with_tag(code, "Media Unavailable", tag)?;
+                                self.end_at(idx, EndReason::Rejected(code));
+                                return Ok(Some(response));
+                            }
+                        };
+                        let c = &mut self.calls[idx];
+                        let Phase::Incoming(inv, tag) = &c.phase else {
+                            return Ok(None);
+                        };
+                        let reply = inv
+                            .reply_with_tag(200, "OK", tag)?
+                            .header("Contact", &c.dialog.local_contact)?
+                            .with_body("application/sdp", sdp.as_bytes())?;
+                        c.sdp = sdp.to_string();
+                        c.phase = Phase::AwaitAck(inv.cseq()?.0);
+                        c.deadline = Some(now + LIMIT);
+                        c.media = Some(media);
+                        return Ok(Some(reply));
+                    }
+                }
+            }
+            SetMute { call_id, muted } => {
+                if let Some(idx) = self.find_id(&call_id) {
+                    let c = &mut self.calls[idx];
+                    c.muted = muted;
+                    if let Some(m) = &mut c.media {
+                        m.engine.set_local_mute(muted)
+                    }
+                }
+            }
+            SendDtmf { call_id, digit } => {
+                if let Some(idx) = self.find_id(&call_id) {
+                    let c = &mut self.calls[idx];
+                    if !c.held {
+                        if let Some(m) = &mut c.media {
+                            let _ = m.engine.queue_dtmf(digit);
+                        }
+                    }
+                }
+            }
+            SetHold { call_id, held } => {
+                if let Some(idx) = self.find_id(&call_id) {
+                    let c = &mut self.calls[idx];
+                    if matches!(c.phase, Phase::Talking) && c.invite.is_none() && c.refer.is_none()
+                    {
+                        let dir = if held {
+                            SdpDirection::SendOnly
+                        } else {
+                            SdpDirection::SendRecv
+                        };
+                        c.sdp = sdp_with_direction(&c.sdp, dir, 1);
+                        if held {
+                            if let Some(m) = &mut c.media {
+                                m.engine.set_remote_hold(true);
+                            }
+                        }
+                        return c.invite(None, Some(held), now).map(Some);
+                    }
+                }
+            }
+            BlindTransfer { call_id, target } if valid_target(&target) => {
+                if let Some(idx) = self.find_id(&call_id) {
+                    let c = &mut self.calls[idx];
+                    if matches!(c.phase, Phase::Talking) && c.invite.is_none() && c.refer.is_none()
+                    {
+                        let b = branch()?;
+                        let req = c.dialog.build_refer_blind(
+                            &b,
+                            &format!("sip:{target}@{domain}:{port}"),
+                            &c.dialog.local_contact.clone(),
+                        )?;
+                        c.refer = Some((b, now + Duration::from_secs(30), None));
+                        return Ok(Some(req));
+                    }
+                }
             }
             _ => {}
         }
@@ -508,36 +670,42 @@ impl Driver {
     ) -> Result<()> {
         let (account, _, port, ip, creds) = ctx;
         let wire_id = msg.get("Call-ID").ok_or(Error::Sip)?;
-        let same = self
-            .call
-            .as_ref()
-            .is_some_and(|c| c.dialog.call_id == wire_id);
+        let idx = self.find_wire(wire_id);
         if let Some(reply) = msg.keepalive_reply()? {
             out.push(reply);
-            if let Some(c) = self.call.as_mut().filter(|c| same && c.refer.is_some()) {
+            if let Some(idx) = idx.filter(|&i| self.calls[i].refer.is_some()) {
                 if let Ok(Some(progress)) = parse_refer_notify(&msg) {
                     let code = match progress {
                         TransferProgress::Trying(n)
                         | TransferProgress::Succeeded(n)
                         | TransferProgress::Failed(n) => n,
                     };
+                    let orig_id = self.calls[idx].id.clone();
                     (self.update)(SessionUpdate::TransferProgress {
-                        call_id: c.id.clone(),
+                        call_id: orig_id,
                         code,
                     });
-                    if code >= 200 {
-                        c.refer = None;
-                    }
+                    let consult_id = if code >= 200 {
+                        self.calls[idx].refer.take().and_then(|(_, _, c)| c)
+                    } else {
+                        None
+                    };
                     if (200..300).contains(&code) {
-                        out.push(c.dialog.build_bye(&branch()?)?);
-                        self.end(EndReason::Local);
+                        out.push(self.calls[idx].dialog.build_bye(&branch()?)?);
+                        self.end_at(idx, EndReason::Local);
+                        if let Some(cid) = consult_id {
+                            if let Some(cidx) = self.find_id(&cid) {
+                                out.push(self.calls[cidx].dialog.build_bye(&branch()?)?);
+                                self.end_at(cidx, EndReason::Local);
+                            }
+                        }
                     }
                 }
             }
             return Ok(());
         }
-        if msg.method() == Some("INVITE") && !same {
-            if self.call.is_some() {
+        if msg.method() == Some("INVITE") && idx.is_none() {
+            if self.calls.len() >= MAX_CALLS {
                 out.push(msg.reply(486, "Busy Here")?);
                 return Ok(());
             }
@@ -576,7 +744,7 @@ impl Driver {
                 remote_uri,
                 display,
             });
-            self.call = Some(Call {
+            self.calls.push(Call {
                 id,
                 dialog,
                 phase: Phase::Incoming(msg, tag),
@@ -590,35 +758,42 @@ impl Driver {
             });
             return Ok(());
         }
-        let Some(c) = self.call.as_mut().filter(|_| same) else {
+        let Some(idx) = idx else {
             if matches!(msg.method(), Some("BYE" | "CANCEL")) {
                 out.push(msg.reply(481, "No Dialog")?)
             }
             return Ok(());
         };
-        let id = c.id.clone();
+        let id = self.calls[idx].id.clone();
         let (seq, method) = msg.cseq()?;
         match msg.method() {
             Some("CANCEL") => {
-                if let Phase::Incoming(inv, tag) = &c.phase {
+                if let Phase::Incoming(inv, tag) = &self.calls[idx].phase {
                     out.push(msg.reply(200, "OK")?);
                     out.push(inv.reply_with_tag(487, "Request Terminated", tag)?);
-                    self.end(EndReason::Remote);
+                    let reason = if is_answered_elsewhere(&msg) {
+                        EndReason::AnsweredElsewhere
+                    } else {
+                        EndReason::Remote
+                    };
+                    self.end_at(idx, reason);
                 } else {
                     out.push(msg.reply(481, "No Transaction")?)
                 }
             }
             Some("BYE") => {
                 out.push(msg.reply(200, "OK")?);
-                self.end(EndReason::Remote);
+                self.end_at(idx, EndReason::Remote);
             }
-            Some("ACK") if matches!(c.phase,Phase::AwaitAck(n) if n==seq) => {
+            Some("ACK") if matches!(self.calls[idx].phase, Phase::AwaitAck(n) if n == seq) => {
+                let c = &mut self.calls[idx];
                 c.phase = Phase::Talking;
                 c.deadline = None;
                 let codec = c.media.as_ref().ok_or(Error::Control)?.codec;
                 (self.update)(SessionUpdate::CallConnected { call_id: id, codec });
             }
             Some("INVITE") => {
+                let c = &mut self.calls[idx];
                 if let Phase::Incoming(_, tag) = &c.phase {
                     out.push(
                         msg.reply_with_tag(180, "Ringing", tag)?
@@ -656,14 +831,15 @@ impl Driver {
                 }
             }
             None if method == "REFER"
-                && seq == c.dialog.cseq
-                && c.refer
+                && seq == self.calls[idx].dialog.cseq
+                && self.calls[idx]
+                    .refer
                     .as_ref()
-                    .is_some_and(|(b, _)| msg.matches_via_branch(b)) =>
+                    .is_some_and(|(b, _, _)| msg.matches_via_branch(b)) =>
             {
                 let code = msg.status().ok_or(Error::Sip)?;
                 if code >= 300 {
-                    c.refer = None;
+                    self.calls[idx].refer = None;
                 }
                 // A 2xx accepts the subscription. Only the NOTIFY sipfrag is final.
                 (self.update)(SessionUpdate::TransferProgress {
@@ -675,11 +851,11 @@ impl Driver {
                     },
                 });
             }
-            None if method == "INVITE" && seq == c.dialog.cseq => {
+            None if method == "INVITE" && seq == self.calls[idx].dialog.cseq => {
                 let code = msg.status().ok_or(Error::Sip)?;
-                let Some(tx) = c.invite.as_ref() else {
+                let Some(tx) = self.calls[idx].invite.as_ref() else {
                     if (200..300).contains(&code) {
-                        out.push(c.dialog.build_ack(seq, &branch()?)?)
+                        out.push(self.calls[idx].dialog.build_ack(seq, &branch()?)?)
                     }
                     return Ok(());
                 };
@@ -692,24 +868,25 @@ impl Driver {
                     }
                     return Ok(());
                 }
-                let tx = c.invite.take().ok_or(Error::Sip)?;
-                let mut ack = c.dialog.clone();
+                let tx = self.calls[idx].invite.take().ok_or(Error::Sip)?;
+                let mut ack = self.calls[idx].dialog.clone();
                 ack.remote_aor_with_tag = msg.get("To").ok_or(Error::Sip)?.to_owned();
                 if code >= 300 {
                     out.push(ack.build_ack(seq, &tx.branch)?);
                     if matches!(code, 401 | 407)
                         && !tx.challenge
-                        && !matches!(c.phase, Phase::Cancelling)
+                        && !matches!(self.calls[idx].phase, Phase::Cancelling)
                     {
                         let auth = creds.authorization(
                             &msg,
                             "INVITE",
-                            &c.dialog.remote_target,
+                            &self.calls[idx].dialog.remote_target,
                             &rand_hex()?,
                             1,
                         )?;
-                        out.push(c.invite(Some(auth), tx.hold, now)?);
+                        out.push(self.calls[idx].invite(Some(auth), tx.hold, now)?);
                     } else if tx.hold.is_some() {
+                        let c = &mut self.calls[idx];
                         if let Some(m) = &mut c.media {
                             m.engine.set_remote_hold(c.held);
                         }
@@ -718,22 +895,23 @@ impl Driver {
                             held: c.held,
                         });
                     } else {
-                        self.end(EndReason::Rejected(code));
+                        self.end_at(idx, EndReason::Rejected(code));
                     }
                     return Ok(());
                 }
                 if let Some(uri) = parse_contact_uri(&msg) {
                     ack.remote_target = uri;
                 }
-                c.dialog = ack;
-                out.push(c.dialog.build_ack(seq, &branch()?)?);
-                if matches!(c.phase, Phase::Cancelling) {
-                    out.push(c.dialog.build_bye(&branch()?)?);
-                    self.end(EndReason::Local);
+                self.calls[idx].dialog = ack;
+                out.push(self.calls[idx].dialog.build_ack(seq, &branch()?)?);
+                if matches!(self.calls[idx].phase, Phase::Cancelling) {
+                    out.push(self.calls[idx].dialog.build_bye(&branch()?)?);
+                    self.end_at(idx, EndReason::Local);
                     return Ok(());
                 }
                 let answer = std::str::from_utf8(msg.body()).map_err(|_| Error::Sip)?;
                 if let Some(held) = tx.hold {
+                    let c = &mut self.calls[idx];
                     c.held = held;
                     if let Some(m) = &mut c.media {
                         m.engine.set_remote_hold(held);
@@ -750,11 +928,12 @@ impl Driver {
                         .map_err(|_| Error::Sip)
                         .and_then(|n| Media::new(n, answer, self.live_audio, &self.route, now));
                     let Ok(mut media) = prepared else {
-                        out.push(c.dialog.build_bye(&branch()?)?);
-                        self.end(EndReason::Rejected(488));
+                        out.push(self.calls[idx].dialog.build_bye(&branch()?)?);
+                        self.end_at(idx, EndReason::Rejected(488));
                         return Ok(());
                     };
                     let codec = media.codec;
+                    let c = &mut self.calls[idx];
                     media.engine.set_local_mute(c.muted);
                     c.media = Some(media);
                     c.phase = Phase::Talking;
@@ -765,55 +944,72 @@ impl Driver {
         }
         Ok(())
     }
-    fn tick(&mut self, now: Duration) -> Result<Option<TickOut>> {
-        let Some(c) = self.call.as_mut() else {
-            return Ok(None);
-        };
-        if c.deadline.is_some_and(|t| t <= now)
-            || c.invite.as_ref().is_some_and(|t| t.deadline <= now)
-        {
-            let response = match &c.phase {
-                Phase::Incoming(inv, tag) => Some(inv.reply_with_tag(480, "No Answer", tag)?),
-                Phase::Dialing => Some(c.cancel()?),
-                Phase::Talking | Phase::AwaitAck(_) => Some(c.dialog.build_bye(&branch()?)?),
-                _ => None,
-            };
-            self.end(EndReason::Timeout);
-            return Ok(response.map(TickOut::Sip));
+    fn tick(&mut self, now: Duration) -> Result<Vec<TickOut>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.calls.len() {
+            let expired = self.calls[i].deadline.is_some_and(|t| t <= now)
+                || self.calls[i]
+                    .invite
+                    .as_ref()
+                    .is_some_and(|t| t.deadline <= now);
+            if expired {
+                let response = match &self.calls[i].phase {
+                    Phase::Incoming(inv, tag) => Some(inv.reply_with_tag(480, "No Answer", tag)?),
+                    Phase::Dialing => Some(self.calls[i].cancel()?),
+                    Phase::Talking | Phase::AwaitAck(_) => {
+                        Some(self.calls[i].dialog.build_bye(&branch()?)?)
+                    }
+                    _ => None,
+                };
+                self.end_at(i, EndReason::Timeout);
+                if let Some(msg) = response {
+                    out.push(TickOut::Sip(msg));
+                }
+                continue;
+            }
+            if self.calls[i]
+                .refer
+                .as_ref()
+                .is_some_and(|(_, until, _)| *until <= now)
+            {
+                self.calls[i].refer = None;
+                (self.update)(SessionUpdate::TransferProgress {
+                    call_id: self.calls[i].id.clone(),
+                    code: 408,
+                });
+            }
+            let c = &mut self.calls[i];
+            if let Some(m) = c
+                .media
+                .as_mut()
+                .filter(|m| now >= m.next && matches!(c.phase, Phase::Talking))
+            {
+                m.next = m.next.saturating_add(Duration::from_millis(20));
+                if m.next <= now {
+                    m.next = now + Duration::from_millis(20);
+                }
+                let ms = now.as_millis() as u64;
+                let rtp = m.engine.tick_tx(ms).map_err(|_| Error::Control)?;
+                m.engine.tick_rx(ms).map_err(|_| Error::Control)?;
+                let status = m.engine.snapshot(ms).rx.status;
+                if m.last.as_ref() != Some(&status) {
+                    m.last = Some(m.engine.snapshot(ms).rx.status);
+                    (self.update)(SessionUpdate::CallMedia {
+                        call_id: c.id.clone(),
+                        status,
+                    });
+                }
+                if !c.held {
+                    out.push(TickOut::Media(
+                        wrap_tunnel_rtp0(m.peer, rtp.strip_prefix(b"RTP0").ok_or(Error::Control)?)
+                            .map_err(|_| Error::Control)?,
+                    ));
+                }
+            }
+            i += 1;
         }
-        if c.refer.as_ref().is_some_and(|(_, until)| *until <= now) {
-            c.refer = None;
-            (self.update)(SessionUpdate::TransferProgress {
-                call_id: c.id.clone(),
-                code: 408,
-            });
-        }
-        let Some(m) = c
-            .media
-            .as_mut()
-            .filter(|m| now >= m.next && matches!(c.phase, Phase::Talking))
-        else {
-            return Ok(None);
-        };
-        m.next = m.next.saturating_add(Duration::from_millis(20));
-        if m.next <= now {
-            m.next = now + Duration::from_millis(20);
-        }
-        let ms = now.as_millis() as u64;
-        let rtp = m.engine.tick_tx(ms).map_err(|_| Error::Control)?;
-        m.engine.tick_rx(ms).map_err(|_| Error::Control)?;
-        let status = m.engine.snapshot(ms).rx.status;
-        if m.last.as_ref() != Some(&status) {
-            m.last = Some(m.engine.snapshot(ms).rx.status);
-            (self.update)(SessionUpdate::CallMedia {
-                call_id: c.id.clone(),
-                status,
-            });
-        }
-        Ok(Some(TickOut::Media(
-            wrap_tunnel_rtp0(m.peer, rtp.strip_prefix(b"RTP0").ok_or(Error::Control)?)
-                .map_err(|_| Error::Control)?,
-        )))
+        Ok(out)
     }
 
     pub(super) fn online<F: FnMut(Event), C: Control, U: Datagram>(
@@ -828,18 +1024,31 @@ impl Driver {
         (self.update)(SessionUpdate::Registered);
         let mut out = Vec::new();
         let mut renewal = None;
+        let mut last_wall = SystemTime::now();
+        let mut last_wall_check = t.start.elapsed();
         loop {
             let now = t.start.elapsed();
+            if now.saturating_sub(last_wall_check) >= Duration::from_secs(1) {
+                let wall_now = SystemTime::now();
+                let mono_delta = now.saturating_sub(last_wall_check);
+                if let Ok(wall_delta) = wall_now.duration_since(last_wall) {
+                    if wall_delta > mono_delta + Duration::from_secs(15) {
+                        return Err(Error::Timeout);
+                    }
+                }
+                last_wall = wall_now;
+                last_wall_check = now;
+            }
             let ms = now.as_millis() as u64;
             t.poll_udp(buf);
             if let Some(f) = t.session.keepalive(now) {
                 t.write(f)?
             }
             if self.stop.load(Ordering::Acquire) {
-                if let Some(m) = self.hangup(now)? {
+                for m in self.hangup_all(now)? {
                     t.write_sip(m)?
                 }
-                self.end(EndReason::Local);
+                self.end_all(EndReason::Local);
                 return Ok(());
             }
             for _ in 0..16 {
@@ -848,7 +1057,7 @@ impl Driver {
                     t.write_sip(msg)?
                 }
             }
-            if let Some(item) = self.tick(now)? {
+            for item in self.tick(now)? {
                 match item {
                     TickOut::Sip(m) => t.write_sip(m)?,
                     TickOut::Media(frame) => t.write(frame)?,
@@ -865,14 +1074,25 @@ impl Driver {
                 t.session.note_activity(now);
                 match frame.tag() {
                     Tag::Rtp0 => {
-                        if let (Ok((_, rtp)), Some(m)) = (
-                            unwrap_tunnel_rtp0(frame.payload()),
-                            self.call.as_mut().and_then(|c| c.media.as_mut()),
-                        ) {
-                            if rtp.len() <= buf.len() - 4 {
-                                buf[..4].copy_from_slice(b"RTP0");
-                                buf[4..4 + rtp.len()].copy_from_slice(rtp);
-                                let _ = m.engine.on_rx_datagram(&buf[..4 + rtp.len()], ms);
+                        if let Ok((src_addr, rtp)) = unwrap_tunnel_rtp0(frame.payload()) {
+                            let target_idx = self
+                                .calls
+                                .iter()
+                                .position(|c| c.media.as_ref().is_some_and(|m| m.peer == src_addr))
+                                .or_else(|| {
+                                    self.calls.iter().position(|c| {
+                                        matches!(c.phase, Phase::Talking)
+                                            && !c.held
+                                            && c.media.is_some()
+                                    })
+                                })
+                                .or_else(|| self.calls.iter().position(|c| c.media.is_some()));
+                            if let Some(m) = target_idx.and_then(|i| self.calls[i].media.as_mut()) {
+                                if rtp.len() <= buf.len() - 4 {
+                                    buf[..4].copy_from_slice(b"RTP0");
+                                    buf[4..4 + rtp.len()].copy_from_slice(rtp);
+                                    let _ = m.engine.on_rx_datagram(&buf[..4 + rtp.len()], ms);
+                                }
                             }
                         }
                     }

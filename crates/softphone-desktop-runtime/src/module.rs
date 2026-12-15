@@ -88,6 +88,10 @@ struct Control {
     effects: mpsc::Receiver<core_call::Effect>,
     live: Option<Link>,
     presence: Option<PresenceLink>,
+    reconnecting: bool,
+    reconnect_attempts: u32,
+    reconnect_wake: Option<mpsc::Sender<()>>,
+    certificate_invalid: bool,
 }
 impl Control {
     fn persist(&self) -> Result<()> {
@@ -101,7 +105,7 @@ impl Control {
 }
 pub struct SoftphoneDesktopRuntime {
     control: Arc<Mutex<Control>>,
-    config: Option<LiveTransportConfig>,
+    config: Option<Arc<LiveTransportConfig>>,
     services: Arc<dyn NativeServices>,
     testing: Arc<AtomicBool>,
     dir: PathBuf,
@@ -175,8 +179,12 @@ impl SoftphoneDesktopRuntime {
                 effects,
                 live: None,
                 presence: None,
+                reconnecting: false,
+                reconnect_attempts: 0,
+                reconnect_wake: None,
+                certificate_invalid: false,
             })),
-            config,
+            config: config.map(Arc::new),
             services,
             testing: Arc::default(),
             dir,
@@ -240,6 +248,28 @@ impl SoftphoneDesktopRuntime {
         let generation = self.lock()?.host.generation();
         let staged = parse_with_tunnel_default(&bytes, std::num::NonZeroU16::new(5090))
             .map_err(|_| Source)?;
+        self.stage(generation, staged)
+    }
+    pub fn import_provisioning_url(&self, raw_url: &str) -> Result<String> {
+        let generation = self.lock()?.host.generation();
+        let (url_host, bytes) =
+            net_runtime::myphone::fetch_provisioning_config(raw_url).map_err(|_| Source)?;
+        let staged = parse_with_tunnel_default(&bytes, std::num::NonZeroU16::new(5090))
+            .map_err(|_| Source)?;
+        let host_matches = staged.preview().pbx_host.eq_ignore_ascii_case(&url_host)
+            || staged
+                .settings()
+                .local_addr
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&url_host))
+            || staged
+                .settings()
+                .myphone_server
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&url_host));
+        if !host_matches {
+            return Err(Source);
+        }
         self.stage(generation, staged)
     }
     pub fn import_qr_handle(&self, qr: &str) -> Result<String> {
@@ -320,8 +350,21 @@ impl SoftphoneDesktopRuntime {
                 ..
             }
         );
+        let wake_snapshot = matches!(&command, UiCommand::GetSnapshot {});
         let generation = c.host.generation();
         let response = c.host.dispatch(command)?;
+        if wake_snapshot
+            && c.live.is_none()
+            && !c.certificate_invalid
+            && !c.stopped
+            && c.host.snapshot().account.is_some()
+        {
+            if let Some(tx) = &c.reconnect_wake {
+                let _ = tx.send(());
+            } else if let Some(cfg) = self.config.clone() {
+                live::schedule_reconnect(self.control.clone(), cfg, generation, &mut c);
+            }
+        }
         if sync_history_cmd {
             if let Some(p) = &c.presence {
                 p.sync_history();
@@ -344,6 +387,10 @@ impl SoftphoneDesktopRuntime {
         if generation != c.host.generation() {
             c.report = None;
             c.devices.select_route(Route::Default);
+            c.reconnecting = false;
+            c.reconnect_attempts = 0;
+            c.reconnect_wake = None;
+            c.certificate_invalid = false;
             if let Some(p) = c.presence.take() {
                 p.shutdown();
             }
@@ -477,6 +524,8 @@ impl SoftphoneDesktopRuntime {
         }
         c.host.finish_calls();
         c.forward()?;
+        c.reconnecting = false;
+        c.reconnect_wake = None;
         if let Some(p) = c.presence.take() {
             p.shutdown();
         }

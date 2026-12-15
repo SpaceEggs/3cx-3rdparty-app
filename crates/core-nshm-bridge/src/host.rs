@@ -214,22 +214,32 @@ impl SoftphoneEngine {
         &mut self,
         avatar: Option<String>,
         peer_avatars: std::collections::BTreeMap<String, String>,
+        peer_names: std::collections::BTreeMap<String, String>,
     ) -> Outcome<()> {
         self.active()?;
-        let (avatar, peer_avatars) = if self.health.tunnel == core_model::TunnelState::Disconnected
+        let (avatar, peer_avatars, peer_names) =
+            if self.health.tunnel == core_model::TunnelState::Disconnected {
+                (
+                    None,
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                )
+            } else {
+                (avatar, peer_avatars, peer_names)
+            };
+        if self.avatar != avatar
+            || self.peer_avatars != peer_avatars
+            || self.peer_names != peer_names
         {
-            (None, std::collections::BTreeMap::new())
-        } else {
-            (avatar, peer_avatars)
-        };
-        if self.avatar != avatar || self.peer_avatars != peer_avatars {
             self.avatar = avatar.clone();
             self.peer_avatars = peer_avatars.clone();
+            self.peer_names = peer_names.clone();
             self.emit(
                 None,
                 EngineEvent::AvatarsChanged {
                     avatar,
                     peer_avatars,
+                    peer_names,
                 },
             );
         }

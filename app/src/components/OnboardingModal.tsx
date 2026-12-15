@@ -79,19 +79,21 @@ export function OnboardingModal() {
         when={state()?.preview}
         else={
           <View style={{ gap: 12 }}>
-            <Label small>配置仅由本机处理。相机不可用时可选择文件。</Label>
+            <Label small>配置仅由本机处理，不会经由浏览器或剪贴板外传。</Label>
             <Button label="选择配置文件" tone="primary" disabled={busy()} action={() => pick("file")} />
-            <Button label="扫描二维码" disabled={busy()} action={() => pick("camera")} />
             <If
               when={phone}
               else={
                 <View style={{ gap: 12 }}>
                   <Button label="从图片识别二维码" disabled={busy()} action={() => pick("image")} />
-                  <Button label="接收拖入的配置" disabled={busy()} action={() => pick("drop")} />
+                  <Button label="粘贴配置链接" disabled={busy()} action={() => pick("link")} />
                 </View>
               }
             >
-              <Button label="从系统分享导入" disabled={busy()} action={() => pick("share")} />
+              <View style={{ gap: 12 }}>
+                <Button label="扫描二维码" disabled={busy()} action={() => pick("camera")} />
+                <Button label="从系统分享导入" disabled={busy()} action={() => pick("share")} />
+              </View>
             </If>
             <Button label="打开系统设置" action={() => attempt(() => host().openSettings())} />
           </View>

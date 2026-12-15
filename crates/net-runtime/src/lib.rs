@@ -570,9 +570,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                             }
                         }
                         SessionAction::Live(driver) => {
-                            if let Err(e) = driver.online(self, sip, ctx, &mut buf, &mut queue) {
-                                failure = Some(e);
-                            }
+                            driver.online(self, sip, ctx, &mut buf, &mut queue)?;
                         }
                         SessionAction::None => {}
                     }

@@ -28,7 +28,7 @@ export function reduceEvent(s: UiSnapshot, { revision, payload: e }: UiEvent): U
       const sameAccount = !!e.account && e.account.account_id === s.account?.account_id;
       return sameAccount
         ? { ...next, account: e.account }
-        : { ...next, account: e.account, profile_labels: {}, avatar: null, peer_avatars: {} };
+        : { ...next, account: e.account, profile_labels: {}, avatar: null, peer_avatars: {}, peer_names: {} };
     }
     case "previewChanged":
       return { ...next, preview: e.preview };
@@ -50,6 +50,7 @@ export function reduceEvent(s: UiSnapshot, { revision, payload: e }: UiEvent): U
         ...next,
         avatar: e.avatar ?? null,
         peer_avatars: e.peer_avatars ?? {},
+        peer_names: e.peer_names ?? {},
       };
     case "transferChanged":
       return {

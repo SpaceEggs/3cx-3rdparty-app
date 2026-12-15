@@ -310,9 +310,10 @@ impl<
         generation: u64,
         avatar: Option<String>,
         peer_avatars: std::collections::BTreeMap<String, String>,
+        peer_names: std::collections::BTreeMap<String, String>,
     ) -> Result<()> {
         self.current(generation)?;
-        Ok(self.lock().sync_avatars(avatar, peer_avatars)?)
+        Ok(self.lock().sync_avatars(avatar, peer_avatars, peer_names)?)
     }
     pub fn action_failed(
         &self,

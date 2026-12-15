@@ -122,6 +122,7 @@ pub struct SoftphoneEngine {
     profile_labels: ProfileLabels,
     avatar: Option<String>,
     peer_avatars: std::collections::BTreeMap<String, String>,
+    peer_names: std::collections::BTreeMap<String, String>,
     calls: CallManager,
     live: HashMap<CallId, CallHistoryItem>,
     transfers: HashMap<CallId, (TransferState, Option<CallId>)>,
@@ -156,6 +157,7 @@ impl SoftphoneEngine {
             profile_labels: ProfileLabels::default(),
             avatar: None,
             peer_avatars: std::collections::BTreeMap::new(),
+            peer_names: std::collections::BTreeMap::new(),
             calls: CallManager::default(),
             live: HashMap::new(),
             transfers: HashMap::new(),
@@ -246,6 +248,7 @@ impl SoftphoneEngine {
             profile_labels: self.profile_labels.clone(),
             avatar: self.avatar.clone(),
             peer_avatars: self.peer_avatars.clone(),
+            peer_names: self.peer_names.clone(),
             health: self.health.clone(),
             status: self.status(),
             calls: self
@@ -308,6 +311,7 @@ impl SoftphoneEngine {
         self.profile_labels = ProfileLabels::default();
         self.avatar = None;
         self.peer_avatars.clear();
+        self.peer_names.clear();
         self.health = offline();
         self.emit(
             Some(req),

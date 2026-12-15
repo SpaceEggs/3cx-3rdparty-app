@@ -164,6 +164,8 @@ pub struct UiSnapshot {
     pub avatar: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_avatars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_names: BTreeMap<String, String>,
     pub health: ConnectionHealth,
     pub status: PrimaryStatus,
     pub calls: Vec<LiveCall>,
@@ -246,6 +248,8 @@ pub enum EngineEvent {
         avatar: Option<String>,
         #[serde(default)]
         peer_avatars: BTreeMap<String, String>,
+        #[serde(default)]
+        peer_names: BTreeMap<String, String>,
     },
     ActionFailed {
         error: EngineError,

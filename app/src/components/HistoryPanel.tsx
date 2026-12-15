@@ -48,8 +48,12 @@ export function HistoryPanel() {
       >
         <Each of={history()}>
           {(item) => {
-            const h = () => historyRow(item()),
-              active = () => detail() === item();
+            const h = () => historyRow(item(), undefined, state()?.peer_names),
+              active = () => detail() === item(),
+              displayName = () =>
+                item().peer_name?.trim() ||
+                (!item().anonymous ? state()?.peer_names?.[item().peer_number]?.trim() : "") ||
+                "";
             return (
               <View
                 role="button"
@@ -76,7 +80,7 @@ export function HistoryPanel() {
                 <Avatar
                   uri={item().anonymous ? null : state()?.peer_avatars?.[item().peer_number]}
                   fallback={
-                    item().peer_name?.trim().slice(0, 1) ||
+                    displayName().slice(0, 1) ||
                     (item().direction === "Incoming" ? "↙" : "↗")
                   }
                   size={38}

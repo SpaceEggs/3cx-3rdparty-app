@@ -653,8 +653,20 @@ impl MyPhoneClient {
         let Ok(Some(params)) = decode_system_parameters(raw) else {
             return false;
         };
-        self.params = params;
-        true
+        let mut changed = false;
+        if let Some(name) = params.custom1_name {
+            if self.params.custom1_name.as_deref() != Some(name.as_str()) {
+                self.params.custom1_name = Some(name);
+                changed = true;
+            }
+        }
+        if let Some(name) = params.custom2_name {
+            if self.params.custom2_name.as_deref() != Some(name.as_str()) {
+                self.params.custom2_name = Some(name);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn profile_labels(&self) -> ProfileLabels {
@@ -1319,6 +1331,13 @@ fn custom_slots<'a>(
     slots
 }
 
+fn is_generic_custom_name(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "custom 1" | "custom1" | "custom 2" | "custom2"
+    )
+}
+
 fn custom_label(entry: Option<&ProfileEntry>, system: Option<&str>) -> Option<String> {
     [
         entry.and_then(|e| e.custom_name.as_deref()),
@@ -1330,7 +1349,7 @@ fn custom_label(entry: Option<&ProfileEntry>, system: Option<&str>) -> Option<St
     .into_iter()
     .flatten()
     .map(str::trim)
-    .find(|s| !s.is_empty())
+    .find(|s| !s.is_empty() && !is_generic_custom_name(s))
     .map(str::to_owned)
 }
 
@@ -1496,12 +1515,29 @@ mod tests {
         entries[1].name = "CUSTOM 2".into();
         assert_eq!(ids(&entries, &params), [Some(0), Some(1)]);
         assert_eq!(ids(&entries[1..], &params), [None, Some(1)]);
+
+        // Placeholder "Custom 2" in per-extension CustomName must not shadow real PBX name,
+        // and falls back to None (UI localized default) when PBX also has no custom label.
+        let placeholder = ProfileEntry {
+            id: 14,
+            name: "Custom 2".into(),
+            custom_name: Some("Custom 2".into()),
+        };
+        assert_eq!(
+            custom_label(Some(&placeholder), Some("Bussiness Trip")).as_deref(),
+            Some("Bussiness Trip")
+        );
+        assert_eq!(custom_label(Some(&placeholder), Some("Custom 2")), None);
     }
 
-    fn system_message(first: &str) -> Vec<u8> {
+    fn system_message(first: Option<&str>, second: Option<&str>) -> Vec<u8> {
         let mut body = Vec::new();
-        push_bytes(&mut body, 3, first.as_bytes());
-        push_bytes(&mut body, 4, b"Bussiness Trip");
+        if let Some(v) = first {
+            push_bytes(&mut body, 3, v.as_bytes());
+        }
+        if let Some(v) = second {
+            push_bytes(&mut body, 4, v.as_bytes());
+        }
         let mut msg = Vec::new();
         push_tag(&mut msg, 1, 0);
         push_varint(&mut msg, 210);
@@ -1640,7 +1676,7 @@ mod tests {
                 let mut ack = encode_ack(true, "Request has been processed successfully");
                 if step == 0 {
                     assert_eq!(body, &[8, 122, 0xd2, 7, 0]);
-                    let params = system_message("Lunch 22");
+                    let params = system_message(Some("Lunch 22"), Some("Bussiness Trip"));
                     match delivery {
                         "http" => ack = params,
                         "ws" => ws_push_tx.send(encode_server_ws_frame(2, &params)).unwrap(),
@@ -1698,8 +1734,13 @@ mod tests {
                     }
                     assert_eq!(active_profile, 16 - step);
                     if step == 6 {
+                        // Partial 210 SystemParameters delta: only Custom1Name changed;
+                        // Custom2Name is omitted and must remain preserved from initial sync.
                         ws_push_tx
-                            .send(encode_server_ws_frame(2, &system_message("New name")))
+                            .send(encode_server_ws_frame(
+                                2,
+                                &system_message(Some("Lunch 23"), None),
+                            ))
                             .unwrap();
                         for id in [14, 11] {
                             let mut delta = Vec::new();
@@ -1763,8 +1804,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(profile, expected);
-            assert_eq!(labels.custom1.as_deref(), Some("New name"));
-            assert_eq!(labels.custom2.as_deref(), Some("Bussiness Trip"));
+            assert_eq!(labels.custom1.as_deref(), Some("Lunch 23"));
+            if delivery == "omitted" {
+                assert_eq!(labels.custom2, None);
+            } else {
+                assert_eq!(labels.custom2.as_deref(), Some("Bussiness Trip"));
+            }
         }
         client.close();
         assert_eq!(handle.join().unwrap(), 10);

@@ -207,3 +207,74 @@ test("poll applies contiguous incoming and caller_identity events in the same tu
   await new Promise((r) => setTimeout(r, 10));
   expect(seen).toEqual(["Lin Tony|805"]);
 });
+
+test("workspace data events update snapshot and account switch clears them", async () => {
+  const { client, states } = setup();
+  await client.getSnapshot();
+  await client.receive(
+    event(2, {
+      type: "accountsChanged",
+      accounts: [
+        {
+          account_id: "a",
+          preview: snapshot(1).account?.preview ?? {
+            pbx_host: "example.test",
+            extension: "001",
+            account_name: null,
+            requires_identity_confirmation: false,
+          },
+          active: true,
+        },
+        {
+          account_id: "b",
+          preview: {
+            pbx_host: "example.test",
+            extension: "002",
+            account_name: null,
+            requires_identity_confirmation: false,
+          },
+          active: false,
+        },
+      ],
+    }),
+  );
+  expect(states.at(-1)?.accounts?.length).toBe(2);
+  await client.receive(
+    event(3, {
+      type: "contactsChanged",
+      contacts: [{ id: "team:101", external: false, display_name: "Alice", extension: "101", number: null, group_ids: ["g1"], avatar: null }],
+      groups: [{ id: "g1", name: "销售" }],
+    }),
+  );
+  expect(states.at(-1)?.contacts?.length).toBe(1);
+  await client.receive(
+    event(4, {
+      type: "voicemailsChanged",
+      items: [{ id: "v1", from_name: "Alice", from_number: "101", received_at_utc: 10, duration_sec: 3, unread: true, transcript: null }],
+    }),
+  );
+  expect(states.at(-1)?.voicemails?.[0].unread).toBe(true);
+  await client.receive(
+    event(5, { type: "recordingsChanged", items: [], permitted: true }),
+  );
+  expect(states.at(-1)?.recordings_permitted).toBe(true);
+  await client.receive(
+    event(6, {
+      type: "qualityReportsChanged",
+      reports: { c: { call_key: "c", grade: "Good", mos: 4.2 } },
+    }),
+  );
+  expect(states.at(-1)?.quality_reports?.c.mos).toBe(4.2);
+  const acct = states.at(-1)?.account;
+  await client.receive(
+    event(7, {
+      type: "accountChanged",
+      account: acct ? { ...acct, account_id: "b" } : null,
+    }),
+  );
+  expect(states.at(-1)?.contacts).toEqual([]);
+  expect(states.at(-1)?.voicemails).toEqual([]);
+  expect(states.at(-1)?.recordings).toEqual([]);
+  expect(states.at(-1)?.recordings_permitted).toBe(false);
+  expect(states.at(-1)?.quality_reports).toEqual({});
+});

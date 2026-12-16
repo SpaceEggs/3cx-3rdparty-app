@@ -28,8 +28,31 @@ export function reduceEvent(s: UiSnapshot, { revision, payload: e }: UiEvent): U
       const sameAccount = !!e.account && e.account.account_id === s.account?.account_id;
       return sameAccount
         ? { ...next, account: e.account }
-        : { ...next, account: e.account, profile_labels: {}, avatar: null, peer_avatars: {}, peer_names: {} };
+        : {
+            ...next,
+            account: e.account,
+            profile_labels: {},
+            avatar: null,
+            peer_avatars: {},
+            peer_names: {},
+            contacts: [],
+            contact_groups: [],
+            voicemails: [],
+            recordings: [],
+            recordings_permitted: false,
+            quality_reports: {},
+          };
     }
+    case "accountsChanged":
+      return { ...next, accounts: e.accounts };
+    case "contactsChanged":
+      return { ...next, contacts: e.contacts, contact_groups: e.groups };
+    case "voicemailsChanged":
+      return { ...next, voicemails: e.items };
+    case "recordingsChanged":
+      return { ...next, recordings: e.items, recordings_permitted: e.permitted };
+    case "qualityReportsChanged":
+      return { ...next, quality_reports: e.reports };
     case "previewChanged":
       return { ...next, preview: e.preview };
     case "reachabilityChanged":

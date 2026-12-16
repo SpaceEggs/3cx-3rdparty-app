@@ -717,14 +717,8 @@ fn run_presence_worker(
                         }
                     }
                     if upd.avatars_changed {
-                        let (avatar, peers) = client.resolve_avatars();
-                        let names = client.peer_names();
-                        if let Some(control) = weak.upgrade() {
-                            if let Ok(c) = control.lock() {
-                                if !c.stopped && c.host.generation() == generation {
-                                    let _ = c.host.sync_avatars(generation, avatar, peers, names);
-                                }
-                            }
+                        if let Some((ref acct_id, _)) = account_meta {
+                            sync_directory(&mut client, acct_id, &weak, generation);
                         }
                     }
                     if upd.history_hint {
@@ -764,16 +758,8 @@ fn run_presence_worker(
                     if let Some((ref acct_id, ref ext)) = account_meta {
                         last_history_sync = Some(std::time::Instant::now());
                         sync_history_and_avatars(&mut client, acct_id, ext, &weak, generation);
-                    } else {
-                        let (avatar, peers) = client.resolve_avatars();
-                        let names = client.peer_names();
-                        if let Some(control) = weak.upgrade() {
-                            if let Ok(c) = control.lock() {
-                                if !c.stopped && c.host.generation() == generation {
-                                    let _ = c.host.sync_avatars(generation, avatar, peers, names);
-                                }
-                            }
-                        }
+                    } else if let Some((ref acct_id, _)) = account_meta {
+                        sync_directory(&mut client, acct_id, &weak, generation);
                     }
                 }
                 Err(MyPhoneError::Auth) => {
@@ -843,12 +829,25 @@ fn sync_history_and_avatars(
             }
         }
     }
+    sync_directory(client, account_id, weak, generation);
+}
+
+fn sync_directory(
+    client: &mut MyPhoneClient,
+    account_id: &AccountId,
+    weak: &std::sync::Weak<Mutex<Control>>,
+    generation: u64,
+) {
     let (avatar, peers) = client.resolve_avatars();
     let names = client.peer_names();
+    let (groups, contacts) = client.directory();
     if let Some(control) = weak.upgrade() {
         if let Ok(c) = control.lock() {
             if !c.stopped && c.host.generation() == generation {
                 let _ = c.host.sync_avatars(generation, avatar, peers, names);
+                let _ = c
+                    .host
+                    .sync_contacts(generation, account_id, groups, contacts);
             }
         }
     }

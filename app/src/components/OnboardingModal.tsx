@@ -10,6 +10,7 @@ import {
   tab,
   modal,
   refresh,
+  addAccount,
   type Host,
 } from "../state/store";
 import { Button, Label, Sheet, dismiss } from "./Common";
@@ -23,7 +24,10 @@ export function Welcome() {
         tone="primary"
         label={state()?.preview ? "查看分机预览" : "添加分机"}
         disabled={!state()}
-        action={() => modal.set("导入")}
+        action={() => {
+          addAccount.set(false);
+          modal.set("导入");
+        }}
       />
       <If when={!state()}>
         <Button label="重试连接" action={refresh} />
@@ -46,6 +50,7 @@ export function OnboardingModal() {
   async function cancel() {
     const preview = state()?.preview;
     if (preview) await send({ type: "cancelPreview", preview_id: preview.preview_id });
+    addAccount.set(false);
     dismiss();
   }
   async function commit() {
@@ -58,19 +63,27 @@ export function OnboardingModal() {
     )
       return;
     busy.set(true);
+    const adding = addAccount();
     const result = await send({
       type: "commitImport",
       preview_id: preview.preview_id,
       options: {
         confirm_extension_identity: confirmed() === preview.preview_id,
-        replace: state()?.account?.account_id ?? null,
+        replace: adding ? null : (state()?.account?.account_id ?? null),
+        add_account: adding,
       },
     });
     busy.set(false);
     if (result?.type === "accountState") {
       dismiss();
-      tab.set("设置");
-      notice.set("请测试麦克风和拨号，再锁屏并从另一分机试呼。");
+      addAccount.set(false);
+      if (adding) {
+        tab.set("按键");
+        notice.set("账号已添加并切换。");
+      } else {
+        tab.set("设置");
+        notice.set("请测试麦克风和拨号，再锁屏并从另一分机试呼。");
+      }
     } else await refresh();
   }
   return (

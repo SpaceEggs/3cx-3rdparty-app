@@ -1,4 +1,4 @@
-//! Active account metadata lives in a separate vault item, never in the app
+//! Account metadata lives in a separate vault item, never in the app
 //! directory. The credential writer is the sole commit point for switches.
 use crate::{account_name, DesktopStorage, EncryptedHistoryStore, SystemVaultKeyRing};
 use core_history::{AccountSnapshot, HistoryStore};
@@ -10,6 +10,12 @@ use host_desktop::{
 use std::path::Path;
 use zeroize::Zeroizing;
 use HostError::Storage;
+
+pub struct HydratedDesktop {
+    pub accounts: Vec<(AccountState, Option<String>)>,
+    pub active: Option<AccountId>,
+    pub history: HistoryStore,
+}
 
 pub struct PersistentDesktop<V> {
     data: DesktopStorage<NativeVault<V>, SystemVaultKeyRing<V>>,
@@ -35,18 +41,78 @@ impl<V: SystemVault + Clone> PersistentDesktop<V> {
             index: format!("softphone/active/v1/{namespace}"),
         })
     }
-    pub fn hydrate(&self) -> Result<Option<(AccountState, Option<String>, HistoryStore)>> {
+    fn index_record(
+        accounts: &[(AccountState, Option<String>)],
+        active: Option<&AccountId>,
+    ) -> Result<Option<Credential>> {
+        if accounts.is_empty() {
+            return Ok(None);
+        }
+        let active = active
+            .cloned()
+            .or_else(|| accounts.first().map(|(state, _)| state.account_id.clone()));
+        let mut bytes = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *bytes, &(accounts.to_vec(), active)).map_err(|_| Storage)?;
+        Ok(Some(Credential::from_bytes(bytes)))
+    }
+    pub fn hydrate_all(&self) -> Result<Option<HydratedDesktop>> {
         let Some(record) = self.system.load(self.backend, &self.index)? else {
             return Ok(None);
         };
-        let (state, guid): (AccountState, Option<String>) =
-            serde_json::from_slice(record.bytes()).map_err(|_| Storage)?;
-        account_name(&state.account_id).map_err(|_| Storage)?;
+        type IndexPayload = (Vec<(AccountState, Option<String>)>, Option<AccountId>);
+        let (accounts, active) = if let Ok((accounts, active)) =
+            serde_json::from_slice::<IndexPayload>(record.bytes())
+        {
+            (accounts, active)
+        } else {
+            let (state, guid): (AccountState, Option<String>) =
+                serde_json::from_slice(record.bytes()).map_err(|_| Storage)?;
+            let id = state.account_id.clone();
+            (vec![(state, guid)], Some(id))
+        };
+        if accounts.is_empty() {
+            return Ok(None);
+        }
+        for (state, _) in &accounts {
+            account_name(&state.account_id).map_err(|_| Storage)?;
+        }
+        let active = active
+            .filter(|id| accounts.iter().any(|(state, _)| &state.account_id == id))
+            .or_else(|| accounts.first().map(|(state, _)| state.account_id.clone()));
         let mut history = HistoryStore::default();
-        self.data
-            .restore(&state.account_id, &mut history)
-            .map_err(|_| Storage)?;
-        Ok(Some((state, guid, history)))
+        if let Some(id) = &active {
+            self.data.restore(id, &mut history).map_err(|_| Storage)?;
+        }
+        Ok(Some(HydratedDesktop {
+            accounts,
+            active,
+            history,
+        }))
+    }
+    pub fn hydrate(&self) -> Result<Option<(AccountState, Option<String>, HistoryStore)>> {
+        let Some(hydrated) = self.hydrate_all()? else {
+            return Ok(None);
+        };
+        let Some(active) = hydrated.active else {
+            return Ok(None);
+        };
+        let Some((state, guid)) = hydrated
+            .accounts
+            .into_iter()
+            .find(|(state, _)| state.account_id == active)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((state, guid, hydrated.history)))
+    }
+    pub fn load_history(&self, id: &AccountId) -> Result<Option<HistoryStore>> {
+        account_name(id).map_err(|_| Storage)?;
+        let mut history = HistoryStore::default();
+        if self.data.restore(id, &mut history).map_err(|_| Storage)? {
+            Ok(Some(history))
+        } else {
+            Ok(None)
+        }
     }
     pub fn checkpoint(&self, id: &AccountId, snapshot: &AccountSnapshot) -> Result<()> {
         self.data.save_snapshot(id, snapshot).map_err(|_| Storage)
@@ -79,11 +145,39 @@ impl<V: SystemVault + Clone> SecureCredentialStore for PersistentDesktop<V> {
         guid: Option<&str>,
         value: Credential,
     ) -> Result<()> {
-        let mut bytes = Zeroizing::new(Vec::new());
-        serde_json::to_writer(&mut *bytes, &(state, guid)).map_err(|_| Storage)?;
-        self.transaction(Some(Credential::from_bytes(bytes)), |data| {
+        let accounts = vec![(state.clone(), guid.map(str::to_owned))];
+        self.replace_account_with_roster(previous, state, guid, value, &accounts, &state.account_id)
+    }
+    fn replace_account_with_roster(
+        &mut self,
+        previous: Option<&AccountId>,
+        state: &AccountState,
+        _guid: Option<&str>,
+        value: Credential,
+        accounts: &[(AccountState, Option<String>)],
+        active: &AccountId,
+    ) -> Result<()> {
+        let record = Self::index_record(accounts, Some(active))?;
+        self.transaction(record, |data| {
             data.replace(previous, &state.account_id, value)
         })
+    }
+    fn remove_account_with_roster(
+        &mut self,
+        id: &AccountId,
+        accounts: &[(AccountState, Option<String>)],
+        active: Option<&AccountId>,
+    ) -> Result<()> {
+        let record = Self::index_record(accounts, active)?;
+        self.transaction(record, |data| data.purge(id))
+    }
+    fn persist_accounts(
+        &mut self,
+        accounts: &[(AccountState, Option<String>)],
+        active: Option<&AccountId>,
+    ) -> Result<()> {
+        let record = Self::index_record(accounts, active)?;
+        self.transaction(record, |_| Ok(()))
     }
     fn replace(&mut self, _: Option<&AccountId>, _: &AccountId, _: Credential) -> Result<()> {
         Err(Storage)
@@ -95,6 +189,6 @@ impl<V: SystemVault + Clone> SecureCredentialStore for PersistentDesktop<V> {
         self.data.load(id)
     }
     fn purge(&mut self, id: &AccountId) -> Result<()> {
-        self.transaction(None, |data| data.purge(id))
+        self.remove_account_with_roster(id, &[], None)
     }
 }

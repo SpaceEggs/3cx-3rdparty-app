@@ -21,6 +21,7 @@ import {
   wide,
   selectedCall,
   transferTarget,
+  tab,
 } from "../state/store";
 import type { AudioRoute } from "../bridge/contracts";
 import { incomingBanner, peer, sanitizeDial } from "../state/models";
@@ -306,7 +307,10 @@ export function CallBar() {
           role="button"
           focusable
           accessibilityLabel="返回通话"
-          onPress={() => collapsed.set(false)}
+          onPress={() => {
+            collapsed.set(false);
+            tab.set("按键");
+          }}
           style={{ ...row, backgroundColor: "#087749", padding: 14, borderRadius: t().radius }}
         >
           <Text style={{ flex: 1, color: "white" }}>{peer(c()) + " · " + callStatus(c())}</Text>

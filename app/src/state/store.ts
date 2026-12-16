@@ -29,9 +29,15 @@ export const theme = computed(() =>
 );
 export const trayIcon = () => theme().dark ? darkTrayIcon : lightTrayIcon;
 export const wide = () => columns(os, windowSize().width) === 2;
+export type Tab = "团队" | "按键" | "最近" | "语音邮箱" | "录音" | "设置";
 export const state = signal<UiSnapshot | null>(null),
   notice = signal(""),
-  tab = signal<"拨号" | "通话记录" | "设置">("拨号");
+  tab = signal<Tab>("按键"),
+  accountMenu = signal(false),
+  addAccount = signal(false),
+  teamQuery = signal(""),
+  teamGroup = signal("all"),
+  voicemailOpen = signal("");
 export const modal = signal<"驻留" | "状态" | "导入" | "诊断" | "移除" | "转接" | "音频" | null>(null);
 export const scope = signal<DiagnosticScopePreview | null>(null);
 export const transferTarget = signal<{ id: string; target: string } | null>(null);
@@ -42,6 +48,20 @@ export const number = signal(""),
   selectedCall = signal("");
 export const history = signal<CallHistoryItem[]>([]),
   detail = signal<CallHistoryItem | null>(null);
+export const accounts = computed(() => {
+  const s = state();
+  if (s?.accounts?.length) return s.accounts;
+  return s?.account
+    ? [{ account_id: s.account.account_id, preview: s.account.preview, active: true }]
+    : [];
+});
+export const teamGroups = computed(() => state()?.contact_groups ?? []);
+export const teamContacts = computed(() => state()?.contacts ?? []);
+export const voicemails = computed(() => state()?.voicemails ?? []);
+export const unreadVoicemails = computed(() => voicemails().filter((v) => v.unread).length);
+export const recordings = computed(() => state()?.recordings ?? []);
+export const recordingsPermitted = computed(() => !!state()?.recordings_permitted);
+export const qualityReports = computed(() => state()?.quality_reports ?? {});
 export const query = signal(""),
   missed = signal(false),
   cursor = signal<string | null>(null),
@@ -95,7 +115,12 @@ const client = new SoftphoneBridgeClient(
       number.set("");
       scope.set(null);
       modal.set(null);
-      tab.set("拨号");
+      tab.set("按键");
+      accountMenu.set(false);
+      addAccount.set(false);
+      teamQuery.set("");
+      teamGroup.set("all");
+      voicemailOpen.set("");
       orphan.set(null);
     }
     if (!s.calls.some((c) => c.summary.call_id === transferTarget()?.id)) transferTarget.set(null);
@@ -123,6 +148,7 @@ const client = new SoftphoneBridgeClient(
     }
     const prior = current()?.summary.call_id;
     state.set(s);
+    if (!s.recordings_permitted && tab() === "录音") tab.set("按键");
     if (current()?.summary.call_id !== prior) {
       keypad.set(false);
       transferMode.set(null);
@@ -206,6 +232,7 @@ export async function send(command: Command) {
     r.type === "accountPreview" ||
     r.type === "accountState" ||
     command.type === "removeAccount" ||
+    command.type === "switchAccount" ||
     command.type === "cancelPreview"
   )
     await refresh();

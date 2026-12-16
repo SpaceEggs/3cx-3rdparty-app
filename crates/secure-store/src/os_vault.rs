@@ -224,6 +224,7 @@ pub trait CredManRunner {
     fn delete(&mut self, target: &[u16], kind: u32) -> Result<()>;
 }
 
+#[derive(Clone)]
 pub struct WindowsCredManVault<R> {
     runner: R,
 }

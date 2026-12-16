@@ -1,4 +1,14 @@
-import type { CallHistoryItem, LiveCall, PresenceProfile, PrimaryStatus, ProfileLabels } from "../bridge/contracts";
+import type {
+  CallHistoryItem,
+  ContactEntry,
+  LiveCall,
+  PresenceProfile,
+  PrimaryStatus,
+  ProfileLabels,
+  QualityReport,
+  RecordingItem,
+  VoicemailItem,
+} from "../bridge/contracts";
 
 export const profiles: Record<PresenceProfile, [string, string]> = {
   Available: ["可用", "#36B213"],
@@ -36,6 +46,37 @@ export function presence(s?: PrimaryStatus, labels?: ProfileLabels) {
 const two = (n: number) => String(n).padStart(2, "0");
 export const duration = (seconds: number) =>
   two(Math.floor(seconds / 60)) + ":" + two(Math.floor(seconds % 60));
+export function dateTime(utcSeconds: number, now = new Date()) {
+  const date = new Date(utcSeconds * 1000);
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const clock = two(date.getHours()) + ":" + two(date.getMinutes());
+  if (date.toDateString() === now.toDateString()) return clock;
+  if (date.toDateString() === yesterday.toDateString()) return "昨天 " + clock;
+  const day = two(date.getMonth() + 1) + "/" + two(date.getDate());
+  return date.getFullYear() === now.getFullYear() ? day : date.getFullYear() + "/" + day;
+}
+export const contactName = (c: ContactEntry) =>
+  c.display_name?.trim() || c.extension?.trim() || c.number?.trim() || "未命名联系人";
+export const contactTarget = (c: ContactEntry) =>
+  c.number?.trim() || c.extension?.trim() || "";
+export const voicemailName = (v: VoicemailItem) =>
+  v.from_name?.trim() || v.from_number?.trim() || "未知号码";
+export const recordingPeer = (r: RecordingItem) =>
+  r.peer_name?.trim() || r.peer_number?.trim() || "未知号码";
+export function qualityForRow(
+  row: CallHistoryItem,
+  reports: Record<string, QualityReport>,
+): QualityReport | null {
+  if (row.server_id && reports[row.server_id]) return reports[row.server_id];
+  if (row.call_id && reports[row.call_id]) return reports[row.call_id];
+  return null;
+}
+export function contactMatch(c: ContactEntry, number: string) {
+  const target = number.trim();
+  if (!target) return false;
+  return [c.number, c.extension].some((value) => value?.trim() === target);
+}
 export const direction = (h: CallHistoryItem) => (h.direction === "Incoming" ? "呼入" : "呼出");
 export const resultName = {
   Answered: "接通",

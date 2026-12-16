@@ -102,6 +102,36 @@ pub trait SecureCredentialStore {
     ) -> Result<()> {
         self.replace(previous, &state.account_id, value)
     }
+    /// Persist the non-secret account roster and active selection. Stores
+    /// without an index (memory test vaults) may keep the default no-op.
+    fn persist_accounts(
+        &mut self,
+        _accounts: &[(core_model::AccountState, Option<String>)],
+        _active: Option<&AccountId>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn replace_account_with_roster(
+        &mut self,
+        previous: Option<&AccountId>,
+        state: &core_model::AccountState,
+        guid: Option<&str>,
+        value: Credential,
+        accounts: &[(core_model::AccountState, Option<String>)],
+        active: &AccountId,
+    ) -> Result<()> {
+        self.replace_account(previous, state, guid, value)?;
+        self.persist_accounts(accounts, Some(active))
+    }
+    fn remove_account_with_roster(
+        &mut self,
+        id: &AccountId,
+        accounts: &[(core_model::AccountState, Option<String>)],
+        active: Option<&AccountId>,
+    ) -> Result<()> {
+        self.purge(id)?;
+        self.persist_accounts(accounts, active)
+    }
     fn update_credential(&mut self, id: &AccountId, value: Credential) -> Result<()> {
         self.replace(None, id, value)
     }
@@ -126,21 +156,33 @@ pub(crate) fn persist(
             ext_guid,
             secrets,
             settings,
+            accounts,
+            active,
             ..
         } => {
-            store.replace_account(
+            store.replace_account_with_roster(
                 previous,
                 state,
                 ext_guid,
                 Credential::encode(secrets, settings)?,
+                accounts,
+                active,
             )?;
             Ok(None)
         }
-        CredentialChange::Remove(id) => {
-            store.purge(id)?;
+        CredentialChange::Remove {
+            id,
+            accounts,
+            active,
+        } => {
+            store.remove_account_with_roster(id, accounts, active)?;
             Ok(Some(RemoveAccountOutcome {
                 original_file_retained_by_user: true,
             }))
+        }
+        CredentialChange::Switch { accounts, active } => {
+            store.persist_accounts(accounts, Some(active))?;
+            Ok(None)
         }
     }
 }

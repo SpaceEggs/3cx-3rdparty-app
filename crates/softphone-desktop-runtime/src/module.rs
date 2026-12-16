@@ -204,23 +204,51 @@ impl SoftphoneDesktopRuntime {
         if c.host.snapshot().account.is_some() {
             return Ok(true);
         }
-        if let Some((state, guid, cache)) = c.host.vault().hydrate()? {
-            let resumed = if let Some(config) = &self.config {
+        if let Some(hydrated) = c.host.vault().hydrate_all()? {
+            let active = hydrated.active.or_else(|| {
+                hydrated
+                    .accounts
+                    .first()
+                    .map(|(state, _)| state.account_id.clone())
+            });
+            let state = active.as_ref().and_then(|id| {
+                hydrated
+                    .accounts
+                    .iter()
+                    .find(|(state, _)| &state.account_id == id)
+                    .map(|(state, _)| state.clone())
+            });
+            let resumed = if let (Some(config), Some(state)) = (&self.config, state) {
                 let credential = c.host.vault().load(&state.account_id)?.ok_or(Storage)?;
                 credential
-                    .transport_account(state.preview.clone(), guid.clone())?
+                    .transport_account(state.preview.clone(), None)?
                     .map(|account| Connection::start(config, account))
                     .transpose()?
             } else {
                 None
             };
-            c.host.restore_desktop(state, guid, cache)?;
+            c.host
+                .restore_desktop_accounts(hydrated.accounts, active, hydrated.history)?;
             if let Some(conn) = resumed {
                 self.attach(&mut c, conn)?;
             }
             return Ok(true);
         }
         Ok(false)
+    }
+    fn start_active_connection(&self, c: &mut Control) -> Result<()> {
+        let Some(config) = &self.config else {
+            return Ok(());
+        };
+        let Some(active) = c.host.snapshot().account else {
+            return Ok(());
+        };
+        let credential = c.host.vault().load(&active.account_id)?.ok_or(Storage)?;
+        let Some(account) = credential.transport_account(active.preview.clone(), None)? else {
+            return Ok(());
+        };
+        let conn = Connection::start(config, account)?;
+        self.attach(c, conn)
     }
     pub fn persist_active_history(&self) -> Result<()> {
         self.lock()?.persist()
@@ -351,6 +379,14 @@ impl SoftphoneDesktopRuntime {
             }
         );
         let wake_snapshot = matches!(&command, UiCommand::GetSnapshot {});
+        if matches!(
+            &command,
+            UiCommand::SwitchAccount { .. }
+                | UiCommand::RemoveAccount { .. }
+                | UiCommand::CommitImport { .. }
+        ) {
+            let _ = c.persist();
+        }
         let generation = c.host.generation();
         let response = c.host.dispatch(command)?;
         if wake_snapshot
@@ -400,6 +436,17 @@ impl SoftphoneDesktopRuntime {
             if let Some(conn) = pending {
                 self.attach(&mut c, conn)?;
                 c.apply_update(net_runtime::SessionUpdate::Registered)?;
+            } else if let Some(active) = c.host.snapshot().account {
+                if let Ok(Some(history)) = c.host.vault().load_history(&active.account_id) {
+                    if let Some(snapshot) = history.export_account(&active.account_id) {
+                        let _ = c.host.restore_history_if_missing(
+                            c.host.generation(),
+                            &active.account_id,
+                            snapshot,
+                        );
+                    }
+                }
+                self.start_active_connection(&mut c)?;
             }
         }
         c.forward()?;
@@ -674,5 +721,84 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn multi_account_add_switch_and_remove_runtime() {
+        let _guard = TEST_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        struct Verify;
+        impl NativeServices for Verify {
+            fn verify(&self, _: &StagedImport) -> bool {
+                true
+            }
+        }
+        let dir = temp_dir("multi-account");
+        let rt = SoftphoneDesktopRuntime::new(
+            &dir,
+            Desktop::MacOs,
+            MemorySystemVault::default(),
+            adapter(),
+            Arc::new(Verify),
+        )
+        .unwrap();
+        let xml = |ext: u16| {
+            format!("<tconfig><ConfigVersion>2</ConfigVersion><PbxVersion>20</PbxVersion><CryptoVersion>0</CryptoVersion><Extension>{ext}</Extension><EXTGUID>guid-{ext}</EXTGUID><AuthID>fixture-id</AuthID><AuthPass>fixture-pass</AuthPass><PBXPublicAddr>pbx.invalid</PBXPublicAddr><PBXSipPort>5060</PBXSipPort><UseTunnel>0</UseTunnel></tconfig>")
+        };
+        let add = |ext: u16, add_account: bool, tag: &str| -> String {
+            let handle = rt.import_file_handle(xml(ext).into_bytes()).unwrap();
+            let preview_raw = rt.dispatch_ui_json(
+                &serde_json::json!({"type":"previewImport","request_id":format!("preview-{tag}"),"source_handle":handle}).to_string(),
+            );
+            let preview: UiResponse = serde_json::from_str(&preview_raw).unwrap();
+            let UiResponse::AccountPreview { import } = preview else {
+                panic!("preview rejected: {preview_raw}");
+            };
+            let commit_raw = rt.dispatch_ui_json(
+                &serde_json::json!({"type":"commitImport","request_id":format!("commit-{tag}"),"preview_id":import.preview_id,"options":{"confirm_extension_identity":false,"replace":null,"add_account":add_account}}).to_string(),
+            );
+            let commit: UiResponse = serde_json::from_str(&commit_raw).unwrap();
+            let UiResponse::AccountState { account } = commit else {
+                panic!("commit rejected: {commit_raw}");
+            };
+            assert_eq!(account.preview.extension, ext.to_string());
+            account.account_id.0
+        };
+        let first = add(205, false, "one");
+        let second = add(206, true, "two");
+        assert_ne!(first, second);
+        let raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let UiResponse::Snapshot { snapshot } = serde_json::from_str(&raw).unwrap() else {
+            panic!();
+        };
+        assert_eq!(snapshot.accounts.len(), 2);
+        assert_eq!(snapshot.account.unwrap().account_id.0, second);
+        assert_eq!(snapshot.accounts.iter().filter(|a| a.active).count(), 1);
+        let switched = rt.dispatch_ui_json(
+            &serde_json::json!({"type":"switchAccount","request_id":"switch-one","account_id":first}).to_string(),
+        );
+        let UiResponse::AccountState { account } = serde_json::from_str(&switched).unwrap() else {
+            panic!("switch rejected: {switched}");
+        };
+        assert_eq!(account.account_id.0, first);
+        let raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let UiResponse::Snapshot { snapshot } = serde_json::from_str(&raw).unwrap() else {
+            panic!();
+        };
+        assert_eq!(snapshot.accounts.len(), 2);
+        assert_eq!(snapshot.account.unwrap().account_id.0, first);
+        assert_eq!(snapshot.accounts.iter().filter(|a| a.active).count(), 1);
+        let removed = rt.dispatch_ui_json(
+            &serde_json::json!({"type":"removeAccount","request_id":"remove-one","account_id":first}).to_string(),
+        );
+        let removed: UiResponse = serde_json::from_str(&removed).unwrap();
+        assert!(matches!(removed, UiResponse::Ok {}));
+        let raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let UiResponse::Snapshot { snapshot } = serde_json::from_str(&raw).unwrap() else {
+            panic!();
+        };
+        assert_eq!(snapshot.accounts.len(), 1);
+        assert_eq!(snapshot.account.unwrap().account_id.0, second);
+        assert_eq!(rt.quit(true), Ok(true));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

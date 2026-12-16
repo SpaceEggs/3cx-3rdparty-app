@@ -342,6 +342,7 @@ pub struct MyPhoneClient {
     avatar: Option<String>,
     peer_avatars: BTreeMap<String, String>,
     peer_names: BTreeMap<String, String>,
+    groups: Vec<DecodedGroup>,
     last_ws_activity: Instant,
 }
 
@@ -395,6 +396,7 @@ impl MyPhoneClient {
             avatar: None,
             peer_avatars: BTreeMap::new(),
             peer_names: BTreeMap::new(),
+            groups: Vec::new(),
             last_ws_activity: Instant::now(),
         })
     }
@@ -455,6 +457,7 @@ impl MyPhoneClient {
 
             self.params = SystemParameters::default();
             self.profiles.clear();
+            self.groups.clear();
             self.current_profile = None;
             self.override_profile = None;
             self.has_override = false;
@@ -809,23 +812,92 @@ impl MyPhoneClient {
     }
 
     fn apply_group_avatars(&mut self, raw: &[u8]) -> bool {
-        let Ok(members) = decode_group_directory(raw) else {
+        let Ok(groups) = decode_groups(raw) else {
             return false;
         };
         let mut changed = false;
-        for m in members {
-            if let Some(name) = m.display_name {
-                if self.record_peer_name(&m.extension, &name) {
-                    changed = true;
+        if !groups.is_empty() && self.groups != groups {
+            self.groups = groups.clone();
+            changed = true;
+        }
+        for group in &groups {
+            for m in &group.members {
+                if let Some(name) = &m.display_name {
+                    if self.record_peer_name(&m.extension, name) {
+                        changed = true;
+                    }
                 }
-            }
-            if let Some(img) = m.contact_image {
-                if self.record_peer_image(&m.extension, &img) {
-                    changed = true;
+                if let Some(img) = &m.contact_image {
+                    if self.record_peer_image(&m.extension, img) {
+                        changed = true;
+                    }
                 }
             }
         }
         changed
+    }
+
+    /// Team contact groups and members for the current PBX directory snapshot.
+    pub fn directory(&self) -> (Vec<core_model::ContactGroup>, Vec<core_model::ContactEntry>) {
+        use core_model::{ContactEntry, ContactGroup};
+        let mut groups = Vec::new();
+        let mut by_extension: BTreeMap<String, ContactEntry> = BTreeMap::new();
+        for (index, group) in self.groups.iter().enumerate() {
+            let id = group
+                .id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| format!("group-{}", index + 1));
+            let name = group
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("群组 {}", index + 1));
+            if !groups.iter().any(|g: &ContactGroup| g.id == id) {
+                groups.push(ContactGroup {
+                    id: id.clone(),
+                    name,
+                });
+            }
+            for member in &group.members {
+                let ext = member.extension.trim();
+                if ext.is_empty() {
+                    continue;
+                }
+                let entry = by_extension
+                    .entry(ext.to_owned())
+                    .or_insert_with(|| ContactEntry {
+                        id: format!("team:{ext}"),
+                        external: false,
+                        display_name: member
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| ext.to_owned()),
+                        extension: Some(ext.to_owned()),
+                        number: None,
+                        group_ids: Vec::new(),
+                        avatar: None,
+                    });
+                if member.display_name.is_some() {
+                    entry.display_name = member.display_name.clone().unwrap();
+                }
+                if !entry.group_ids.contains(&id) {
+                    entry.group_ids.push(id.clone());
+                }
+            }
+        }
+        let contacts = by_extension
+            .into_values()
+            .map(|mut contact| {
+                if let Some(ext) = &contact.extension {
+                    contact.avatar = self.peer_avatars.get(ext).cloned();
+                }
+                contact
+            })
+            .collect();
+        (groups, contacts)
     }
 
     fn record_peer_name(&mut self, peer: &str, raw_name: &str) -> bool {
@@ -1892,64 +1964,107 @@ pub struct GroupMemberEntry {
     pub contact_image: Option<String>,
 }
 
-/// Extract colleague directory entries from `208 GroupsInfo`.
-pub fn decode_group_directory(raw: &[u8]) -> Result<Vec<GroupMemberEntry>, MyPhoneError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGroup {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub members: Vec<GroupMemberEntry>,
+}
+
+fn decode_group_member(member_bytes: &[u8]) -> Result<Option<GroupMemberEntry>, MyPhoneError> {
+    let mut ext = String::new();
+    let mut first = String::new();
+    let mut last = String::new();
+    let mut img = String::new();
+    for (f5, v5) in read_fields(member_bytes)? {
+        if let FieldVal::Bytes(b) = v5 {
+            match f5 {
+                3 => ext = String::from_utf8_lossy(b).into_owned(),
+                4 => first = String::from_utf8_lossy(b).into_owned(),
+                5 => last = String::from_utf8_lossy(b).into_owned(),
+                28 => img = String::from_utf8_lossy(b).into_owned(),
+                _ => {}
+            }
+        }
+    }
+    let ext_trimmed = ext.trim();
+    if ext_trimmed.is_empty() {
+        return Ok(None);
+    }
+    let f = first.trim();
+    let l = last.trim();
+    let display_name = match (f.is_empty(), l.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(f.to_owned()),
+        (true, false) => Some(l.to_owned()),
+        (false, false) => Some(format!("{f} {l}")),
+    };
+    let contact_image = (!img.trim().is_empty()).then(|| img.trim().to_owned());
+    if display_name.is_none() && contact_image.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(GroupMemberEntry {
+        extension: ext_trimmed.to_owned(),
+        display_name,
+        contact_image,
+    }))
+}
+
+/// Decode `208 GroupsInfo` including group ids/names and member extensions.
+pub fn decode_groups(raw: &[u8]) -> Result<Vec<DecodedGroup>, MyPhoneError> {
     let mut out = Vec::new();
     for (field, val) in read_fields(raw)? {
         if let (208, FieldVal::Bytes(groups_bytes)) = (field, val) {
             for (f2, v2) in read_fields(groups_bytes)? {
                 if let (2, FieldVal::Bytes(group_bytes)) = (f2, v2) {
+                    let mut id = None;
+                    let mut name = None;
+                    let mut members = Vec::new();
                     for (f3, v3) in read_fields(group_bytes)? {
-                        if let (5, FieldVal::Bytes(members_bytes)) = (f3, v3) {
-                            for (f4, v4) in read_fields(members_bytes)? {
-                                if let (2, FieldVal::Bytes(member_bytes)) = (f4, v4) {
-                                    let mut ext = String::new();
-                                    let mut first = String::new();
-                                    let mut last = String::new();
-                                    let mut img = String::new();
-                                    for (f5, v5) in read_fields(member_bytes)? {
-                                        if let FieldVal::Bytes(b) = v5 {
-                                            match f5 {
-                                                3 => ext = String::from_utf8_lossy(b).into_owned(),
-                                                4 => {
-                                                    first = String::from_utf8_lossy(b).into_owned()
-                                                }
-                                                5 => last = String::from_utf8_lossy(b).into_owned(),
-                                                28 => img = String::from_utf8_lossy(b).into_owned(),
-                                                _ => {}
-                                            }
+                        match (f3, v3) {
+                            (5, FieldVal::Bytes(members_bytes)) => {
+                                for (f4, v4) in read_fields(members_bytes)? {
+                                    if let (2, FieldVal::Bytes(member_bytes)) = (f4, v4) {
+                                        if let Some(member) = decode_group_member(member_bytes)? {
+                                            members.push(member);
                                         }
-                                    }
-                                    let ext_trimmed = ext.trim();
-                                    if ext_trimmed.is_empty() {
-                                        continue;
-                                    }
-                                    let f = first.trim();
-                                    let l = last.trim();
-                                    let display_name = match (f.is_empty(), l.is_empty()) {
-                                        (true, true) => None,
-                                        (false, true) => Some(f.to_owned()),
-                                        (true, false) => Some(l.to_owned()),
-                                        (false, false) => Some(format!("{f} {l}")),
-                                    };
-                                    let contact_image =
-                                        (!img.trim().is_empty()).then(|| img.trim().to_owned());
-                                    if display_name.is_some() || contact_image.is_some() {
-                                        out.push(GroupMemberEntry {
-                                            extension: ext_trimmed.to_owned(),
-                                            display_name,
-                                            contact_image,
-                                        });
                                     }
                                 }
                             }
+                            (key, FieldVal::Varint(v)) if (1..=4).contains(&key) && v > 0 => {
+                                if id.is_none() {
+                                    id = Some(v.to_string());
+                                }
+                            }
+                            (key, FieldVal::Bytes(bytes)) if (1..=4).contains(&key) => {
+                                if name.is_none() {
+                                    if let Ok(text) = std::str::from_utf8(bytes) {
+                                        let trimmed = text.trim();
+                                        if !trimmed.is_empty()
+                                            && !trimmed.chars().any(char::is_control)
+                                        {
+                                            name = Some(trimmed.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
+                    out.push(DecodedGroup { id, name, members });
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// Extract colleague directory entries from `208 GroupsInfo`.
+pub fn decode_group_directory(raw: &[u8]) -> Result<Vec<GroupMemberEntry>, MyPhoneError> {
+    Ok(decode_groups(raw)?
+        .into_iter()
+        .flat_map(|group| group.members)
+        .collect())
 }
 
 /// Extract `(extension_number, contact_image)` pairs from `208 GroupsInfo`.
@@ -2981,5 +3096,34 @@ mod tests {
             parse_provisioning_target("https://pbx.example/provisioning/../etc/passwd").is_err()
         );
         assert!(parse_provisioning_target("https://pbx.example/index.html").is_err());
+    }
+
+    #[test]
+    fn group_names_ids_and_members_decode() {
+        let mut member = Vec::new();
+        push_bytes(&mut member, 3, b"105");
+        push_bytes(&mut member, 4, b"Alice");
+        push_bytes(&mut member, 5, b"Chen");
+        let mut members = Vec::new();
+        push_bytes(&mut members, 2, &member);
+        let mut group = Vec::new();
+        push_tag(&mut group, 1, 0);
+        push_varint(&mut group, 7);
+        push_bytes(&mut group, 2, "销售".as_bytes());
+        push_bytes(&mut group, 5, &members);
+        let mut groups = Vec::new();
+        push_bytes(&mut groups, 2, &group);
+        let mut envelope = Vec::new();
+        push_bytes(&mut envelope, 208, &groups);
+        let decoded = decode_groups(&envelope).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].id.as_deref(), Some("7"));
+        assert_eq!(decoded[0].name.as_deref(), Some("销售"));
+        assert_eq!(decoded[0].members.len(), 1);
+        assert_eq!(decoded[0].members[0].extension, "105");
+        assert_eq!(
+            decoded[0].members[0].display_name.as_deref(),
+            Some("Alice Chen")
+        );
     }
 }

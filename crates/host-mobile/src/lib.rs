@@ -320,6 +320,7 @@ impl<N: Native> MobileHost<N> {
             options: ImportOptions {
                 confirm_extension_identity: true,
                 replace: None,
+                add_account: false,
             },
         }) else {
             return Err(Error::Storage);

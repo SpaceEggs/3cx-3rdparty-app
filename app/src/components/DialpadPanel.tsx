@@ -5,7 +5,11 @@ import { Field, Button, CallPrimaryPill, Label, row } from "./Common";
 import type { Digit } from "../bridge/contracts";
 
 export const padSize = () =>
-  Math.min(66, Math.max(48, (windowSize().height - 390) / 4), windowSize().width / 5);
+  Math.min(
+    66,
+    Math.max(48, (windowSize().height - 390) / 4),
+    phone ? Math.max(40, (windowSize().width - 96) / 5) : windowSize().width / 5,
+  );
 
 export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
   const size = padSize;

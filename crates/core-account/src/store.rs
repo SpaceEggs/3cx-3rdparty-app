@@ -45,6 +45,8 @@ pub struct CommitOptions {
     pub confirm_extension_identity: bool,
     /// Explicitly identify the account the user approved replacing.
     pub replace: Option<AccountId>,
+    /// Add this extension alongside the active account and make it active.
+    pub add_account: bool,
 }
 
 /// Run after all validation, before publishing a new account. Implementations
@@ -57,24 +59,60 @@ pub enum CredentialChange<'a> {
         settings: &'a crate::Settings,
         state: &'a AccountState,
         ext_guid: Option<&'a str>,
+        accounts: &'a [(AccountState, Option<String>)],
+        active: &'a AccountId,
     },
-    Remove(&'a AccountId),
+    Remove {
+        id: &'a AccountId,
+        accounts: &'a [(AccountState, Option<String>)],
+        active: Option<&'a AccountId>,
+    },
+    Switch {
+        accounts: &'a [(AccountState, Option<String>)],
+        active: &'a AccountId,
+    },
 }
 pub type CredentialWriter<'a> = dyn FnMut(CredentialChange<'_>) -> Result<(), ImportError> + 'a;
 
-/// Single active account and at most one outstanding preview. A new preview
-/// invalidates any older verification callback.
+#[derive(Clone)]
+struct AccountEntry {
+    state: AccountState,
+    ext_guid: Option<String>,
+}
+
+/// Multiple stored accounts with at most one active account and one
+/// outstanding preview. A new preview invalidates older verification callbacks.
 #[derive(Default)]
 pub struct AccountStore {
     pending: Option<Pending>,
-    active: Option<(AccountState, Option<String>)>,
+    entries: Vec<AccountEntry>,
+    active: Option<AccountId>,
 }
 impl AccountStore {
     pub fn new() -> Self {
         Self::default()
     }
+    fn valid_account_id(id: &AccountId) -> bool {
+        id.0.len() == 32 && id.0.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
     pub fn active_account(&self) -> Option<&AccountState> {
-        self.active.as_ref().map(|(state, _)| state)
+        let active = self.active.as_ref()?;
+        self.entries
+            .iter()
+            .find(|entry| &entry.state.account_id == active)
+            .map(|entry| &entry.state)
+    }
+    pub fn active_id(&self) -> Option<&AccountId> {
+        self.active.as_ref()
+    }
+    pub fn list_accounts(&self) -> impl Iterator<Item = &AccountState> {
+        self.entries.iter().map(|entry| &entry.state)
+    }
+    pub fn roster(&self) -> Vec<(AccountState, Option<String>)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.state.clone(), entry.ext_guid.clone()))
+            .collect()
     }
     /// Native-only restore from an authenticated vault. No connection or
     /// registration is implied by a previously verified identity.
@@ -83,18 +121,41 @@ impl AccountStore {
         state: AccountState,
         ext_guid: Option<String>,
     ) -> Result<(), ImportError> {
-        if self.active.is_some()
+        if !self.entries.is_empty()
             || self.pending.is_some()
-            || state.account_id.0.len() != 32
-            || !state
-                .account_id
-                .0
-                .bytes()
-                .all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            || !Self::valid_account_id(&state.account_id)
         {
             return Err(ImportError::CredentialStorage);
         }
-        self.active = Some((state, ext_guid));
+        let id = state.account_id.clone();
+        self.entries.push(AccountEntry { state, ext_guid });
+        self.active = Some(id);
+        Ok(())
+    }
+    pub fn restore_roster(
+        &mut self,
+        accounts: Vec<(AccountState, Option<String>)>,
+        active: Option<AccountId>,
+    ) -> Result<(), ImportError> {
+        if !self.entries.is_empty() || self.pending.is_some() {
+            return Err(ImportError::CredentialStorage);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::with_capacity(accounts.len());
+        for (state, ext_guid) in accounts {
+            if !Self::valid_account_id(&state.account_id) || !seen.insert(state.account_id.clone())
+            {
+                return Err(ImportError::CredentialStorage);
+            }
+            entries.push(AccountEntry { state, ext_guid });
+        }
+        match &active {
+            Some(id) if seen.contains(id) => {}
+            None if entries.is_empty() => {}
+            _ => return Err(ImportError::CredentialStorage),
+        }
+        self.entries = entries;
+        self.active = active;
         Ok(())
     }
     pub fn preview_import(&mut self, import: StagedImport) -> Result<ImportPreview, ImportError> {
@@ -170,10 +231,15 @@ impl AccountStore {
         if incoming.ext_guid.is_none() && !options.confirm_extension_identity {
             return Err(ConfirmationRequired);
         }
-        let account_id = if let Some((state, old)) = &self.active {
+        let active = self
+            .active
+            .as_ref()
+            .and_then(|id| self.entries.iter().find(|e| &e.state.account_id == id));
+        let (account_id, replacing) = if let Some(entry) = active {
+            let state = &entry.state;
             let same_host = state.preview.pbx_host == incoming.preview.pbx_host;
             let same = same_host
-                && match (old, &incoming.ext_guid) {
+                && match (&entry.ext_guid, &incoming.ext_guid) {
                     (Some(a), Some(b)) => a == b,
                     _ if state.preview.extension != incoming.preview.extension => false,
                     _ if !options.confirm_extension_identity => return Err(ConfirmationRequired),
@@ -181,19 +247,21 @@ impl AccountStore {
                 };
             if same {
                 if incoming.ext_guid.is_none() {
-                    incoming.ext_guid.clone_from(old)
+                    incoming.ext_guid.clone_from(&entry.ext_guid)
                 }
-                state.account_id.clone()
+                (state.account_id.clone(), false)
+            } else if options.add_account {
+                (AccountId(random_id()?), false)
             } else if options.replace.as_ref() == Some(&state.account_id) {
-                AccountId(random_id()?)
+                (AccountId(random_id()?), true)
             } else {
                 return Err(ReplaceRequired);
             }
         } else {
-            AccountId(random_id()?)
+            (AccountId(random_id()?), false)
         };
         let state = AccountState {
-            account_id,
+            account_id: account_id.clone(),
             preview: incoming.preview.clone(),
             capabilities: AccountCapabilities {
                 dial: CapabilityStatus::Verified,
@@ -201,15 +269,64 @@ impl AccountStore {
                 history: CapabilityStatus::Pending,
             },
         };
+        let previous = self.active_id().cloned();
+        let mut entries = self.entries.clone();
+        let same_id = previous.as_ref() == Some(&account_id);
+        if replacing || same_id {
+            if let Some(prev) = previous.as_ref() {
+                entries.retain(|entry| &entry.state.account_id != prev);
+            }
+        }
+        entries.push(AccountEntry {
+            state: state.clone(),
+            ext_guid: incoming.ext_guid().map(str::to_owned),
+        });
+        let roster: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.state.clone(), entry.ext_guid.clone()))
+            .collect();
+        let write_previous = if replacing || same_id {
+            previous.as_ref()
+        } else {
+            None
+        };
         write(CredentialChange::Store {
-            previous: self.active_account().map(|a| &a.account_id),
+            previous: write_previous,
             id: &state.account_id,
             secrets: incoming.secrets(),
             settings: incoming.settings(),
             state: &state,
             ext_guid: incoming.ext_guid(),
+            accounts: &roster,
+            active: &state.account_id,
         })?;
-        self.active = Some((state.clone(), incoming.ext_guid));
+        self.entries = entries;
+        self.active = Some(state.account_id.clone());
+        Ok(state)
+    }
+    pub fn switch_account(&mut self, id: AccountId) -> Result<AccountState, ImportError> {
+        self.switch_persisted(id, &mut |_| Ok(()))
+    }
+    pub fn switch_persisted(
+        &mut self,
+        id: AccountId,
+        write: &mut CredentialWriter<'_>,
+    ) -> Result<AccountState, ImportError> {
+        let state = self
+            .entries
+            .iter()
+            .find(|entry| entry.state.account_id == id)
+            .map(|entry| entry.state.clone())
+            .ok_or(ImportError::AccountNotFound)?;
+        if self.active.as_ref() == Some(&id) {
+            return Ok(state);
+        }
+        let roster = self.roster();
+        write(CredentialChange::Switch {
+            accounts: &roster,
+            active: &id,
+        })?;
+        self.active = Some(id);
         Ok(state)
     }
     pub fn remove_account(&mut self, id: AccountId) -> Result<RemoveAccountOutcome, ImportError> {
@@ -220,11 +337,35 @@ impl AccountStore {
         id: AccountId,
         write: &mut CredentialWriter<'_>,
     ) -> Result<RemoveAccountOutcome, ImportError> {
-        if self.active_account().map(|s| &s.account_id) != Some(&id) {
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.state.account_id == id)
+        {
             return Err(ImportError::AccountNotFound);
         }
-        write(CredentialChange::Remove(&id))?;
-        self.active = None;
+        let entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.state.account_id != id)
+            .cloned()
+            .collect();
+        let next_active = if self.active.as_ref() == Some(&id) {
+            entries.first().map(|entry| entry.state.account_id.clone())
+        } else {
+            self.active.clone()
+        };
+        let roster: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.state.clone(), entry.ext_guid.clone()))
+            .collect();
+        write(CredentialChange::Remove {
+            id: &id,
+            accounts: &roster,
+            active: next_active.as_ref(),
+        })?;
+        self.entries = entries;
+        self.active = next_active;
         self.pending = None;
         Ok(RemoveAccountOutcome {
             original_file_retained_by_user: true,

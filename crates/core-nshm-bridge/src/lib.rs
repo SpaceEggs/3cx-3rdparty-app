@@ -18,7 +18,7 @@ use core_model::*;
 use diagnostics::Diagnostics;
 pub use host::HostCommand;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
     sync::{Mutex, OnceLock},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -129,6 +129,13 @@ pub struct SoftphoneEngine {
     effects: Vec<Effect>,
     audio: AudioDeviceManager,
     history: HistoryStore,
+    contacts: Vec<ContactEntry>,
+    external_contacts: Vec<ContactEntry>,
+    contact_groups: Vec<ContactGroup>,
+    voicemails: Vec<VoicemailItem>,
+    recordings: Vec<RecordingItem>,
+    recordings_permitted: bool,
+    quality_reports: BTreeMap<String, QualityReport>,
     cursors: VecDeque<(String, PageCursor)>,
     diagnostics: Diagnostics,
     revision: u64,
@@ -165,6 +172,13 @@ impl SoftphoneEngine {
             effects: vec![],
             audio: AudioDeviceManager::new(platform),
             history: HistoryStore::default(),
+            contacts: Vec::new(),
+            external_contacts: Vec::new(),
+            contact_groups: Vec::new(),
+            voicemails: Vec::new(),
+            recordings: Vec::new(),
+            recordings_permitted: false,
+            quality_reports: BTreeMap::new(),
             cursors: VecDeque::new(),
             diagnostics: Diagnostics::default(),
             revision: 0,
@@ -250,8 +264,171 @@ impl SoftphoneEngine {
         }
         Some(acct)
     }
+    fn account_summaries(&self) -> Vec<AccountSummary> {
+        self.accounts
+            .list_accounts()
+            .map(|account| AccountSummary {
+                account_id: account.account_id.clone(),
+                preview: account.preview.clone(),
+                active: self.accounts.active_id() == Some(&account.account_id),
+            })
+            .collect()
+    }
+    fn contact_list(&self) -> Vec<ContactEntry> {
+        let mut all = self.contacts.clone();
+        all.extend(self.external_contacts.iter().cloned());
+        all
+    }
+    /// External contacts come from PBX call history peers that are not part of
+    /// the internal extension directory.
+    pub(crate) fn refresh_external_contacts(&mut self) -> bool {
+        let Some(active) = self.accounts.active_account().cloned() else {
+            if self.external_contacts.is_empty() {
+                return false;
+            }
+            self.external_contacts.clear();
+            return true;
+        };
+        let mut known = std::collections::HashSet::new();
+        known.insert(active.preview.extension.trim().to_owned());
+        for contact in &self.contacts {
+            if let Some(ext) = &contact.extension {
+                known.insert(ext.trim().to_owned());
+            }
+            if let Some(number) = &contact.number {
+                known.insert(number.trim().to_owned());
+            }
+        }
+        let rows = self
+            .history
+            .export_account(&active.account_id)
+            .map(|snapshot| snapshot.records)
+            .unwrap_or_default();
+        let mut external = BTreeMap::new();
+        for row in rows {
+            if row.anonymous {
+                continue;
+            }
+            let number = row.peer_number.trim();
+            if number.is_empty() || known.contains(number) {
+                continue;
+            }
+            let display_name = row
+                .peer_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(number)
+                .to_owned();
+            external.insert(
+                number.to_owned(),
+                ContactEntry {
+                    id: format!("external:{number}"),
+                    external: true,
+                    display_name,
+                    extension: None,
+                    number: Some(number.to_owned()),
+                    group_ids: Vec::new(),
+                    avatar: self.peer_avatars.get(number).cloned(),
+                },
+            );
+        }
+        let next: Vec<ContactEntry> = external.into_values().collect();
+        if next == self.external_contacts {
+            return false;
+        }
+        self.external_contacts = next;
+        true
+    }
+    pub fn sync_contacts(
+        &mut self,
+        id: &AccountId,
+        groups: Vec<ContactGroup>,
+        contacts: Vec<ContactEntry>,
+    ) -> Outcome<()> {
+        self.check(id)?;
+        self.request_contacts(groups, contacts)
+    }
+    pub(crate) fn request_contacts(
+        &mut self,
+        groups: Vec<ContactGroup>,
+        contacts: Vec<ContactEntry>,
+    ) -> Outcome<()> {
+        let mut changed = self.contact_groups != groups || self.contacts != contacts;
+        self.contact_groups = groups;
+        self.contacts = contacts;
+        changed |= self.refresh_external_contacts();
+        if changed {
+            self.emit(
+                None,
+                EngineEvent::ContactsChanged {
+                    contacts: self.contact_list(),
+                    groups: self.contact_groups.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+    pub fn sync_voicemails(&mut self, id: &AccountId, items: Vec<VoicemailItem>) -> Outcome<()> {
+        self.check(id)?;
+        if self.voicemails != items {
+            self.voicemails = items;
+            self.emit(
+                None,
+                EngineEvent::VoicemailsChanged {
+                    items: self.voicemails.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+    pub fn sync_recordings(
+        &mut self,
+        id: &AccountId,
+        permitted: bool,
+        mut items: Vec<RecordingItem>,
+    ) -> Outcome<()> {
+        self.check(id)?;
+        if !permitted {
+            items.clear();
+        }
+        if self.recordings_permitted != permitted || self.recordings != items {
+            self.recordings_permitted = permitted;
+            self.recordings = items;
+            self.emit(
+                None,
+                EngineEvent::RecordingsChanged {
+                    items: self.recordings.clone(),
+                    permitted,
+                },
+            );
+        }
+        Ok(())
+    }
+    pub fn sync_quality_reports(
+        &mut self,
+        id: &AccountId,
+        reports: BTreeMap<String, QualityReport>,
+    ) -> Outcome<()> {
+        self.check(id)?;
+        if self.quality_reports != reports {
+            self.quality_reports = reports;
+            self.emit(
+                None,
+                EngineEvent::QualityReportsChanged {
+                    reports: self.quality_reports.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
     pub fn snapshot(&mut self) -> UiSnapshot {
         self.purge_expired();
+        let contacts = if self.accounts.active_account().is_some() {
+            self.contact_list()
+        } else {
+            Vec::new()
+        };
         UiSnapshot {
             revision: self.revision,
             account: self.account_view(),
@@ -272,6 +449,13 @@ impl SoftphoneEngine {
             route: self.route(),
             missed_count: self.missed(),
             preview: self.pending.as_ref().map(|p| p.view.clone()),
+            accounts: self.account_summaries(),
+            contacts,
+            contact_groups: self.contact_groups.clone(),
+            voicemails: self.voicemails.clone(),
+            recordings: self.recordings.clone(),
+            recordings_permitted: self.recordings_permitted,
+            quality_reports: self.quality_reports.clone(),
         }
     }
     fn clear_preview(&mut self, req: Option<&str>) {
@@ -311,19 +495,32 @@ impl SoftphoneEngine {
             receipt.response = None;
         }
         self.cursors.clear();
-        if previous.as_ref() != self.active().ok() {
-            self.history = HistoryStore::default();
+        let boundary = previous.as_ref() != self.active().ok();
+        if boundary {
             self.calls = CallManager::default();
             self.profile = PresenceProfile::Available;
             self.token = None;
             self.invalidated = false;
             self.diagnostics = Diagnostics::default();
+            self.contacts.clear();
+            self.external_contacts.clear();
+            self.contact_groups.clear();
+            self.voicemails.clear();
+            self.recordings.clear();
+            self.recordings_permitted = false;
+            self.quality_reports.clear();
         }
         self.profile_labels = ProfileLabels::default();
         self.avatar = None;
         self.peer_avatars.clear();
         self.peer_names.clear();
         self.health = offline();
+        self.emit(
+            Some(req),
+            EngineEvent::AccountsChanged {
+                accounts: self.account_summaries(),
+            },
+        );
         self.emit(
             Some(req),
             EngineEvent::AccountChanged {
@@ -453,18 +650,30 @@ impl SoftphoneEngine {
                     return Err(import_error(ImportError::VerificationFailed));
                 }
                 let previous = self.active().ok().cloned();
+                let verified = p.verified;
+                let add_account = options.add_account;
                 let result = self.accounts.commit_persisted(
                     preview_id,
-                    p.verified,
+                    verified,
                     CommitOptions {
                         confirm_extension_identity: options.confirm_extension_identity,
                         replace: options.replace,
+                        add_account,
                     },
                     write,
                 );
                 self.clear_preview(Some(&request_id));
                 let account = result.map_err(import_error)?;
-                self.account_changed(&request_id, previous);
+                if previous.as_ref() != Some(&account.account_id) {
+                    if !add_account {
+                        if let Some(old) = &previous {
+                            self.history.clear_local_cache(old);
+                        }
+                    }
+                }
+                if previous.as_ref() != Some(&account.account_id) {
+                    self.account_changed(&request_id, previous);
+                }
                 return Ok(UiResponse::AccountState { account });
             }
             RemoveAccount {
@@ -472,10 +681,56 @@ impl SoftphoneEngine {
                 request_id,
             } => {
                 self.ensure_idle()?;
+                let previous = self.active().ok().cloned();
                 self.accounts
                     .remove_persisted(account_id.clone(), write)
                     .map_err(import_error)?;
-                self.account_changed(&request_id, Some(account_id));
+                self.history.clear_local_cache(&account_id);
+                self.account_changed(&request_id, previous);
+            }
+            SwitchAccount {
+                account_id,
+                request_id,
+            } => {
+                self.ensure_idle()?;
+                let previous = self.active().ok().cloned();
+                if previous.as_ref() == Some(&account_id) {
+                    let account = self
+                        .accounts
+                        .active_account()
+                        .cloned()
+                        .ok_or_else(|| import_error(ImportError::AccountNotFound))?;
+                    return Ok(UiResponse::AccountState { account });
+                }
+                let account = self
+                    .accounts
+                    .switch_persisted(account_id, write)
+                    .map_err(import_error)?;
+                self.account_changed(&request_id, previous);
+                return Ok(UiResponse::AccountState { account });
+            }
+            MarkVoicemailRead {
+                voicemail_id,
+                request_id,
+            } => {
+                self.active()?;
+                let mut changed = false;
+                if let Some(item) = self.voicemails.iter_mut().find(|v| v.id == voicemail_id) {
+                    if item.unread {
+                        item.unread = false;
+                        changed = true;
+                    }
+                } else {
+                    return Err(invalid());
+                }
+                if changed {
+                    self.emit(
+                        Some(&request_id),
+                        EngineEvent::VoicemailsChanged {
+                            items: self.voicemails.clone(),
+                        },
+                    );
+                }
             }
             SetPresence {
                 profile,

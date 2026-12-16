@@ -11,6 +11,8 @@ type Hooks = {
   savePath?:()=>Promise<string|null>;
   route?:()=>Promise<AudioRoute|null>;
   settings?:()=>Promise<void>;
+  screenPermission?:()=>Promise<boolean>;
+  screenSettings?:()=>Promise<void>;
   observe?:(stream:"stdin"|"stdout"|"stderr",line:string)=>void;
   // A separate inherited pipe carries native test fixtures, outside JSON.
   fixturePipe?:(pipe:Writable)=>number;
@@ -66,6 +68,8 @@ export class StdioHost implements Host{
     const path=await this.hooks.source?.(method);
     return path?this.request<string>("import_file",{path}):null;
   }
+  async prepareScreenQr(){return this.hooks.screenPermission?.()??false;}
+  async openScreenSettings(){await this.hooks.screenSettings?.();}
   async saveDiagnostics(json:string){
     const path=await this.hooks.savePath?.();
     return path?this.request<boolean>("save_diagnostics",{json,path}):false;

@@ -7,9 +7,53 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
+
+static ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn jxa_bool(call: &str) -> Option<bool> {
+    let script = format!(
+        r#"ObjC.import("Foundation");
+ObjC.bindFunction("{}", ["bool", []]);
+$.{}();"#,
+        call.strip_suffix("()").unwrap_or(call),
+        call.strip_suffix("()").unwrap_or(call)
+    );
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    match std::str::from_utf8(&out.stdout).ok()?.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Check whether this process may capture the screen. When permission has not
+/// been granted yet, trigger the system request once per host process and
+/// report false so the UI can ask the user to restart after enabling it.
+pub fn prepare_screen_access() -> bool {
+    match jxa_bool("CGPreflightScreenCaptureAccess()") {
+        Some(true) => true,
+        Some(false) => {
+            if !ACCESS_REQUESTED.swap(true, Ordering::AcqRel) {
+                let _ = jxa_bool("CGRequestScreenCaptureAccess()");
+            }
+            false
+        }
+        // If preflight cannot be checked, let screencapture try as a fallback.
+        None => true,
+    }
+}
 
 fn decode_qr_image(path: &Path) -> Result<Vec<Zeroizing<String>>, ()> {
     let jxa = r#"
@@ -79,6 +123,9 @@ fn temporary_dir() -> Result<PathBuf, ()> {
 /// Capture the current displays and return any QR payloads found. Returns an
 /// empty list when no QR is visible or screen capture is unavailable.
 pub fn scan_screen() -> Result<Vec<Zeroizing<String>>, ()> {
+    if !prepare_screen_access() {
+        return Ok(Vec::new());
+    }
     let dir = temporary_dir()?;
     let result = scan_in(&dir);
     let _ = fs::remove_dir_all(&dir);

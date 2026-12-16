@@ -15,6 +15,8 @@ import { duration, phase, hold, peer, sanitizeDial } from "./models";
 export interface Host extends Transport {
   onEvents?(listener: () => void): () => void;
   pickSource(method: "file" | "camera" | "screen" | "link" | "share" | "drop"): Promise<string | null>;
+  prepareScreenQr(): Promise<boolean>;
+  openScreenSettings(): Promise<void>;
   saveDiagnostics(json: string): Promise<boolean>;
   testMicrophone(): Promise<boolean>;
   openSettings(): Promise<void>;

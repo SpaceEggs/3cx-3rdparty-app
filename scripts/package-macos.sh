@@ -79,10 +79,19 @@ plutil -replace CFBundleExecutable -string "$EXE" "$BUNDLE/Contents/Info.plist"
 plutil -lint "$BUNDLE/Contents/Info.plist"
 python3 "$ROOT/scripts/audit-macos.py" "$BUNDLE" "$MODE"
 BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$BUNDLE/Contents/Info.plist")
-if [[ $MODE == gui ]]; then
-    codesign --force --sign - --identifier "$BUNDLE_ID" "$MAC/SoftphoneAppKit"
+# Reuse a local development identity when present so macOS TCC grants (screen
+# capture, microphone) survive rebuilds; allow explicit override or ad-hoc.
+IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$IDENTITY" ]]; then
+    if [[ $MODE != host ]]; then
+        IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/{print $2; exit}')"
+    fi
+    IDENTITY="${IDENTITY:--}"
 fi
-codesign --force --sign - "$BUNDLE"
+if [[ $MODE == gui ]]; then
+    codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$MAC/SoftphoneAppKit"
+fi
+codesign --force --sign "$IDENTITY" "$BUNDLE"
 codesign --verify --deep --strict "$BUNDLE"
 python3 "$ROOT/scripts/audit-macos.py" "$BUNDLE" "$MODE" --signed
 if [[ -e "$OUT/Softphone.app" ]]; then mv "$OUT/Softphone.app" "$STAGE/previous.app"; fi

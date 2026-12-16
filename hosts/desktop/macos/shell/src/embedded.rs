@@ -142,6 +142,21 @@ impl Native {
         };
         serde_json::to_value(owner()?.choose_output(route)).map_err(|_| unavailable())
     }
+    pub async fn prepare_screen_qr() -> Result<bool, String> {
+        blocking(crate::screen_qr::prepare_screen_access)
+            .await
+            .map_err(|_| unavailable())
+    }
+    pub async fn open_screen_settings() -> Result<(), String> {
+        if !open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        )
+        .await
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
 }
 
 // #[module] normally camel-cases everything. Keep both legacy RPC names
@@ -172,6 +187,8 @@ impl Module for Softphone {
         named(4, "testMicrophone"),
         named(5, "openSettings"),
         named(6, "chooseOutput"),
+        named(7, "prepareScreenQr"),
+        named(8, "openScreenSettings"),
     ];
 }
 pub fn launch(contents: &Path, rt: SoftphoneDesktopRuntime) -> super::Result<()> {

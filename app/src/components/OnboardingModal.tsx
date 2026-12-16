@@ -1,4 +1,5 @@
 import { signal, View } from "nsh";
+import { Application } from "nsh/desktop";
 import {
   attempt,
   host,
@@ -39,13 +40,23 @@ export function Welcome() {
 }
 export function OnboardingModal() {
   const confirmed = signal<string | null>(null),
-    busy = signal(false);
+    busy = signal(false),
+    screenPermission = signal(false);
   async function pick(method: Parameters<Host["pickSource"]>[0]) {
     if (busy()) return;
     busy.set(true);
     confirmed.set(null);
     let handle: string | null | undefined;
     if (method === "screen") {
+      screenPermission.set(false);
+      notice.set("正在检查屏幕录制权限…");
+      const allowed = await attempt(() => host().prepareScreenQr());
+      if (!allowed) {
+        screenPermission.set(true);
+        notice.set("需要屏幕录制权限：请在“系统设置 → 隐私与安全性 → 屏幕录制”中允许 Softphone，然后点击“重启应用”再重新扫码。");
+        busy.set(false);
+        return;
+      }
       notice.set("正在识别屏幕上的二维码…");
       hideMainWindow();
       await new Promise((resolve) => setTimeout(resolve, 450));
@@ -55,8 +66,9 @@ export function OnboardingModal() {
         showMainWindow();
       }
       if (handle) notice.set("");
-      else notice.set("未在屏幕中找到二维码。首次使用请在“系统设置 → 隐私与安全性 → 屏幕录制”中允许本应用后重试。");
+      else notice.set("未在屏幕中找到二维码，请确认二维码当前正在屏幕上显示后重试。");
     } else {
+      screenPermission.set(false);
       notice.set("");
       handle = await attempt(() => host().pickSource(method));
     }
@@ -109,6 +121,17 @@ export function OnboardingModal() {
         else={
           <View style={{ gap: 12 }}>
             <Label small>配置仅由本机处理，不会经由浏览器或剪贴板外传。</Label>
+            <If when={screenPermission()}>
+              <View style={{ gap: 8 }}>
+                <Label small>开启屏幕录制权限后，macOS 需要重启应用才能生效。</Label>
+                <Button
+                  label="打开屏幕录制设置"
+                  disabled={busy()}
+                  action={() => attempt(() => host().openScreenSettings())}
+                />
+                <Button label="重启应用" tone="primary" disabled={busy()} action={() => Application.restart()} />
+              </View>
+            </If>
             <Button label="选择配置文件" tone="primary" disabled={busy()} action={() => pick("file")} />
             <If
               when={phone}

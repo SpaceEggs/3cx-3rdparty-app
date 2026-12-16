@@ -107,6 +107,22 @@ fn call(rt: &SoftphoneDesktopRuntime, method: &str, arg: &Value) -> Result<Value
             }
             Err(())
         }
+        "prepareScreenQr" => Ok(json!(crate::screen_qr::prepare_screen_access())),
+        "openScreenSettings" => {
+            let status = Command::new("/usr/bin/open")
+                .arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|_| ())?;
+            if !status.success() {
+                return Err(());
+            }
+            Ok(Value::Null)
+        }
         "pickSource" if text()? == "link" => match prompt_link()? {
             Some(url) => Ok(json!(rt.import_provisioning_url(&url).map_err(|_| ())?)),
             None => Ok(Value::Null),

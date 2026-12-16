@@ -84,8 +84,12 @@ fn main() {
         "src/components/HistoryPanel.tsx",
         "src/components/OnboardingModal.tsx",
         "src/components/PresenceControl.tsx",
+        "src/components/RecordingsPanel.tsx",
         "src/components/SettingsPanel.tsx",
+        "src/components/Sidebar.tsx",
+        "src/components/TeamPanel.tsx",
         "src/components/TransferSheet.tsx",
+        "src/components/VoicemailPanel.tsx",
     ] {
         let src = app.join(file);
         println!("cargo:rerun-if-changed={}", src.display());

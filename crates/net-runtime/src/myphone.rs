@@ -1806,9 +1806,10 @@ pub fn parse_provisioning_target(raw: &str) -> Result<(String, u16, String), MyP
     {
         return Err(MyPhoneError::Protocol);
     }
-    let rest = extracted
-        .strip_prefix("https://")
-        .ok_or(MyPhoneError::Protocol)?;
+    let (scheme, rest) = extracted.split_once("://").ok_or(MyPhoneError::Protocol)?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(MyPhoneError::Protocol);
+    }
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => return Err(MyPhoneError::Protocol),
@@ -1845,6 +1846,7 @@ pub fn parse_provisioning_target(raw: &str) -> Result<(String, u16, String), MyP
     let path_only = path_and_query.split('?').next().unwrap_or(path_and_query);
     let lower_path = path_only.to_ascii_lowercase();
     let allowed_path = lower_path.starts_with("/provisioning/")
+        || lower_path.starts_with("/p/")
         || lower_path.starts_with("/p1/")
         || lower_path.ends_with(".3cxconfig");
     if !allowed_path || path_only.split('/').any(|seg| seg == "..") {
@@ -4370,6 +4372,10 @@ mod tests {
         assert_eq!(
             parse_provisioning_target(r#"{"url":"https://pbx.example:8443/p1/token123"}"#).unwrap(),
             ("pbx.example".to_owned(), 8443, "/p1/token123".to_owned())
+        );
+        assert_eq!(
+            parse_provisioning_target("HTTPS://pbx.example:5001/P/token123/456").unwrap(),
+            ("pbx.example".to_owned(), 5001, "/P/token123/456".to_owned())
         );
         // Reject cleartext HTTP, userinfo, traversal, and unrelated paths.
         assert!(

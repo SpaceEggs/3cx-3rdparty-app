@@ -99,7 +99,9 @@ fn prompt_link() -> Result<Option<Zeroizing<String>>> {
     let text = Zeroizing::new(
         std::str::from_utf8(&out.stdout)
             .map_err(|_| ())?
-            .trim()
+            .split_whitespace()
+            .collect::<String>()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'))
             .to_owned(),
     );
     Ok((!text.is_empty()).then_some(text))

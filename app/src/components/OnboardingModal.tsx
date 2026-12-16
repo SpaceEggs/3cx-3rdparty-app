@@ -18,7 +18,7 @@ import { Button, Label, Sheet, dismiss } from "./Common";
 function hostErrorText(error: unknown) {
   const code = error instanceof Error ? error.message : "";
   if (code === "link.invalid_url")
-    return "配置链接格式无效，请粘贴 https:// 开头且路径包含 /provisioning/ 的 3CX 配置链接。";
+    return "配置链接格式无效，请粘贴 https:// 开头、路径包含 /provisioning/ 或 /p/ 的 3CX 配置链接。";
   if (code === "link.network") return "无法连接配置服务器，请检查网络连接后重试。";
   if (code.startsWith("link.http."))
     return "配置服务器返回 HTTP " + code.slice("link.http.".length) + "，该链接可能已失效或过期。";

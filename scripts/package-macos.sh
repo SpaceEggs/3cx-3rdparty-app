@@ -79,8 +79,8 @@ plutil -replace CFBundleExecutable -string "$EXE" "$BUNDLE/Contents/Info.plist"
 plutil -lint "$BUNDLE/Contents/Info.plist"
 python3 "$ROOT/scripts/audit-macos.py" "$BUNDLE" "$MODE"
 BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$BUNDLE/Contents/Info.plist")
-# Reuse a local development identity when present so macOS TCC grants (screen
-# capture, microphone) survive rebuilds; allow explicit override or ad-hoc.
+# Reuse a local development identity when present so macOS TCC grants
+# (microphone, etc.) survive rebuilds; allow explicit override or ad-hoc.
 IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "$IDENTITY" ]]; then
     if [[ $MODE != host ]]; then

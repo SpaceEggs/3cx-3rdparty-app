@@ -36,7 +36,6 @@ import {
   refresh,
   start,
   send,
-  bindMainWindow,
   os,
   incoming,
   recordingsPermitted,
@@ -212,7 +211,6 @@ mount(() => {
     main?.show();
     main?.focus();
   };
-  bindMainWindow(reveal, () => main?.hide());
   cleanup(Application.on("reopen", reveal));
   try {
     cleanup(Notifications.on("press", reveal));

@@ -14,27 +14,13 @@ import { duration, phase, hold, peer, sanitizeDial } from "./models";
 // Host pickers register sources directly with the engine and return opaque handles only.
 export interface Host extends Transport {
   onEvents?(listener: () => void): () => void;
-  pickSource(method: "file" | "camera" | "screen" | "link" | "share" | "drop"): Promise<string | null>;
-  prepareScreenQr(): Promise<boolean>;
-  openScreenSettings(): Promise<void>;
+  pickSource(method: "file" | "camera" | "image" | "link" | "share" | "drop"): Promise<string | null>;
   saveDiagnostics(json: string): Promise<boolean>;
   testMicrophone(): Promise<boolean>;
   openSettings(): Promise<void>;
   chooseOutput(): Promise<AudioRoute | null>;
 }
 export const host = () => nativeModule<Host>("host/softphone");
-let revealMain: () => void = () => {};
-let concealMain: () => void = () => {};
-export function bindMainWindow(show: () => void, hide: () => void) {
-  revealMain = show;
-  concealMain = hide;
-}
-export function hideMainWindow() {
-  concealMain();
-}
-export function showMainWindow() {
-  revealMain();
-}
 export const os = platform.os,
   phone = mobile(os);
 export const appearance = signal<"系统" | "浅色" | "深色">("系统");

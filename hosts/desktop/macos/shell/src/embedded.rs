@@ -40,12 +40,26 @@ impl Native {
         .map_err(|_| unavailable())?
     }
     pub async fn pick_source(method: String) -> Result<Option<String>, String> {
-        if method == "screen" {
-            let candidates = blocking(crate::screen_qr::scan_screen)
+        if method == "image" {
+            let filter = FileFilter::new(
+                "图片",
+                ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"],
+            );
+            let Some(mut files) = pick_paths(OpenDialog::files().filter(filter))
                 .await
-                .map_err(|_| unavailable())?;
-            if candidates.is_empty() {
+                .map_err(|_| unavailable())?
+            else {
                 return Ok(None);
+            };
+            let Some(path) = files.pop() else {
+                return Ok(None);
+            };
+            let candidates = blocking(move || crate::qr_image::decode_qr_image(&path))
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| "image.no_qr".to_owned())?;
+            if candidates.is_empty() {
+                return Err("image.no_qr".to_owned());
             }
             let rt = owner()?;
             return blocking(move || {
@@ -144,21 +158,6 @@ impl Native {
         };
         serde_json::to_value(owner()?.choose_output(route)).map_err(|_| unavailable())
     }
-    pub async fn prepare_screen_qr() -> Result<bool, String> {
-        blocking(crate::screen_qr::prepare_screen_access)
-            .await
-            .map_err(|_| unavailable())
-    }
-    pub async fn open_screen_settings() -> Result<(), String> {
-        if !open_url(
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-        )
-        .await
-        {
-            return Err(unavailable());
-        }
-        Ok(())
-    }
 }
 
 // #[module] normally camel-cases everything. Keep both legacy RPC names
@@ -189,8 +188,6 @@ impl Module for Softphone {
         named(4, "testMicrophone"),
         named(5, "openSettings"),
         named(6, "chooseOutput"),
-        named(7, "prepareScreenQr"),
-        named(8, "openScreenSettings"),
     ];
 }
 pub fn launch(contents: &Path, rt: SoftphoneDesktopRuntime) -> super::Result<()> {

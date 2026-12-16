@@ -4,9 +4,9 @@
 //! embedded manifest builds the registry into the application itself.
 #[cfg(embedded)]
 mod embedded;
+mod qr_image;
 #[cfg(not(embedded))]
 mod runner;
-mod screen_qr;
 use audio_engine::{AudioIo, CpalAudioIo};
 use host_desktop::{Desktop, NativeAdapter, Permission};
 use secure_store::MacOsKeychainVault;

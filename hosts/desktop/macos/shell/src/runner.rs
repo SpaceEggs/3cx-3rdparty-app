@@ -60,6 +60,27 @@ fn panel(save: bool) -> Result<Option<PathBuf>> {
     Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }
 
+fn panel_image() -> Result<Option<PathBuf>> {
+    let script = r#"try
+        POSIX path of (choose file with prompt "选择包含 3CX 二维码的图片" of type {"public.image"})
+    on error number -128
+        ""
+    end try"#;
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| ())?;
+    if !out.status.success() {
+        return Err(());
+    }
+    let path = std::str::from_utf8(&out.stdout)
+        .map_err(|_| ())?
+        .trim_end_matches('\n');
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
 fn prompt_link() -> Result<Option<Zeroizing<String>>> {
     let script = r#"try
         text returned of (display dialog "粘贴 3CX 配置链接 (https://...)" default answer "" with title "通过链接导入" buttons {"取消", "导入"} default button "导入")
@@ -110,36 +131,24 @@ fn call(
                 None => Ok(Value::Null),
             }
         }
-        "pickSource" if text()? == "screen" => {
-            let candidates = crate::screen_qr::scan_screen().map_err(|_| host_error())?;
-            if candidates.is_empty() {
-                return Ok(Value::Null);
-            }
-            let mut last_error = "link.invalid_payload".to_owned();
-            for qr in candidates {
-                match rt.import_provisioning_url_detailed(&qr) {
-                    Ok(handle) => return Ok(json!(handle)),
-                    Err(e) => last_error = e.code(),
+        "pickSource" if text()? == "image" => match panel_image().map_err(|_| host_error())? {
+            Some(path) => {
+                let candidates = crate::qr_image::decode_qr_image(&path)
+                    .map_err(|_| "image.no_qr".to_owned())?;
+                if candidates.is_empty() {
+                    return Err("image.no_qr".to_owned());
                 }
+                let mut last_error = "link.invalid_payload".to_owned();
+                for qr in candidates {
+                    match rt.import_provisioning_url_detailed(&qr) {
+                        Ok(handle) => return Ok(json!(handle)),
+                        Err(e) => last_error = e.code(),
+                    }
+                }
+                Err(last_error)
             }
-            Err(last_error)
-        }
-        "prepareScreenQr" => Ok(json!(crate::screen_qr::prepare_screen_access())),
-        "openScreenSettings" => {
-            let status = Command::new("/usr/bin/open")
-                .arg(
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                )
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|_| host_error())?;
-            if !status.success() {
-                return Err(host_error());
-            }
-            Ok(Value::Null)
-        }
+            None => Ok(Value::Null),
+        },
         "pickSource" if text()? == "link" => {
             match prompt_link().map_err(|_| "link.dialog_failed".to_owned())? {
                 Some(url) => match rt.import_provisioning_url_detailed(&url) {

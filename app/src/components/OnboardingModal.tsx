@@ -6,6 +6,8 @@ import {
   state,
   send,
   notice,
+  hideMainWindow,
+  showMainWindow,
   current,
   tab,
   modal,
@@ -41,16 +43,24 @@ export function OnboardingModal() {
   async function pick(method: Parameters<Host["pickSource"]>[0]) {
     if (busy()) return;
     busy.set(true);
-    if (method === "screen") notice.set("正在识别屏幕上的二维码…");
-    else notice.set("");
     confirmed.set(null);
-    const handle = await attempt(() => host().pickSource(method));
-    if (handle) {
+    let handle: string | null | undefined;
+    if (method === "screen") {
+      notice.set("正在识别屏幕上的二维码…");
+      hideMainWindow();
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      try {
+        handle = await attempt(() => host().pickSource(method));
+      } finally {
+        showMainWindow();
+      }
+      if (handle) notice.set("");
+      else notice.set("未在屏幕中找到二维码。首次使用请在“系统设置 → 隐私与安全性 → 屏幕录制”中允许本应用后重试。");
+    } else {
       notice.set("");
-      await send({ type: "previewImport", source_handle: handle });
-    } else if (method === "screen") {
-      notice.set("未在屏幕中找到二维码。首次使用请在“系统设置 → 隐私与安全性 → 屏幕录制”中允许本应用后重试。");
+      handle = await attempt(() => host().pickSource(method));
     }
+    if (handle) await send({ type: "previewImport", source_handle: handle });
     busy.set(false);
   }
   async function cancel() {

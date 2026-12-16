@@ -21,6 +21,18 @@ export interface Host extends Transport {
   chooseOutput(): Promise<AudioRoute | null>;
 }
 export const host = () => nativeModule<Host>("host/softphone");
+let revealMain: () => void = () => {};
+let concealMain: () => void = () => {};
+export function bindMainWindow(show: () => void, hide: () => void) {
+  revealMain = show;
+  concealMain = hide;
+}
+export function hideMainWindow() {
+  concealMain();
+}
+export function showMainWindow() {
+  revealMain();
+}
 export const os = platform.os,
   phone = mobile(os);
 export const appearance = signal<"系统" | "浅色" | "深色">("系统");

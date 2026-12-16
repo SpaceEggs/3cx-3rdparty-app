@@ -211,17 +211,17 @@ impl SoftphoneDesktopRuntime {
                     .first()
                     .map(|(state, _)| state.account_id.clone())
             });
-            let state = active.as_ref().and_then(|id| {
+            let active_entry = active.as_ref().and_then(|id| {
                 hydrated
                     .accounts
                     .iter()
                     .find(|(state, _)| &state.account_id == id)
-                    .map(|(state, _)| state.clone())
+                    .cloned()
             });
-            let resumed = if let (Some(config), Some(state)) = (&self.config, state) {
+            let resumed = if let (Some(config), Some((state, guid))) = (&self.config, active_entry) {
                 let credential = c.host.vault().load(&state.account_id)?.ok_or(Storage)?;
                 credential
-                    .transport_account(state.preview.clone(), None)?
+                    .transport_account(state.preview.clone(), guid)?
                     .map(|account| Connection::start(config, account))
                     .transpose()?
             } else {
@@ -244,7 +244,9 @@ impl SoftphoneDesktopRuntime {
             return Ok(());
         };
         let credential = c.host.vault().load(&active.account_id)?.ok_or(Storage)?;
-        let Some(account) = credential.transport_account(active.preview.clone(), None)? else {
+        let Some(account) = credential
+            .transport_account(active.preview.clone(), c.host.active_ext_guid())?
+        else {
             return Ok(());
         };
         let conn = Connection::start(config, account)?;

@@ -219,6 +219,9 @@ impl<
             .lock()
             .restore_desktop_accounts(accounts, active, history)?)
     }
+    pub fn active_ext_guid(&self) -> Option<String> {
+        self.lock().active_ext_guid()
+    }
     pub fn restore_history_if_missing(
         &self,
         generation: u64,

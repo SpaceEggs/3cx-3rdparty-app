@@ -277,6 +277,10 @@ impl SoftphoneEngine {
         let id = state.account_id.clone();
         self.restore_desktop_accounts(vec![(state, guid)], Some(id), history)
     }
+    /// Native transport needs the extension GUID even for a switched-in account.
+    pub fn active_ext_guid(&self) -> Option<String> {
+        self.accounts.active_ext_guid()
+    }
     pub fn restore_desktop_accounts(
         &mut self,
         accounts: Vec<(AccountState, Option<String>)>,

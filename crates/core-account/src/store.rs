@@ -105,6 +105,13 @@ impl AccountStore {
     pub fn active_id(&self) -> Option<&AccountId> {
         self.active.as_ref()
     }
+    pub fn active_ext_guid(&self) -> Option<String> {
+        let active = self.active.as_ref()?;
+        self.entries
+            .iter()
+            .find(|entry| &entry.state.account_id == active)
+            .and_then(|entry| entry.ext_guid.clone())
+    }
     pub fn list_accounts(&self) -> impl Iterator<Item = &AccountState> {
         self.entries.iter().map(|entry| &entry.state)
     }

@@ -437,10 +437,12 @@ fn multi_account_add_switch_and_remove_keep_one_active() {
     assert_eq!(store.list_accounts().count(), 2);
     assert_eq!(store.active_account(), Some(&second));
     assert_eq!(store.active_id(), Some(&second.account_id));
+    assert_eq!(store.active_ext_guid().as_deref(), Some("guid-b"));
     let switched = store.switch_account(first.account_id.clone()).unwrap();
     assert_eq!(switched, first);
     assert_eq!(store.active_account(), Some(&first));
     assert_eq!(store.active_id(), Some(&first.account_id));
+    assert_eq!(store.active_ext_guid().as_deref(), Some("guid-a"));
     assert_eq!(
         store.switch_account(AccountId("f".repeat(32))),
         Err(AccountNotFound)

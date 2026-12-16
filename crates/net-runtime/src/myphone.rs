@@ -115,6 +115,7 @@ pub struct RemoteUpdate {
     pub presence: PresenceProfile,
     pub labels: ProfileLabels,
     pub history_hint: bool,
+    pub workspace_hint: bool,
     pub avatars_changed: bool,
 }
 
@@ -604,6 +605,248 @@ impl MyPhoneClient {
         Err(MyPhoneError::Auth)
     }
 
+    /// Open the session and fetch the WS notification stream, profile, group
+    /// catalog, voicemails, recordings and history concurrently in one round-trip.
+    pub fn fetch_bootstrap(
+        &mut self,
+        account_id: &AccountId,
+        extension_fallback: &str,
+    ) -> Result<BootstrapResult, MyPhoneError> {
+        let mut rotated = None;
+        'attempt: for attempt in 0..2 {
+            self.close();
+            if let Some(r) = self.open_session()? {
+                rotated = Some(r);
+            }
+            self.params = SystemParameters::default();
+            self.profiles.clear();
+            self.groups.clear();
+            self.group_catalog.clear();
+            self.my_groups.clear();
+            self.can_see_recordings = false;
+            self.current_profile = None;
+            self.override_profile = None;
+            self.has_override = false;
+            let session = self.session.as_ref().ok_or(MyPhoneError::Auth)?;
+            let key = session.key.expose_secret().to_owned();
+            let pass = session.pass.expose_secret().to_owned();
+            let host = self.host.clone();
+            let port = self.port;
+            let tls = self.tls.clone();
+            let ws_path = format!(
+                "/ws/webclient?sessionId={}&pass={}",
+                percent_encode(&key),
+                percent_encode(&pass)
+            );
+            let dn_owner = self
+                .extension_number
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let t = extension_fallback.trim();
+                    (!t.is_empty()).then_some(t)
+                })
+                .map(str::to_owned);
+            let post = PostContext {
+                host: host.clone(),
+                port,
+                tls: tls.clone(),
+                session_key: key,
+            };
+            let payloads = [
+                encode_get_system_parameters(),
+                encode_get_my_info(),
+                encode_get_group_infos(),
+                encode_get_voice_mails(0, 100),
+                encode_get_recordings(0, 100),
+                encode_get_call_history(dn_owner.as_deref(), 200, 0),
+            ];
+            let (ws_res, params_res, info_res, groups_res, voice_res, rec_res, hist_res) =
+                std::thread::scope(|scope| {
+                    let ws_host = host.clone();
+                    let ws_tls = tls.clone();
+                    let ws_port = port;
+                    let ws_path = ws_path.clone();
+                    let ws_handle = scope.spawn(move || -> Result<WsStream, MyPhoneError> {
+                        let mut ws = WsStream::connect(&ws_host, ws_port, &ws_tls, &ws_path)?;
+                        wait_for_ws_start(&mut ws, IO_TIMEOUT)?;
+                        Ok(ws)
+                    });
+                    let ctx = post.clone();
+                    let handles = payloads.map(|payload| {
+                        let ctx = ctx.clone();
+                        scope.spawn(move || ctx.post_mp(&payload))
+                    });
+                    let [h0, h1, h2, h3, h4, h5] = handles;
+                    let join = |res: std::thread::Result<Result<Vec<u8>, MyPhoneError>>| {
+                        res.unwrap_or(Err(MyPhoneError::Protocol))
+                    };
+                    (
+                        ws_handle.join().unwrap_or(Err(MyPhoneError::Protocol)),
+                        join(h0.join()),
+                        join(h1.join()),
+                        join(h2.join()),
+                        join(h3.join()),
+                        join(h4.join()),
+                        join(h5.join()),
+                    )
+                });
+            let mut ws = match ws_res {
+                Ok(ws) => ws,
+                Err(MyPhoneError::Auth) if attempt == 0 => {
+                    self.session = None;
+                    continue 'attempt;
+                }
+                Err(e) => return Err(e),
+            };
+            let bodies = [
+                &params_res,
+                &info_res,
+                &groups_res,
+                &voice_res,
+                &rec_res,
+                &hist_res,
+            ];
+            if bodies.iter().any(|r| matches!(r, Err(MyPhoneError::Auth))) && attempt == 0 {
+                ws.close();
+                self.session = None;
+                continue 'attempt;
+            }
+            let params_body = match params_res {
+                Ok(b) => b,
+                Err(e) => {
+                    ws.close();
+                    return Err(e);
+                }
+            };
+            let info_body = match info_res {
+                Ok(b) => b,
+                Err(e) => {
+                    ws.close();
+                    return Err(e);
+                }
+            };
+            self.apply_parameters(&params_body);
+            let mut got_info = false;
+            if let Some(update) = decode_my_info_update(&info_body)? {
+                self.apply_my_info_update(update);
+                got_info = true;
+            }
+            if !got_info {
+                if !decode_ack_ok(&info_body)? {
+                    ws.close();
+                    return Err(MyPhoneError::Protocol);
+                }
+                let deadline = Instant::now() + IO_TIMEOUT;
+                let mut retry_auth = false;
+                while Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match ws.read_message(remaining.min(Duration::from_millis(500))) {
+                        Ok(None) => continue,
+                        Ok(Some(WsMessage::Text(t))) => {
+                            if t == "NOT AUTH" || t == "STOP" {
+                                retry_auth = true;
+                                break;
+                            }
+                        }
+                        Ok(Some(WsMessage::Binary(bytes))) => {
+                            self.apply_parameters(&bytes);
+                            self.apply_group_updates(&bytes);
+                            if let Some(update) = decode_my_info_update(&bytes)? {
+                                self.apply_my_info_update(update);
+                                if !self.profiles.is_empty() || self.current_profile.is_some() {
+                                    got_info = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(MyPhoneError::Auth) => {
+                            retry_auth = true;
+                            break;
+                        }
+                        Err(e) => {
+                            ws.close();
+                            if attempt == 0 {
+                                self.session = None;
+                                continue 'attempt;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                if retry_auth {
+                    ws.close();
+                    if attempt == 0 {
+                        self.session = None;
+                        continue 'attempt;
+                    }
+                    return Err(MyPhoneError::Auth);
+                }
+                if !got_info {
+                    ws.close();
+                    return Err(MyPhoneError::Protocol);
+                }
+            }
+            if let Ok(groups_body) = groups_res {
+                if let Some(mut snapshot) = decode_group_infos(&groups_body)? {
+                    snapshot.recordings_permitted |= self.can_see_recordings;
+                    self.can_see_recordings = snapshot.recordings_permitted;
+                    self.group_catalog = snapshot.groups;
+                }
+            }
+            let voicemails = voice_res
+                .ok()
+                .and_then(|body| decode_voice_mails(&body).ok().flatten());
+            let recordings = if self.can_see_recordings {
+                rec_res
+                    .ok()
+                    .and_then(|body| {
+                        decode_recordings(&body, self.extension_number.as_deref())
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let history = hist_res.ok().and_then(|body| {
+                let decoded = decode_call_history_full(&body, account_id).ok().flatten()?;
+                Some(decoded)
+            });
+            let history_data = if let Some(decoded) = history {
+                for (peer, img) in decoded.images {
+                    self.record_peer_image(&peer, &img);
+                }
+                for row in &decoded.items {
+                    if !row.anonymous && !row.peer_number.is_empty() {
+                        if let Some(name) = row.peer_name.as_deref() {
+                            if !self.peer_names.contains_key(&row.peer_number) {
+                                self.record_peer_name(&row.peer_number, name);
+                            }
+                        }
+                    }
+                }
+                Some((decoded.items, decoded.quality_reports))
+            } else {
+                None
+            };
+            self.ws = Some(ws);
+            self.last_ws_activity = Instant::now();
+            let presence = self.active_presence().unwrap_or(PresenceProfile::Available);
+            let labels = self.profile_labels();
+            return Ok(BootstrapResult {
+                presence,
+                labels,
+                rotated,
+                voicemails,
+                recordings,
+                recordings_permitted: self.can_see_recordings,
+                history: history_data,
+            });
+        }
+        Err(MyPhoneError::Auth)
+    }
+
     /// Sleep until a server push, a local command, history debounce or idle expiry.
     #[cfg(unix)]
     pub fn wait_remote_update(
@@ -663,8 +906,10 @@ impl MyPhoneClient {
                 let params_changed = self.apply_parameters(&bytes);
                 let mut avatars_changed = self.apply_group_updates(&bytes);
                 let mut history_hint = false;
+                let mut workspace_hint = false;
                 let mut presence_changed = false;
                 if let Some(update) = decode_my_info_update(&bytes)? {
+                    workspace_hint = update.voice_mail_hint;
                     let (hist, av) = self.apply_my_info_update(update);
                     history_hint = hist;
                     avatars_changed |= av;
@@ -677,6 +922,7 @@ impl MyPhoneClient {
                     presence: self.active_presence().unwrap_or(PresenceProfile::Available),
                     labels: self.profile_labels(),
                     history_hint,
+                    workspace_hint,
                     avatars_changed,
                 }))
             }
@@ -858,6 +1104,35 @@ impl MyPhoneClient {
         Err(MyPhoneError::Auth)
     }
 
+    pub fn fetch_transcription(
+        &mut self,
+        id: i32,
+    ) -> Result<(Option<String>, Option<SecretString>), MyPhoneError> {
+        let mut rotated = None;
+        for attempt in 0..2 {
+            if !self.is_connected() {
+                let (_, _, r) = self.fetch_presence()?;
+                if r.is_some() {
+                    rotated = r;
+                }
+            }
+            match self.mp_post_once(&encode_get_transcription(id)) {
+                Ok((raw, r2)) => {
+                    if r2.is_some() {
+                        rotated = r2;
+                    }
+                    return Ok((decode_transcription(&raw)?, rotated));
+                }
+                Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
+                    self.close();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(MyPhoneError::Auth)
+    }
+
     /// Resolve own and discovered peer `ContactImage` URLs into validated `data:image/...` URIs.
     pub fn resolve_avatars(&mut self) -> (Option<String>, BTreeMap<String, String>) {
         if let Some(raw) = self.own_contact_image.clone() {
@@ -878,6 +1153,11 @@ impl MyPhoneClient {
             }
         }
         self.peer_avatars = peers;
+        (self.avatar.clone(), self.peer_avatars.clone())
+    }
+
+    /// Return already-resolved avatar maps without triggering downloads.
+    pub fn cached_avatars(&self) -> (Option<String>, BTreeMap<String, String>) {
         (self.avatar.clone(), self.peer_avatars.clone())
     }
 
@@ -1198,67 +1478,51 @@ impl MyPhoneClient {
         fetched
     }
 
+    fn image_context(&self) -> ImageContext {
+        ImageContext {
+            host: self.host.clone(),
+            port: self.port,
+            tls: self.tls.clone(),
+            access_token: self
+                .access_token
+                .as_ref()
+                .map(|(t, _)| t.expose_secret().to_owned()),
+            session_key: self
+                .session
+                .as_ref()
+                .map(|s| s.key.expose_secret().to_owned()),
+        }
+    }
+
     fn download_image_data_url(&self, raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
+        self.image_context().fetch(raw)
+    }
+
+    /// Snapshot everything needed to resolve avatars on a background thread.
+    pub fn avatar_resolver(
+        &self,
+        existing: &BTreeMap<String, String>,
+        own_existing: Option<&str>,
+    ) -> AvatarResolver {
+        let own_raw = if own_existing.is_some() {
+            None
+        } else {
+            self.own_contact_image.clone()
+        };
+        let peers = self
+            .peer_contact_images
+            .iter()
+            .take(MAX_PEER_AVATARS)
+            .filter(|(peer, _)| !existing.contains_key(*peer))
+            .map(|(peer, raw)| (peer.clone(), raw.clone()))
+            .collect();
+        AvatarResolver {
+            ctx: self.image_context(),
+            own_raw,
+            own_existing: own_existing.map(str::to_owned),
+            peers,
+            existing: existing.clone(),
         }
-        if let Some(data) = sanitize_inline_image_data_url(trimmed) {
-            return Some(data);
-        }
-        let mut target = resolve_https_image_target(&self.host, self.port, trimmed)?;
-        for _ in 0..3 {
-            let same_origin = target.0.eq_ignore_ascii_case(&self.host) && target.1 == self.port;
-            let mut headers: Vec<(&str, &str)> = vec![("Accept", "image/*")];
-            if same_origin {
-                headers.push(("ngsw-bypass", "bypass"));
-            }
-            let Ok((status, location, body)) =
-                self.https_get(&target.0, target.1, &target.2, &headers, MAX_AVATAR_BYTES)
-            else {
-                return None;
-            };
-            let (status, location, body) = if same_origin && matches!(status, 401 | 403) {
-                let auth_val = self
-                    .access_token
-                    .as_ref()
-                    .map(|(t, _)| Zeroizing::new(format!("Bearer {}", t.expose_secret())));
-                let sess_val = self
-                    .session
-                    .as_ref()
-                    .map(|s| Zeroizing::new(s.key.expose_secret().to_owned()));
-                let mut auth_headers = headers.clone();
-                if let Some(a) = &auth_val {
-                    auth_headers.push(("Authorization", a.as_str()));
-                }
-                if let Some(s) = &sess_val {
-                    auth_headers.push(("MyPhoneSession", s.as_str()));
-                }
-                match self.https_get(
-                    &target.0,
-                    target.1,
-                    &target.2,
-                    &auth_headers,
-                    MAX_AVATAR_BYTES,
-                ) {
-                    Ok(res) => res,
-                    Err(_) => return None,
-                }
-            } else {
-                (status, location, body)
-            };
-            if matches!(status, 301 | 302 | 307 | 308) {
-                let loc = location?;
-                target = resolve_https_image_target(&target.0, target.1, &loc)?;
-                continue;
-            }
-            if status != 200 || body.is_empty() || body.len() > MAX_AVATAR_BYTES {
-                return None;
-            }
-            let mime = detect_image_mime(&body)?;
-            return Some(format!("data:{mime};base64,{}", base64_encode(&body)));
-        }
-        None
     }
 
     fn active_profile_id(&self) -> Option<i32> {
@@ -1475,17 +1739,6 @@ impl MyPhoneClient {
             }
         }
         parse_http_response(&raw)
-    }
-
-    fn https_get(
-        &self,
-        host: &str,
-        port: u16,
-        path: &str,
-        headers: &[(&str, &str)],
-        max_body: usize,
-    ) -> Result<(u16, Option<String>, Vec<u8>), MyPhoneError> {
-        https_get_tls(&self.tls, host, port, path, headers, max_body)
     }
 }
 
@@ -2148,7 +2401,22 @@ pub fn encode_get_recordings(offset: i32, limit: i32) -> Vec<u8> {
     push_varint(&mut inner, limit.clamp(1, 200) as u64);
     push_tag(&mut inner, 10, 0);
     push_varint(&mut inner, 0);
+    let mut participant_filter = Vec::new();
+    push_bytes(&mut participant_filter, 1, b"");
+    push_bytes(&mut participant_filter, 2, b"");
+    push_bytes(&mut participant_filter, 3, b"");
+    push_bytes(&mut inner, 7, &participant_filter);
+    push_bytes(&mut inner, 8, &participant_filter);
+    push_bytes(&mut inner, 9, &participant_filter);
+    push_bytes(&mut inner, 11, b"");
     encode_generic(184, &inner)
+}
+
+pub fn encode_get_transcription(id: i32) -> Vec<u8> {
+    let mut inner = Vec::new();
+    push_tag(&mut inner, 1, 0);
+    push_varint(&mut inner, id as i64 as u64);
+    encode_generic(564, &inner)
 }
 
 pub fn encode_set_voice_mail_heard(id: i32, heard: bool) -> Vec<u8> {
@@ -2543,12 +2811,21 @@ fn decode_recordings(
                     let mut id = 0i32;
                     let mut started = None;
                     let mut ended = None;
+                    let mut summary = None;
+                    let mut has_transcription = false;
                     let mut participants = Vec::new();
                     for (f3, v3) in read_fields(rec_bytes)? {
                         match (f3, v3) {
                             (1, FieldVal::Varint(v)) => id = v as i32,
                             (3, FieldVal::Bytes(b)) => started = decode_timestamp_value(b)?,
                             (4, FieldVal::Bytes(b)) => ended = decode_timestamp_value(b)?,
+                            (6, FieldVal::Bytes(b)) => {
+                                let text = String::from_utf8_lossy(b).trim().to_owned();
+                                if !text.is_empty() {
+                                    summary = Some(text);
+                                }
+                            }
+                            (10, FieldVal::Varint(v)) => has_transcription = v != 0,
                             (5, FieldVal::Bytes(b)) => {
                                 let mut dn_type = 0i32;
                                 let mut dn = String::new();
@@ -2634,10 +2911,27 @@ fn decode_recordings(
                         direction,
                         started_at_utc,
                         duration_sec,
+                        summary,
+                        has_transcription,
+                        transcript: None,
                     });
                 }
             }
             return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+fn decode_transcription(raw: &[u8]) -> Result<Option<String>, MyPhoneError> {
+    for (field, val) in read_fields(raw)? {
+        if let (267, FieldVal::Bytes(payload)) = (field, val) {
+            for (f2, v2) in read_fields(payload)? {
+                if let (2, FieldVal::Bytes(b)) = (f2, v2) {
+                    return Ok(Some(String::from_utf8_lossy(b).into_owned()));
+                }
+            }
+            return Ok(Some(String::new()));
         }
     }
     Ok(None)
@@ -2755,6 +3049,211 @@ fn decode_quality_report(raw: &[u8], call_key: &str) -> Result<QualityReport, My
         latency_ms,
         codec,
     })
+}
+
+#[derive(Clone)]
+struct PostContext {
+    host: String,
+    port: u16,
+    tls: Arc<ClientConfig>,
+    session_key: String,
+}
+
+impl PostContext {
+    fn post_mp(&self, body: &[u8]) -> Result<Vec<u8>, MyPhoneError> {
+        let headers = [
+            ("Accept", "application/octet-stream"),
+            ("Content-Type", "application/octet-stream"),
+            ("MyPhoneSession", self.session_key.as_str()),
+            ("ngsw-bypass", "bypass"),
+        ];
+        let mut tls = connect_tls(&self.host, self.port, &self.tls)?;
+        let host_header = format_host_header(&self.host, self.port);
+        let mut req = Zeroizing::new(Vec::with_capacity(256 + body.len()));
+        let _ = write!(
+            req,
+            "POST /MyPhone/MPWebService.asmx HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            let _ = write!(req, "{k}: {v}\r\n");
+        }
+        req.extend_from_slice(b"\r\n");
+        req.extend_from_slice(body);
+        tls.write_all(&req).map_err(|_| MyPhoneError::Network)?;
+        tls.flush().map_err(|_| MyPhoneError::Network)?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len() + n > MAX_HTTP_BODY + 16_384 {
+                        return Err(MyPhoneError::Protocol);
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(_) => return Err(MyPhoneError::Network),
+            }
+        }
+        let (status, body) = parse_http_response(&raw)?;
+        if matches!(status, 401 | 403) {
+            return Err(MyPhoneError::Auth);
+        }
+        if status != 200 {
+            return Err(MyPhoneError::Protocol);
+        }
+        if is_session_expired_response(&body)? {
+            return Err(MyPhoneError::Auth);
+        }
+        Ok(body)
+    }
+}
+
+pub struct BootstrapResult {
+    pub presence: PresenceProfile,
+    pub labels: ProfileLabels,
+    pub rotated: Option<SecretString>,
+    pub voicemails: Option<Vec<VoicemailItem>>,
+    pub recordings: Vec<RecordingItem>,
+    pub recordings_permitted: bool,
+    pub history: Option<(Vec<CallHistoryItem>, BTreeMap<String, QualityReport>)>,
+}
+
+struct ImageContext {
+    host: String,
+    port: u16,
+    tls: Arc<ClientConfig>,
+    access_token: Option<String>,
+    session_key: Option<String>,
+}
+
+impl ImageContext {
+    fn fetch(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(data) = sanitize_inline_image_data_url(trimmed) {
+            return Some(data);
+        }
+        let mut target = resolve_https_image_target(&self.host, self.port, trimmed)?;
+        for _ in 0..3 {
+            let same_origin = target.0.eq_ignore_ascii_case(&self.host) && target.1 == self.port;
+            let mut headers: Vec<(&str, &str)> = vec![("Accept", "image/*")];
+            if same_origin {
+                headers.push(("ngsw-bypass", "bypass"));
+            }
+            let fetch_once = |extra_auth: bool| {
+                let mut hs = headers.clone();
+                let auth_val = if extra_auth {
+                    self.access_token
+                        .as_ref()
+                        .map(|t| Zeroizing::new(format!("Bearer {t}")))
+                } else {
+                    None
+                };
+                let sess_val = if extra_auth {
+                    self.session_key.as_ref().map(|k| Zeroizing::new(k.clone()))
+                } else {
+                    None
+                };
+                if let Some(a) = &auth_val {
+                    hs.push(("Authorization", a.as_str()));
+                }
+                if let Some(s) = &sess_val {
+                    hs.push(("MyPhoneSession", s.as_str()));
+                }
+                https_get_tls(
+                    &self.tls,
+                    &target.0,
+                    target.1,
+                    &target.2,
+                    &hs,
+                    MAX_AVATAR_BYTES,
+                )
+            };
+            let Ok((status, location, body)) = fetch_once(false) else {
+                return None;
+            };
+            let (status, location, body) = if same_origin && matches!(status, 401 | 403) {
+                match fetch_once(true) {
+                    Ok(res) => res,
+                    Err(_) => return None,
+                }
+            } else {
+                (status, location, body)
+            };
+            if matches!(status, 301 | 302 | 307 | 308) {
+                let loc = location?;
+                target = resolve_https_image_target(&target.0, target.1, &loc)?;
+                continue;
+            }
+            if status != 200 || body.is_empty() || body.len() > MAX_AVATAR_BYTES {
+                return None;
+            }
+            let mime = detect_image_mime(&body)?;
+            return Some(format!("data:{mime};base64,{}", base64_encode(&body)));
+        }
+        None
+    }
+}
+
+pub struct AvatarResolver {
+    ctx: ImageContext,
+    own_raw: Option<String>,
+    own_existing: Option<String>,
+    peers: Vec<(String, String)>,
+    existing: BTreeMap<String, String>,
+}
+
+impl AvatarResolver {
+    pub fn resolve(&self) -> (Option<String>, BTreeMap<String, String>) {
+        let mut jobs: std::collections::VecDeque<(Option<String>, String)> =
+            std::collections::VecDeque::new();
+        if let Some(raw) = &self.own_raw {
+            jobs.push_back((None, raw.clone()));
+        }
+        for (peer, raw) in &self.peers {
+            jobs.push_back((Some(peer.clone()), raw.clone()));
+        }
+        let queue = std::sync::Mutex::new(jobs);
+        let (tx, rx) = std::sync::mpsc::channel::<(Option<String>, Option<String>)>();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let ctx = &self.ctx;
+                let queue = &queue;
+                let tx = tx.clone();
+                scope.spawn(move || loop {
+                    let job = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((peer, raw)) = job else {
+                        break;
+                    };
+                    let value = ctx.fetch(&raw);
+                    let _ = tx.send((peer, value));
+                });
+            }
+        });
+        drop(tx);
+        let mut own = self.own_existing.clone();
+        let mut peers = self.existing.clone();
+        for (peer, value) in rx {
+            match peer {
+                None => {
+                    if value.is_some() {
+                        own = value;
+                    }
+                }
+                Some(peer) => {
+                    if let Some(value) = value {
+                        peers.insert(peer, value);
+                    }
+                }
+            }
+        }
+        (own, peers)
+    }
 }
 
 #[derive(Default)]

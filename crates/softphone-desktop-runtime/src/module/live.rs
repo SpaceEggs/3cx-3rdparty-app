@@ -4,7 +4,7 @@ use core_model::{
     CallDirection, CallId, MediaState, NetworkKind, PresenceProfile, RegistrationState, TunnelState,
 };
 use net_runtime::{
-    myphone::{MyPhoneClient, MyPhoneError},
+    myphone::{BootstrapResult, MyPhoneClient, MyPhoneError},
     session::EndReason,
     Identity, LiveSession, SessionCommand as Command, SessionUpdate as Update,
 };
@@ -166,6 +166,7 @@ impl Link {
 pub(super) enum PresenceCmd {
     Set(PresenceProfile),
     SyncHistory,
+    FetchTranscription(i32),
     Shutdown,
 }
 pub(super) struct PresenceLink {
@@ -185,6 +186,9 @@ impl PresenceLink {
     }
     pub(super) fn sync_history(&self) {
         self.send(PresenceCmd::SyncHistory);
+    }
+    pub(super) fn fetch_transcription(&self, id: i32) {
+        self.send(PresenceCmd::FetchTranscription(id));
     }
     pub(super) fn shutdown(&self) {
         self.send(PresenceCmd::Shutdown);
@@ -630,7 +634,16 @@ fn run_presence_worker(
     let mut next_reconnect = std::time::Instant::now();
     let mut auth_failed = false;
     let mut pending_history_at: Option<std::time::Instant> = None;
+    let mut pending_workspace_at: Option<std::time::Instant> = None;
+    let mut pending_avatars_at: Option<std::time::Instant> = None;
+    let mut pending_transcription: Option<i32> = None;
     let mut last_history_sync: Option<std::time::Instant> = None;
+    let mut avatars_dirty = false;
+    let avatar_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let avatar_cache = Arc::new(Mutex::new((
+        None::<String>,
+        std::collections::BTreeMap::<String, String>::new(),
+    )));
 
     loop {
         let mut pending_set: Option<PresenceProfile> = None;
@@ -655,6 +668,9 @@ fn run_presence_worker(
                         None => target,
                     });
                 }
+                Ok(PresenceCmd::FetchTranscription(id)) => {
+                    pending_transcription = Some(id);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -677,6 +693,28 @@ fn run_presence_worker(
             }
             continue;
         }
+        if let Some(recording_id) = pending_transcription.take() {
+            if let Some((ref account_id, _)) = account_meta {
+                match client.fetch_transcription(recording_id) {
+                    Ok((text, rotated)) => {
+                        push_rotated_token(&weak, generation, rotated);
+                        if let Some(control) = weak.upgrade() {
+                            if let Ok(c) = control.lock() {
+                                if !c.stopped && c.host.generation() == generation {
+                                    let _ = c.host.sync_recording_transcript(
+                                        generation,
+                                        account_id,
+                                        &format!("rec-{recording_id}"),
+                                        text.unwrap_or_default(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
 
         let active = weak
             .upgrade()
@@ -698,11 +736,49 @@ fn run_presence_worker(
                     if let Some((ref acct_id, ref ext)) = account_meta {
                         last_history_sync = Some(std::time::Instant::now());
                         sync_history_and_avatars(&mut client, acct_id, ext, &weak, generation);
+                        avatars_dirty = true;
+                        if pending_avatars_at.is_none() {
+                            pending_avatars_at =
+                                Some(std::time::Instant::now() + Duration::from_millis(250));
+                        }
                     }
                 }
             }
+            if let Some(due) = pending_avatars_at {
+                if std::time::Instant::now() >= due {
+                    pending_avatars_at = None;
+                    if avatars_dirty {
+                        if avatar_running.load(std::sync::atomic::Ordering::Acquire) {
+                            pending_avatars_at =
+                                Some(std::time::Instant::now() + Duration::from_millis(400));
+                        } else {
+                            avatars_dirty = false;
+                            spawn_avatar_job(
+                                &client,
+                                &weak,
+                                generation,
+                                avatar_running.clone(),
+                                avatar_cache.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(due) = pending_workspace_at {
+                if std::time::Instant::now() >= due {
+                    pending_workspace_at = None;
+                    if let Some((ref acct_id, _)) = account_meta {
+                        sync_workspace(&mut client, acct_id, &weak, generation);
+                    }
+                }
+            }
+            let wait_due = pending_history_at
+                .into_iter()
+                .chain(pending_workspace_at)
+                .chain(pending_avatars_at)
+                .min();
             #[cfg(unix)]
-            let update = client.wait_remote_update(&waiter, pending_history_at);
+            let update = client.wait_remote_update(&waiter, wait_due);
             #[cfg(not(unix))]
             let update = client.poll_remote_update(Duration::from_millis(150));
             match update {
@@ -719,6 +795,9 @@ fn run_presence_worker(
                     if upd.avatars_changed {
                         if let Some((ref acct_id, _)) = account_meta {
                             sync_directory(&mut client, acct_id, &weak, generation);
+                            avatars_dirty = true;
+                            pending_avatars_at =
+                                Some(std::time::Instant::now() + Duration::from_millis(450));
                         }
                     }
                     if upd.history_hint {
@@ -727,6 +806,13 @@ fn run_presence_worker(
                             .unwrap_or_else(std::time::Instant::now)
                             .max(std::time::Instant::now() + Duration::from_millis(1500));
                         pending_history_at = Some(match pending_history_at {
+                            Some(prev) => prev.min(due),
+                            None => due,
+                        });
+                    }
+                    if upd.workspace_hint {
+                        let due = std::time::Instant::now() + Duration::from_millis(500);
+                        pending_workspace_at = Some(match pending_workspace_at {
                             Some(prev) => prev.min(due),
                             None => due,
                         });
@@ -742,24 +828,67 @@ fn run_presence_worker(
                 }
             }
         } else if !auth_failed && std::time::Instant::now() >= next_reconnect {
-            match client.fetch_presence() {
-                Ok((remote, labels, rotated)) => {
-                    last_synced = Some(remote);
+            let bootstrap = if let Some((ref acct_id, ref ext)) = account_meta {
+                client.fetch_bootstrap(acct_id, ext)
+            } else {
+                client
+                    .fetch_presence()
+                    .map(|(presence, labels, rotated)| BootstrapResult {
+                        presence,
+                        labels,
+                        rotated,
+                        voicemails: None,
+                        recordings: Vec::new(),
+                        recordings_permitted: false,
+                        history: None,
+                    })
+            };
+            match bootstrap {
+                Ok(result) => {
+                    last_synced = Some(result.presence);
+                    last_history_sync = Some(std::time::Instant::now());
                     if let Some(control) = weak.upgrade() {
                         if let Ok(mut c) = control.lock() {
                             if !c.stopped && c.host.generation() == generation {
-                                if let Some(tok) = rotated {
+                                if let Some(tok) = result.rotated {
                                     let _ = c.host.update_refresh_token(generation, tok);
                                 }
-                                let _ = c.host.sync_presence(generation, remote, labels);
+                                let _ = c.host.sync_presence(
+                                    generation,
+                                    result.presence,
+                                    result.labels,
+                                );
+                                if let Some((ref acct_id, _)) = account_meta {
+                                    let (groups, contacts) = client.directory();
+                                    let _ =
+                                        c.host.sync_contacts(generation, acct_id, groups, contacts);
+                                    if let Some((rows, reports)) = result.history {
+                                        if let Ok(true) =
+                                            c.host.sync_history_snapshot(generation, acct_id, rows)
+                                        {
+                                            let _ = c.persist();
+                                        }
+                                        let _ = c
+                                            .host
+                                            .sync_quality_reports(generation, acct_id, reports);
+                                    }
+                                    if let Some(items) = result.voicemails {
+                                        let _ = c.host.sync_voicemails(generation, acct_id, items);
+                                    }
+                                    let _ = c.host.sync_recordings(
+                                        generation,
+                                        acct_id,
+                                        result.recordings_permitted,
+                                        result.recordings,
+                                    );
+                                }
                             }
                         }
                     }
-                    if let Some((ref acct_id, ref ext)) = account_meta {
-                        last_history_sync = Some(std::time::Instant::now());
-                        sync_history_and_avatars(&mut client, acct_id, ext, &weak, generation);
-                    } else if let Some((ref acct_id, _)) = account_meta {
-                        sync_directory(&mut client, acct_id, &weak, generation);
+                    if account_meta.is_some() {
+                        avatars_dirty = true;
+                        pending_avatars_at =
+                            Some(std::time::Instant::now() + Duration::from_millis(300));
                     }
                 }
                 Err(MyPhoneError::Auth) => {
@@ -800,6 +929,7 @@ fn run_presence_worker(
                 Ok(PresenceCmd::SyncHistory) => {
                     pending_history_at = Some(std::time::Instant::now());
                 }
+                Ok(PresenceCmd::FetchTranscription(_)) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
@@ -889,24 +1019,71 @@ fn sync_workspace(
     }
 }
 
+/// Push directory changes immediately without waiting for avatar downloads.
 fn sync_directory(
     client: &mut MyPhoneClient,
     account_id: &AccountId,
     weak: &std::sync::Weak<Mutex<Control>>,
     generation: u64,
 ) {
-    let (avatar, peers) = client.resolve_avatars();
-    let names = client.peer_names();
     let (groups, contacts) = client.directory();
     if let Some(control) = weak.upgrade() {
         if let Ok(c) = control.lock() {
             if !c.stopped && c.host.generation() == generation {
-                let _ = c.host.sync_avatars(generation, avatar, peers, names);
                 let _ = c
                     .host
                     .sync_contacts(generation, account_id, groups, contacts);
             }
         }
+    }
+}
+
+/// Resolve contact images on a helper thread so network stalls never delay
+/// department updates, presence changes, or transcript requests.
+fn spawn_avatar_job(
+    client: &MyPhoneClient,
+    weak: &std::sync::Weak<Mutex<Control>>,
+    generation: u64,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    cache: Arc<Mutex<(Option<String>, std::collections::BTreeMap<String, String>)>>,
+) {
+    if running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let (own, existing) = cache
+        .lock()
+        .map(|v| (v.0.clone(), v.1.clone()))
+        .unwrap_or((None, std::collections::BTreeMap::new()));
+    let resolver = client.avatar_resolver(&existing, own.as_deref());
+    let weak = weak.clone();
+    let thread_running = running.clone();
+    let result = std::thread::Builder::new()
+        .name("softphone-avatars".into())
+        .spawn(move || {
+            let (avatar, peers) = resolver.resolve();
+            if let Ok(mut c) = cache.lock() {
+                *c = (avatar.clone(), peers.clone());
+            }
+            if let Some(control) = weak.upgrade() {
+                if let Ok(c) = control.lock() {
+                    if !c.stopped && c.host.generation() == generation {
+                        let names = c.host.snapshot().peer_names;
+                        let _ = c.host.sync_avatars(generation, avatar, peers, names);
+                    }
+                }
+            }
+            thread_running.store(false, std::sync::atomic::Ordering::Release);
+        });
+    if result.is_err() {
+        running.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

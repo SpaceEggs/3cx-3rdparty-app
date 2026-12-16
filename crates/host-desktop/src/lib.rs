@@ -368,6 +368,18 @@ impl<
         self.current(generation)?;
         Ok(self.lock().sync_recordings(id, permitted, items)?)
     }
+    pub fn sync_recording_transcript(
+        &self,
+        generation: u64,
+        id: &AccountId,
+        recording_id: &str,
+        transcript: String,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self
+            .lock()
+            .sync_recording_transcript(id, recording_id, transcript)?)
+    }
     pub fn sync_quality_reports(
         &self,
         generation: u64,

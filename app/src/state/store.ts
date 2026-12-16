@@ -37,7 +37,11 @@ export const state = signal<UiSnapshot | null>(null),
   addAccount = signal(false),
   teamQuery = signal(""),
   teamGroup = signal("all"),
-  voicemailOpen = signal("");
+  voicemailOpen = signal(""),
+  recordingSelected = signal(""),
+  recordingQuery = signal(""),
+  recordingOnlyTranscribed = signal(false),
+  recordingTranscriptLoading = signal("");
 export const modal = signal<"驻留" | "状态" | "导入" | "诊断" | "移除" | "转接" | "音频" | null>(null);
 export const scope = signal<DiagnosticScopePreview | null>(null);
 export const transferTarget = signal<{ id: string; target: string } | null>(null);
@@ -121,6 +125,10 @@ const client = new SoftphoneBridgeClient(
       teamQuery.set("");
       teamGroup.set("all");
       voicemailOpen.set("");
+      recordingSelected.set("");
+      recordingQuery.set("");
+      recordingOnlyTranscribed.set(false);
+      recordingTranscriptLoading.set("");
       orphan.set(null);
     }
     if (!s.calls.some((c) => c.summary.call_id === transferTarget()?.id)) transferTarget.set(null);

@@ -113,6 +113,9 @@ export interface RecordingItem {
   direction: CallDirection;
   started_at_utc: number;
   duration_sec: number;
+  summary?: string | null;
+  has_transcription?: boolean;
+  transcript?: string | null;
 }
 export interface QualityReport {
   call_key: string;
@@ -163,6 +166,7 @@ type Write = { request_id: string } & (
   | { type: "removeAccount"; account_id: AccountId }
   | { type: "switchAccount"; account_id: AccountId }
   | { type: "markVoicemailRead"; voicemail_id: string }
+  | { type: "getRecordingTranscript"; recording_id: string }
   | { type: "setPresence"; profile: PresenceProfile }
   | { type: "dial"; account_id: AccountId; target: string }
   | { type: "answer"; call_id: CallId }

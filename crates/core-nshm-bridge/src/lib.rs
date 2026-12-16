@@ -392,6 +392,13 @@ impl SoftphoneEngine {
         if !permitted {
             items.clear();
         }
+        for item in &mut items {
+            if item.transcript.is_none() {
+                if let Some(old) = self.recordings.iter().find(|r| r.id == item.id) {
+                    item.transcript = old.transcript.clone();
+                }
+            }
+        }
         if self.recordings_permitted != permitted || self.recordings != items {
             self.recordings_permitted = permitted;
             self.recordings = items;
@@ -400,6 +407,29 @@ impl SoftphoneEngine {
                 EngineEvent::RecordingsChanged {
                     items: self.recordings.clone(),
                     permitted,
+                },
+            );
+        }
+        Ok(())
+    }
+    pub fn sync_recording_transcript(
+        &mut self,
+        id: &AccountId,
+        recording_id: &str,
+        transcript: String,
+    ) -> Outcome<()> {
+        self.check(id)?;
+        let Some(item) = self.recordings.iter_mut().find(|r| r.id == recording_id) else {
+            return Ok(());
+        };
+        let next = (!transcript.trim().is_empty()).then_some(transcript);
+        if item.transcript != next {
+            item.transcript = next;
+            self.emit(
+                None,
+                EngineEvent::RecordingsChanged {
+                    items: self.recordings.clone(),
+                    permitted: self.recordings_permitted,
                 },
             );
         }

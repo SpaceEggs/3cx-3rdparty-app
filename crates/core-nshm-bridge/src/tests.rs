@@ -478,7 +478,7 @@ fn strict_typescript_examples_round_trip_exactly() {
         .unwrap()
         .0;
     let examples: Value = serde_json::from_str(json).unwrap();
-    check::<UiCommand>(&examples["commands"], 23);
+    check::<UiCommand>(&examples["commands"], 24);
     check::<UiResponse>(&examples["responses"], 8);
     check::<UiEvent>(&examples["events"], 15);
 }
@@ -648,6 +648,9 @@ fn team_contacts_groups_external_and_voicemail_recording_quality_state() {
         direction: CallDirection::Incoming,
         started_at_utc: 10,
         duration_sec: 9,
+        summary: None,
+        has_transcription: false,
+        transcript: None,
     };
     e.sync_recordings(&a, false, vec![recording.clone()])
         .unwrap();

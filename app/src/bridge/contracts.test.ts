@@ -9,6 +9,7 @@ const examples = {
     {"type":"removeAccount","account_id":"a","request_id":"r3"},
     {"type":"switchAccount","account_id":"a","request_id":"r3b"},
     {"type":"markVoicemailRead","voicemail_id":"v1","request_id":"r3c"},
+    {"type":"getRecordingTranscript","recording_id":"rec-1","request_id":"r3d"},
     {"type":"setPresence","profile":"Away","request_id":"r4"},
     {"type":"dial","account_id":"a","target":"123","request_id":"r5"},
     {"type":"answer","call_id":"c","request_id":"r6"},

@@ -221,7 +221,13 @@ export function TeamPanel() {
                   activeStyle={{ opacity: 0.72 }}
                 >
                   <Avatar
-                    uri={contact().avatar}
+                    uri={
+                      contact().avatar ||
+                      (contact().extension
+                        ? state()?.peer_avatars?.[contact().extension!]
+                        : undefined) ||
+                      (contact().number ? state()?.peer_avatars?.[contact().number!] : undefined)
+                    }
                     fallback={name().slice(0, 1) || (contact().external ? "外" : "☎")}
                     size={40}
                     tint

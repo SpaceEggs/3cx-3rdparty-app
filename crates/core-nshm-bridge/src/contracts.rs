@@ -56,6 +56,10 @@ pub enum UiCommand {
         request_id: String,
         voicemail_id: String,
     },
+    GetRecordingTranscript {
+        request_id: String,
+        recording_id: String,
+    },
     SetPresence {
         request_id: String,
         profile: PresenceProfile,
@@ -136,6 +140,7 @@ impl UiCommand {
             | Self::RemoveAccount { request_id, .. }
             | Self::SwitchAccount { request_id, .. }
             | Self::MarkVoicemailRead { request_id, .. }
+            | Self::GetRecordingTranscript { request_id, .. }
             | Self::SetPresence { request_id, .. }
             | Self::Dial { request_id, .. }
             | Self::Answer { request_id, .. }

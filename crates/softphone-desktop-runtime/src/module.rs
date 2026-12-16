@@ -364,6 +364,18 @@ impl SoftphoneDesktopRuntime {
     }
     fn dispatch(&self, command: UiCommand) -> Result<UiResponse> {
         let mut c = self.lock()?;
+        if let UiCommand::GetRecordingTranscript { recording_id, .. } = &command {
+            let numeric = recording_id
+                .trim()
+                .strip_prefix("rec-")
+                .unwrap_or(recording_id.trim())
+                .parse::<i32>()
+                .ok();
+            if let (Some(id), Some(presence)) = (numeric, &c.presence) {
+                presence.fetch_transcription(id);
+            }
+            return Ok(UiResponse::Ok {});
+        }
         let pending = if let UiCommand::CommitImport { preview_id, .. } = &command {
             self.verify(&mut c, preview_id)?
         } else {

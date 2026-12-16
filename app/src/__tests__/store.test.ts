@@ -8,6 +8,7 @@ import type {
   CallHistoryItem,
 } from "../bridge/contracts";
 import { canComplete } from "../state/models";
+import { darkTrayIcon, lightTrayIcon } from "../theme/trayIcons";
 
 // Exercise the store against an in-memory NSH signal and native module boundary.
 const commands: UiCommand[] = [];
@@ -56,7 +57,12 @@ const row: CallHistoryItem = {
   source: "Local",
   sync_status: "Pending",
 };
+let notify: (() => void) | undefined;
 const transport = {
+  onEvents(listener: () => void) {
+    notify = listener;
+    return () => { notify = undefined; };
+  },
   dispatch_ui_json(json: string) {
     const cmd: UiCommand = JSON.parse(json);
     commands.push(cmd);
@@ -72,10 +78,11 @@ const transport = {
     return events.filter((e) => e.revision > rev);
   },
 };
+let systemScheme = "light";
 await mock.module("nsh", () => ({
   platform: { os: "ios" },
   windowSize: () => ({ width: 390, height: 820 }),
-  colorScheme: () => "light",
+  colorScheme: () => systemScheme,
   signal: <T>(value: T) =>
     Object.assign(() => value, {
       set: (x: T) => {
@@ -85,10 +92,31 @@ await mock.module("nsh", () => ({
         value = fn(value);
       },
     }),
+  effect: (fn: () => void) => fn(),
+  cleanup: () => {},
   computed: (fn: () => unknown) => fn,
   nativeModule: () => transport,
 }));
 const store = await import("../state/store");
+test("tray follows system appearance and honors explicit overrides", () => {
+  const previous = store.appearance();
+  try {
+    store.appearance.set("系统");
+    expect(store.trayIcon()).toBe(lightTrayIcon);
+    systemScheme = "dark";
+    expect(store.trayIcon()).toBe(darkTrayIcon);
+    store.appearance.set("浅色");
+    expect(store.trayIcon()).toBe(lightTrayIcon);
+    systemScheme = "light";
+    store.appearance.set("深色");
+    expect(store.trayIcon()).toBe(darkTrayIcon);
+    store.appearance.set("系统");
+    expect(store.trayIcon()).toBe(lightTrayIcon);
+  } finally {
+    systemScheme = "light";
+    store.appearance.set(previous);
+  }
+});
 const leg = (id: string): LiveCall => ({
   peer_name: id,
   peer_number: null,
@@ -166,4 +194,36 @@ test("account boundary clears previous detail and rejects old rows", async () =>
   expect(store.detail()).toBeNull();
   expect(store.query()).toBe("");
   expect(store.number()).toBe("");
+});
+
+test("push coalesces bursts, drains in-flight changes and stops listening on teardown", async () => {
+  await store.refresh();
+  const original = transport.events_since;
+  let reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  transport.events_since = async (revision) => {
+    reads++;
+    if (reads === 1) {
+      await gate;
+      return [];
+    }
+    return [{ revision: revision + 1, request_id: null,
+      payload: { type: "historyChanged", missed_count: 7 } }];
+  };
+  const stop = store.start();
+  try {
+    notify?.();
+    notify?.();
+    release();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(reads).toBe(2);
+    expect(store.state()?.missed_count).toBe(7);
+    await new Promise<void>((resolve) => setTimeout(resolve, 450));
+    expect(reads).toBe(2);
+  } finally {
+    stop();
+    transport.events_since = original;
+  }
+  expect(notify).toBeUndefined();
 });

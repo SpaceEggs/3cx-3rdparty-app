@@ -421,6 +421,9 @@ impl SoftphoneDesktopRuntime {
         };
         run().unwrap_or_else(|e|serde_json::json!({"type":"error","error":{"code":e.to_string(),"user_action":"Check the local service","diag_id":"host","retryable":false}}).to_string())
     }
+    pub fn subscribe_events(&self) -> Result<mpsc::Receiver<()>> {
+        Ok(self.lock()?.host.subscribe_events())
+    }
     pub fn events_since(&self, revision: u64) -> Result<String> {
         let events = self
             .lock()?

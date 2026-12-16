@@ -1,4 +1,4 @@
-import { signal, computed, platform, windowSize, colorScheme, nativeModule } from "nsh";
+import { signal, computed, effect, cleanup, platform, windowSize, colorScheme, nativeModule } from "nsh";
 import { SoftphoneBridgeClient, type Transport, type Command } from "../bridge/client";
 import type {
   UiSnapshot,
@@ -8,10 +8,12 @@ import type {
   DiagnosticScopePreview,
 } from "../bridge/contracts";
 import { columns, platformTheme, mobile } from "../theme/platformTheme";
+import { darkTrayIcon, lightTrayIcon } from "../theme/trayIcons";
 import { duration, phase, hold, peer, sanitizeDial } from "./models";
 
 // Host pickers register sources directly with the engine and return opaque handles only.
 export interface Host extends Transport {
+  onEvents?(listener: () => void): () => void;
   pickSource(method: "file" | "camera" | "image" | "link" | "share" | "drop"): Promise<string | null>;
   saveDiagnostics(json: string): Promise<boolean>;
   testMicrophone(): Promise<boolean>;
@@ -25,6 +27,7 @@ export const appearance = signal<"系统" | "浅色" | "深色">("系统");
 export const theme = computed(() =>
   platformTheme(os, appearance() === "系统" ? colorScheme() === "dark" : appearance() === "深色"),
 );
+export const trayIcon = () => theme().dark ? darkTrayIcon : lightTrayIcon;
 export const wide = () => columns(os, windowSize().width) === 2;
 export const state = signal<UiSnapshot | null>(null),
   notice = signal(""),
@@ -152,23 +155,37 @@ export async function attempt<T>(action: () => Promise<T>) {
     return undefined;
   }
 }
-let polling = false;
+let syncing = false;
+let dirty = false;
 async function sync() {
-  if (polling) return;
-  polling = true;
+  // A notification arriving while a snapshot/delta is in flight needs another read.
+  dirty = true;
+  if (syncing) return;
+  syncing = true;
   try {
-    await attempt(() => client.poll());
+    do {
+      dirty = false;
+      await attempt(() => client.poll());
+    } while (dirty);
   } finally {
-    polling = false;
+    syncing = false;
   }
 }
+const connected = computed(() => current()?.summary.phase === "Connected");
 export function start() {
+  const unsubscribe = host().onEvents?.(() => void sync());
   void sync();
-  const timer = setInterval(() => {
-    if (current()) tick.set(performance.now());
-    if (state()) void sync();
-  }, 400);
-  return () => clearInterval(timer);
+  // Only hosts without a notification channel need periodic reconciliation.
+  const fallback = unsubscribe ? undefined : setInterval(() => void sync(), 400);
+  effect(() => {
+    if (!connected()) return;
+    const timer = setInterval(() => tick.set(performance.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
+  return () => {
+    unsubscribe?.();
+    if (fallback !== undefined) clearInterval(fallback);
+  };
 }
 export const refresh = () => {
   if (!state()) notice.set("");

@@ -13,8 +13,10 @@ mode = sys.argv[2]
 require(mode in ("gui", "host", "embedded"))
 binary = "softphone-desktop-host" if mode == "host" else "Softphone"
 allowed = {"Info.plist", "MacOS/" + binary, "Resources/app.bundle.js", "Resources/nsh.json"}
+allowed.add("Resources/Softphone.icns")
 if mode == "gui":
     allowed.add("MacOS/SoftphoneAppKit")
+    allowed.add("Resources/SoftphoneLight.icns")
     allowed.update("Resources/nsh/" + item for item in ("bundle.nshc", "app.json", "capabilities.json"))
 if "--signed" in sys.argv:
     allowed.add("_CodeSignature/CodeResources")

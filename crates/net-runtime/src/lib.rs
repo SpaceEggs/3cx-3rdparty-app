@@ -3,6 +3,8 @@
 mod call;
 pub mod myphone;
 pub mod session;
+#[cfg(unix)]
+pub mod wake;
 pub use session::{LiveSession, SessionCommand, SessionUpdate};
 pub mod call_control;
 #[cfg(test)]
@@ -87,7 +89,13 @@ fn send(stream: &mut impl Write, frame: Frame) -> Result<()> {
     Ok(())
 }
 
-trait Control: Read + Write {
+#[cfg(unix)]
+use std::os::fd::AsFd as SocketHandle;
+#[cfg(not(unix))]
+trait SocketHandle {}
+#[cfg(not(unix))]
+impl<T> SocketHandle for T {}
+trait Control: Read + Write + SocketHandle {
     fn timeout(&self, limit: Duration) -> io::Result<()>;
 }
 impl Control for TcpStream {
@@ -95,7 +103,7 @@ impl Control for TcpStream {
         self.set_read_timeout(Some(limit))
     }
 }
-trait Datagram {
+trait Datagram: SocketHandle {
     fn send(&self, data: &[u8]) -> io::Result<usize>;
     fn recv(&self, data: &mut [u8]) -> io::Result<usize>;
 }

@@ -1,5 +1,5 @@
-import { View, Text, Scroll, windowSize } from "nsh";
-import { theme as t, number, ready, dial, dialing } from "../state/store";
+import { View, Text, Scroll, windowSize, cleanup, effect, signal, keymap, Keyboard } from "nsh";
+import { theme as t, number, ready, dial, dialing, modal, phone } from "../state/store";
 import { dialModel } from "../state/models";
 import { Field, Button, CallPrimaryPill, Label, row } from "./Common";
 import type { Digit } from "../bridge/contracts";
@@ -47,10 +47,35 @@ export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
   );
 }
 export function DialpadPanel() {
-  const model = () => dialModel(number());
-  const submit = () => {
-    if (model().target) void dial(number());
+  const edit = (value: string) => {
+    // Clicking a macOS button can otherwise leave the history search field focused.
+    if (!phone) Keyboard.dismiss();
+    number.set(value);
   };
+  const append = (key: string) => edit(number() + key);
+  const backspace = () => edit(number().slice(0, -1));
+  const clear = () => edit("");
+  const model = () => dialModel(number());
+  const canDial = () => !dialing() && ready() && !!model().target;
+  const submit = () => {
+    if (!modal() && canDial()) void dial(number());
+  };
+  const editingNumber = signal(false);
+  if (!phone) {
+    // Bind only while the dial pad is mounted. Native text fields edit themselves.
+    const keys: Record<string, () => void> = {};
+    for (const digit of "0123456789") {
+      keys[digit] = () => { if (!modal()) append(digit); };
+    }
+    keys.backspace = () => { if (!modal()) backspace(); };
+    cleanup(keymap.bind(keys, { when: "notEditing", repeat: true }));
+    effect(() => {
+      if (modal() || !number()) return;
+      // The focused number input already submits on Return. Other fields keep their keys.
+      cleanup(keymap.bind("enter", submit, { when: "notEditing", overFocused: "pointer" }));
+      cleanup(keymap.bind("escape", clear, { when: editingNumber() ? "always" : "notEditing" }));
+    });
+  }
   return (
     <Scroll
       style={{ flex: 1 }}
@@ -72,7 +97,7 @@ export function DialpadPanel() {
           gap: 6,
         }}
       >
-        <View style={{ width: "100%" }}>
+        <View style={{ width: "100%" }} onFocusIn={() => editingNumber.set(true)} onFocusOut={() => editingNumber.set(false)}>
           <Field dial label="输入号码" value={number()} change={number.set} submit={submit} />
         </View>
         <View style={{ height: 18, justifyContent: "center" }}>
@@ -88,21 +113,21 @@ export function DialpadPanel() {
           justifyContent: "center",
         }}
       >
-        <Pad press={(key) => number.update((n) => n + key)} plus={() => number.update((n) => n + "+")} />
+        <Pad press={append} plus={() => append("+")} />
       </View>
       <View style={{ ...row, height: 52, justifyContent: "center", gap: 14 }}>
         <View style={{ width: 76, alignItems: "flex-end" }}>
-          <Button label="清空" disabled={!number()} action={() => number.set("")} />
+          <Button label="清空" disabled={!number()} action={clear} />
         </View>
         <CallPrimaryPill
           icon="phone"
           label="拨打"
           tone="positive"
-          disabled={dialing() || !ready() || !model().target}
+          disabled={!canDial()}
           action={submit}
         />
         <View style={{ width: 76, alignItems: "flex-start" }}>
-          <Button label="退格" disabled={!number()} action={() => number.update((n) => n.slice(0, -1))} />
+          <Button label="退格" disabled={!number()} action={backspace} />
         </View>
       </View>
     </Scroll>

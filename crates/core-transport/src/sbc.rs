@@ -591,9 +591,12 @@ impl<'a> Session<'a> {
     pub fn note_activity(&mut self, now: Duration) {
         self.last_activity = now
     }
+    pub fn keepalive_deadline(&self) -> Duration {
+        self.last_activity + Duration::from_millis(4500)
+    }
     pub fn keepalive(&mut self, now: Duration) -> Option<Frame> {
         if matches!(self.phase, Phase::Ready | Phase::AwaitAuth)
-            && now.saturating_sub(self.last_activity) >= Duration::from_millis(4500)
+            && now >= self.keepalive_deadline()
         {
             self.last_activity = now;
             Some(fixed(b"LAPK"))

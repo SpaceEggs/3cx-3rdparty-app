@@ -133,6 +133,7 @@ pub struct SoftphoneEngine {
     diagnostics: Diagnostics,
     revision: u64,
     events: VecDeque<UiEvent>,
+    event_wake: Option<std::sync::mpsc::SyncSender<()>>,
     receipts: HashMap<String, Receipt>,
     hasher: RandomState,
 }
@@ -168,6 +169,7 @@ impl SoftphoneEngine {
             diagnostics: Diagnostics::default(),
             revision: 0,
             events: VecDeque::new(),
+            event_wake: None,
             receipts: HashMap::new(),
             hasher: RandomState::new(),
         }
@@ -203,6 +205,12 @@ impl SoftphoneEngine {
             },
         )
     }
+    /// One desktop owner. Coalesce wakeups; the revision log holds the actual data.
+    pub fn subscribe_events(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.event_wake = Some(tx);
+        rx
+    }
     fn emit(&mut self, request: Option<&str>, payload: EngineEvent) {
         self.revision += 1;
         if self.events.len() == CAPACITY {
@@ -213,6 +221,9 @@ impl SoftphoneEngine {
             request_id: request.map(str::to_owned),
             payload,
         });
+        if let Some(tx) = &self.event_wake {
+            let _ = tx.try_send(());
+        }
     }
     /// A missing revision (including an account boundary) requires getSnapshot.
     pub fn events_since(&self, revision: u64) -> Outcome<Vec<UiEvent>> {

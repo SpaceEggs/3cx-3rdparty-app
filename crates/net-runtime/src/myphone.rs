@@ -545,6 +545,35 @@ impl MyPhoneClient {
         Err(MyPhoneError::Auth)
     }
 
+    /// Sleep until a server push, a local command, history debounce or idle expiry.
+    #[cfg(unix)]
+    pub fn wait_remote_update(
+        &mut self,
+        waiter: &crate::wake::Waiter,
+        history_due: Option<Instant>,
+    ) -> Result<Option<RemoteUpdate>, MyPhoneError> {
+        use std::os::fd::AsFd;
+        let ws = self.ws.as_ref().ok_or(MyPhoneError::Network)?;
+        if ws.buf.is_empty() && ws.tls.conn.wants_read() {
+            let idle = self.last_ws_activity + WS_IDLE_TIMEOUT;
+            let deadline = history_due.map_or(idle, |due| due.min(idle));
+            match waiter.readable(
+                ws.tls.sock.as_fd(),
+                None,
+                deadline.saturating_duration_since(Instant::now()),
+            ) {
+                Ok(true) => {}
+                Ok(false) if Instant::now() < idle => return Ok(None),
+                _ => {
+                    self.close();
+                    return Err(MyPhoneError::Network);
+                }
+            }
+        }
+        // Only bound a partial TLS read or a control frame, never probe an idle socket.
+        self.poll_remote_update(Duration::from_millis(10))
+    }
+
     /// Non-blocking (bounded by `timeout`) poll of the live `/ws/webclient` stream for
     /// server-pushed MyInfo, GroupsInfo, or SystemParameters changes.
     pub fn poll_remote_update(

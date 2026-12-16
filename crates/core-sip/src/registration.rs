@@ -117,6 +117,9 @@ impl RegistrationMachine {
         });
         Ok(RegistrationEvent::Send(req))
     }
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.renew.into_iter().chain(self.expires).min()
+    }
     pub fn tick(&mut self, now_ms: u64) -> Result<RegistrationEvent> {
         if self.expires.is_some_and(|t| now_ms >= t) {
             self.expires = None;

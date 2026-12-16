@@ -355,6 +355,12 @@ fn serve(
 
 // The server learns the peer from the first datagram, then uses a connected socket.
 struct ServerUdp(UdpSocket);
+#[cfg(unix)]
+impl std::os::fd::AsFd for ServerUdp {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 impl Datagram for ServerUdp {
     fn send(&self, b: &[u8]) -> std::io::Result<usize> {
         self.0.send(b)

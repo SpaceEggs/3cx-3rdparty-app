@@ -919,6 +919,7 @@ dependencies = [
  "core-sip",
  "core-transport",
  "getrandom 0.4.3",
+ "nix",
  "rcgen",
  "rustls",
  "serde_json",

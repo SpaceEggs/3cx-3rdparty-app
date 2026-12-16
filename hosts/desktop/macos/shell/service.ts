@@ -6,6 +6,7 @@ import type {Host} from "./src/state/store";
 import type {AudioRoute,UiEvent} from "./src/bridge/contracts";
 
 const child=spawn("Softphone",["--service"],{stdin:"pipe",lines:true});
+let wake: (()=>void) | undefined;
 let serial=0,stopped=false;
 const pending=new Map<number,{resolve:(value:any)=>void;reject:()=>void}>();
 function rpc<T>(method:string,args:unknown=null):Promise<T>{
@@ -23,7 +24,8 @@ function close(){
 }
 child.on("stdout",line=>{
  try{
-  const {id,ok,value}=JSON.parse(line);
+  const {id,ok,value,event}=JSON.parse(line);
+  if(event==="changed"){wake?.();return}
   const slot=pending.get(id);pending.delete(id);
   if(ok)slot?.resolve(value);else slot?.reject();
  }catch{close()}
@@ -33,6 +35,7 @@ Application.on("quitRequest",async()=>{
  if(stopped||await rpc<boolean>("quit",true).catch(()=>true))Application.quit();
 });
 export const service:Host={
+ onEvents(listener){wake=listener;return ()=>{if(wake===listener)wake=undefined}},
  dispatch_ui_json:json=>rpc<string>("dispatch_ui_json",json),
  events_since:rev=>rpc<UiEvent[]>("events_since",rev),
  pickSource:method=>rpc<string|null>("pickSource",method),

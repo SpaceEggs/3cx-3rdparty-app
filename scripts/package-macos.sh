@@ -28,6 +28,24 @@ export RUSTFLAGS="--remap-path-prefix=$HOME=/build/home --remap-path-prefix=$ROO
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 cp hosts/desktop/macos/Info.plist "$BUNDLE/Contents/Info.plist"
 cp app/nsh.json "$RES/nsh.json"
+xcrun swiftc scripts/macos-icon.swift -o "$STAGE/macos-icon"
+make_icon() {
+    local ICONSET="$STAGE/$1.iconset"
+    mkdir -p "$ICONSET"
+    "$STAGE/macos-icon" "app/assets/branding/$2.png" "$STAGE/$1.png"
+    for size in 16 32 128 256 512; do
+        for scale in 1 2; do
+            pixels=$((size * scale))
+            suffix=""
+            if [[ $scale == 2 ]]; then suffix="@2x"; fi
+            sips -z "$pixels" "$pixels" "$STAGE/$1.png" \
+                --out "$ICONSET/icon_${size}x${size}${suffix}.png" >/dev/null
+        done
+    done
+    iconutil -c icns "$ICONSET" -o "$RES/$1.icns"
+}
+make_icon Softphone softphone-flat
+if [[ $MODE == gui ]]; then make_icon SoftphoneLight softphone-light-gray; fi
 if [[ $MODE == host ]]; then
     EXE=softphone-desktop-host
     export CARGO_TARGET_DIR="$ROOT/target"

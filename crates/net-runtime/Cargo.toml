@@ -27,3 +27,6 @@ zeroize = "1"
 rcgen = "0.14"
 aws-lc-rs = { version = "1", default-features = false }
 yasna = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["poll"] }

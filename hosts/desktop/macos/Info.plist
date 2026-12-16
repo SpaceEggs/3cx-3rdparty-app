@@ -2,6 +2,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key><string>Softphone</string>
+    <key>CFBundleIconFile</key><string>Softphone.icns</string>
     <key>CFBundleExecutable</key><string>Softphone</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>1</string>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Softphone</title>
+  <path fill="#ffffff" d="M0 0H1024V1024H0Z"/>
+  <g transform="translate(17 -19)">
+    <path fill="none" stroke="#0596d4" stroke-width="72" stroke-linecap="round" d="M496 205 A321 321 0 0 1 817 526 M496 349 A177 177 0 0 1 673 526"/>
+    <path fill="#373737" d="M253 201 C294 174 341 183 361 226 L404 319 Q425 363 385 394 L334 432 Q306 453 324 488 C360 561 461 662 534 698 Q569 716 590 688 L628 637 Q659 597 703 618 L796 661 C839 681 848 728 821 769 C769 848 704 896 607 871 C420 823 199 602 151 415 C126 318 174 253 253 201Z"/>
+  </g>
+</svg>

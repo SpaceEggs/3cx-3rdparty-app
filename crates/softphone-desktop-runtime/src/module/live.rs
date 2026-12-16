@@ -170,16 +170,24 @@ pub(super) enum PresenceCmd {
 }
 pub(super) struct PresenceLink {
     tx: mpsc::Sender<PresenceCmd>,
+    #[cfg(unix)]
+    wake: net_runtime::wake::Wake,
 }
 impl PresenceLink {
+    fn send(&self, cmd: PresenceCmd) {
+        if self.tx.send(cmd).is_ok() {
+            #[cfg(unix)]
+            self.wake.notify();
+        }
+    }
     pub(super) fn set(&self, profile: PresenceProfile) {
-        let _ = self.tx.send(PresenceCmd::Set(profile));
+        self.send(PresenceCmd::Set(profile));
     }
     pub(super) fn sync_history(&self) {
-        let _ = self.tx.send(PresenceCmd::SyncHistory);
+        self.send(PresenceCmd::SyncHistory);
     }
     pub(super) fn shutdown(&self) {
-        let _ = self.tx.send(PresenceCmd::Shutdown);
+        self.send(PresenceCmd::Shutdown);
     }
 }
 const RECONNECT_BACKOFF_SECS: [u64; 5] = [5, 10, 20, 40, 60];
@@ -309,12 +317,26 @@ fn attach_connection(
                 .account
                 .map(|a| (a.account_id, a.preview.extension));
             let (ptx, prx) = mpsc::channel();
-            c.presence = Some(PresenceLink { tx: ptx });
+            #[cfg(unix)]
+            let (wake, waiter) = net_runtime::wake::pair().map_err(|_| Unavailable)?;
+            c.presence = Some(PresenceLink {
+                tx: ptx,
+                #[cfg(unix)]
+                wake,
+            });
             let weak = Arc::downgrade(&control);
             let _ = std::thread::Builder::new()
                 .name("softphone-presence".into())
                 .spawn(move || {
-                    run_presence_worker(client, prx, weak, generation, account_meta);
+                    run_presence_worker(
+                        client,
+                        prx,
+                        #[cfg(unix)]
+                        waiter,
+                        weak,
+                        generation,
+                        account_meta,
+                    );
                 });
         }
     }
@@ -599,6 +621,7 @@ impl Control {
 fn run_presence_worker(
     mut client: MyPhoneClient,
     prx: mpsc::Receiver<PresenceCmd>,
+    #[cfg(unix)] waiter: net_runtime::wake::Waiter,
     weak: std::sync::Weak<Mutex<Control>>,
     generation: u64,
     account_meta: Option<(AccountId, String)>,
@@ -678,7 +701,11 @@ fn run_presence_worker(
                     }
                 }
             }
-            match client.poll_remote_update(Duration::from_millis(150)) {
+            #[cfg(unix)]
+            let update = client.wait_remote_update(&waiter, pending_history_at);
+            #[cfg(not(unix))]
+            let update = client.poll_remote_update(Duration::from_millis(150));
+            match update {
                 Ok(Some(upd)) => {
                     // The bridge deduplicates both profile and label-only changes.
                     last_synced = Some(upd.presence);
@@ -758,7 +785,14 @@ fn run_presence_worker(
                 }
             }
         } else {
-            match prx.recv_timeout(Duration::from_millis(200)) {
+            let command = if auth_failed {
+                prx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            } else {
+                prx.recv_timeout(
+                    next_reconnect.saturating_duration_since(std::time::Instant::now()),
+                )
+            };
+            match command {
                 Ok(PresenceCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     client.close();
                     break;
@@ -1020,11 +1054,20 @@ mod tests {
             reason: EndReason::Remote,
         });
         assert!(snapshot().calls.is_empty());
+        let wakes = rt.subscribe_events().unwrap();
+        let before = snapshot().revision;
         update(Update::IncomingCall {
             call_id: "incoming".into(),
             remote_uri: "sip:303@pbx.invalid".into(),
             display: Some("Synthetic".into()),
         });
+        // The entire burst is recoverable after one nonblocking notification.
+        wakes.try_recv().unwrap();
+        assert!(wakes.try_recv().is_err());
+        let events: Vec<serde_json::Value> =
+            serde_json::from_str(&rt.events_since(before).unwrap()).unwrap();
+        assert!(events.iter().any(|e| e["payload"]["type"] == "callChanged"
+            && e["payload"]["call"]["summary"]["direction"] == "Incoming"));
         let incoming = snapshot().calls.remove(0);
         assert!(incoming.peer_number.as_deref() == Some("303"));
         rt.dispatch(UiCommand::Answer {

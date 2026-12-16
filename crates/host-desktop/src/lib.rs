@@ -154,6 +154,9 @@ impl<
     pub fn snapshot(&self) -> UiSnapshot {
         self.lock().snapshot()
     }
+    pub fn subscribe_events(&self) -> std::sync::mpsc::Receiver<()> {
+        self.lock().subscribe_events()
+    }
     pub fn events_since(&self, revision: u64) -> Result<Vec<UiEvent>> {
         Ok(self.lock().events_since(revision)?)
     }

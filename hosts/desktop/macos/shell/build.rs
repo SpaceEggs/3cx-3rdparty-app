@@ -76,6 +76,7 @@ fn main() {
         "src/state/models.ts",
         "src/state/store.ts",
         "src/theme/platformTheme.ts",
+        "src/theme/trayIcons.ts",
         "src/components/CallPanel.tsx",
         "src/components/Common.tsx",
         "src/components/DiagnosticsModal.tsx",
@@ -134,7 +135,20 @@ fn main() {
             .join("runtime/macos/nsh-macos-app");
         fs::create_dir_all(contents.join("MacOS")).unwrap();
         println!("cargo:rerun-if-changed={}", runner.display());
-        fs::copy(runner, contents.join("MacOS/SoftphoneAppKit")).unwrap();
+        let kit = runner.with_extension("link");
+        println!("cargo:rerun-if-changed={}", kit.display());
+        println!("cargo:rerun-if-changed=DockIcon.m");
+        println!("cargo:rerun-if-changed=link-appkit.sh");
+        assert!(
+            Command::new("bash")
+                .arg("link-appkit.sh")
+                .arg(kit)
+                .arg(contents.join("MacOS/SoftphoneAppKit"))
+                .status()
+                .unwrap()
+                .success(),
+            "AppKit link failed"
+        );
         fs::copy(
             compiled.join("bundle.nshc"),
             resources.join("nsh/bundle.nshc"),

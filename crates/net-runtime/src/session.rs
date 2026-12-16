@@ -138,6 +138,8 @@ pub enum SessionUpdate {
 
 pub struct LiveSession {
     tx: mpsc::SyncSender<SessionCommand>,
+    #[cfg(unix)]
+    wake: crate::wake::Wake,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -158,6 +160,8 @@ impl LiveSession {
         open: impl FnOnce((&str, u16)) -> Result<(Ipv4Addr, C, Option<U>)> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel(128);
+        #[cfg(unix)]
+        let (wake, waiter) = crate::wake::pair()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let worker = thread::Builder::new()
@@ -166,6 +170,8 @@ impl LiveSession {
                 update(SessionUpdate::Connecting);
                 let mut driver = Driver {
                     rx,
+                    #[cfg(unix)]
+                    waiter,
                     update: Box::new(update),
                     live_audio,
                     calls: Vec::new(),
@@ -190,6 +196,8 @@ impl LiveSession {
             .map_err(|_| Error::Control)?;
         Ok(Self {
             tx,
+            #[cfg(unix)]
+            wake,
             stop,
             worker: Some(worker),
         })
@@ -197,15 +205,22 @@ impl LiveSession {
     pub fn send(&self, command: SessionCommand) -> Result<()> {
         if matches!(command, SessionCommand::Shutdown) {
             self.stop.store(true, Ordering::Release);
+            #[cfg(unix)]
+            self.wake.notify();
             return Ok(());
         }
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        self.tx.try_send(command).map_err(|_| Error::Control)
+        self.tx.try_send(command).map_err(|_| Error::Control)?;
+        #[cfg(unix)]
+        self.wake.notify();
+        Ok(())
     }
     pub fn shutdown(mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake.notify();
         self.worker
             .take()
             .ok_or(Error::Control)?
@@ -216,6 +231,8 @@ impl LiveSession {
 impl Drop for LiveSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.wake.notify();
     }
 }
 
@@ -366,6 +383,8 @@ const MAX_CALLS: usize = 2;
 
 pub(super) struct Driver {
     rx: mpsc::Receiver<SessionCommand>,
+    #[cfg(unix)]
+    waiter: crate::wake::Waiter,
     update: Box<dyn FnMut(SessionUpdate) + Send>,
     live_audio: bool,
     calls: Vec<Call>,
@@ -1051,8 +1070,10 @@ impl Driver {
                 self.end_all(EndReason::Local);
                 return Ok(());
             }
+            let mut processed = 0;
             for _ in 0..16 {
                 let Ok(cmd) = self.rx.try_recv() else { break };
+                processed += 1;
                 if let Some(msg) = self.command(cmd, ctx, now)? {
                     t.write_sip(msg)?
                 }
@@ -1068,9 +1089,56 @@ impl Driver {
             }
             let mut action = sip.tick(ms)?;
             if action == Action::Ignored {
+                // Never wait on the socket while decoded frames or TLS plaintext remain.
+                #[cfg(unix)]
+                if queue.is_empty() && t.stream.conn.wants_read() {
+                    let mut due = t.session.keepalive_deadline();
+                    for d in [
+                        renewal,
+                        t.challenge_until,
+                        sip.next_deadline_ms().map(Duration::from_millis),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        due = due.min(d);
+                    }
+                    for c in &self.calls {
+                        for d in [
+                            c.deadline,
+                            c.invite.as_ref().map(|v| v.deadline),
+                            c.refer.as_ref().map(|v| v.1),
+                            c.media
+                                .as_ref()
+                                .filter(|_| matches!(c.phase, Phase::Talking))
+                                .map(|m| m.next),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            due = due.min(d);
+                        }
+                    }
+                    let udp = t
+                        .udp
+                        .as_ref()
+                        .filter(|_| t.challenge_until.is_some() || t.session.udp_active())
+                        .map(|s| s.as_fd());
+                    let timeout = if processed == 16 {
+                        Duration::ZERO
+                    } else {
+                        due.saturating_sub(t.start.elapsed())
+                    };
+                    if !self.waiter.readable(t.stream.sock.as_fd(), udp, timeout)? {
+                        continue;
+                    }
+                }
                 let Some(frame) = t.next_frame(buf, queue)? else {
                     continue;
                 };
+                // Waiting can span a keepalive interval. Timestamp the received frame, not the wait.
+                let now = t.start.elapsed();
+                let ms = now.as_millis() as u64;
                 t.session.note_activity(now);
                 match frame.tag() {
                     Tag::Rtp0 => {

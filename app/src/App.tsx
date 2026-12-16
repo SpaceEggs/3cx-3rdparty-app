@@ -14,6 +14,7 @@ import {
 import { Window, Application, Menu, Tray, displays, titleBar, type MenuItem, type TrayTitleRun, type WindowRef } from "nsh/desktop";
 import {
   theme as t,
+  trayIcon,
   appearance,
   state,
   tab,
@@ -231,10 +232,7 @@ mount(() => {
       const info = presence(s?.status, s?.profile_labels);
       const missed = s?.missed_count ?? 0;
       const acct = s?.account?.preview;
-      const title: TrayTitleRun[] = [
-        { text: "☎ " },
-        { text: "●", color: info.color },
-      ];
+      const title: TrayTitleRun[] = [{ text: "●", color: info.color }];
       if (missed > 0) title.push({ text: ` ${missed}` });
       const tooltip = acct
         ? `${acct.account_name || acct.extension} (${acct.extension}) · ${info.title}${info.subtitle ? ` (${info.subtitle})` : ""}`
@@ -260,7 +258,7 @@ mount(() => {
         { type: "separator" },
         { label: "退出 Softphone", onSelect: () => Menu.perform("quit") },
       );
-      Tray.set({ title, tooltip, menu });
+      Tray.set({ icon: trayIcon(), title, tooltip, menu });
     });
     cleanup(() => Tray.set(null));
   }

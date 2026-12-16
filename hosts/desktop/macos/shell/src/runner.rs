@@ -207,7 +207,22 @@ fn call(rt: &SoftphoneDesktopRuntime, method: &str, arg: &Value) -> Result<Value
 }
 fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let events = rt.subscribe_events().map_err(|_| ())?;
+    std::thread::Builder::new()
+        .name("softphone-ui-wake".into())
+        .spawn(move || {
+            while events.recv().is_ok() {
+                let mut out = io::stdout().lock();
+                if out
+                    .write_all(b"{\"event\":\"changed\"}\n")
+                    .and_then(|_| out.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|_| ())?;
     loop {
         let mut line = Zeroizing::new(Vec::new());
         let n = input
@@ -228,6 +243,8 @@ fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
         let result = call(&rt, method, &request["args"]);
         let stopped = method == "quit" && result == Ok(Value::Bool(true));
         let reply = json!({"id":id,"ok":result.is_ok(),"value":result.unwrap_or(Value::Null)});
+        // Serialize the entire line with notifications, never block them on stdin.
+        let mut output = io::stdout().lock();
         serde_json::to_writer(&mut output, &reply).map_err(|_| ())?;
         output
             .write_all(b"\n")

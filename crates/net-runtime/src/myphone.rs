@@ -1853,22 +1853,43 @@ pub fn parse_provisioning_target(raw: &str) -> Result<(String, u16, String), MyP
     Ok((host.to_owned(), port, path_and_query.to_owned()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProvisioningFetchError {
+    InvalidUrl,
+    Network,
+    Redirect,
+    Status(u16),
+    InvalidPayload,
+}
+
 /// Download a 3CX provisioning config over strict system-CA HTTPS (same-origin redirects only).
 pub fn fetch_provisioning_config(raw: &str) -> Result<(String, Zeroizing<Vec<u8>>), MyPhoneError> {
     let roots = system_roots()?;
-    fetch_provisioning_config_with_roots(raw, roots)
+    fetch_provisioning_config_detailed_with_roots(raw, roots).map_err(|e| match e {
+        ProvisioningFetchError::Network => MyPhoneError::Network,
+        _ => MyPhoneError::Protocol,
+    })
 }
 
-fn fetch_provisioning_config_with_roots(
+pub fn fetch_provisioning_config_detailed(
+    raw: &str,
+) -> std::result::Result<(String, Zeroizing<Vec<u8>>), ProvisioningFetchError> {
+    let roots = system_roots().map_err(|_| ProvisioningFetchError::Network)?;
+    fetch_provisioning_config_detailed_with_roots(raw, roots)
+}
+
+fn fetch_provisioning_config_detailed_with_roots(
     raw: &str,
     roots: RootCertStore,
-) -> Result<(String, Zeroizing<Vec<u8>>), MyPhoneError> {
-    let (orig_host, orig_port, mut path) = parse_provisioning_target(raw)?;
+) -> std::result::Result<(String, Zeroizing<Vec<u8>>), ProvisioningFetchError> {
+    use ProvisioningFetchError::*;
+    let (orig_host, orig_port, mut path) =
+        parse_provisioning_target(raw).map_err(|_| InvalidUrl)?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls_cfg = Arc::new(
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|_| MyPhoneError::Network)?
+            .map_err(|_| Network)?
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
@@ -1881,9 +1902,13 @@ fn fetch_provisioning_config_with_roots(
             &path,
             &headers,
             core_account::MAX_SIZE,
-        )?;
+        )
+        .map_err(|e| match e {
+            MyPhoneError::Network => Network,
+            _ => InvalidPayload,
+        })?;
         if matches!(status, 301 | 302 | 307 | 308) {
-            let loc = location.ok_or(MyPhoneError::Protocol)?;
+            let loc = location.ok_or(Redirect)?;
             let next = if loc.starts_with('/') {
                 format!(
                     "https://{}{}",
@@ -1893,19 +1918,23 @@ fn fetch_provisioning_config_with_roots(
             } else {
                 loc
             };
-            let (next_host, next_port, next_path) = parse_provisioning_target(&next)?;
+            let (next_host, next_port, next_path) =
+                parse_provisioning_target(&next).map_err(|_| Redirect)?;
             if !next_host.eq_ignore_ascii_case(&orig_host) || next_port != orig_port {
-                return Err(MyPhoneError::Protocol);
+                return Err(Redirect);
             }
             path = next_path;
             continue;
         }
-        if status != 200 || body.is_empty() || body.len() > core_account::MAX_SIZE {
-            return Err(MyPhoneError::Protocol);
+        if status != 200 {
+            return Err(Status(status));
+        }
+        if body.is_empty() || body.len() > core_account::MAX_SIZE {
+            return Err(InvalidPayload);
         }
         return Ok((orig_host, Zeroizing::new(body)));
     }
-    Err(MyPhoneError::Protocol)
+    Err(Redirect)
 }
 
 fn wait_for_ws_start(ws: &mut WsStream, timeout: Duration) -> Result<(), MyPhoneError> {
@@ -1976,12 +2005,30 @@ fn system_roots() -> Result<RootCertStore, MyPhoneError> {
             for cert in iter.flatten() {
                 let _ = store.add(cert);
             }
-            if !store.is_empty() {
-                return Ok(store);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-certificate",
+            "-a",
+            "-p",
+            "/System/Library/Keychains/SystemRootCertificates.keychain",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            for cert in CertificateDer::pem_slice_iter(&out.stdout).flatten() {
+                let _ = store.add(cert);
             }
         }
     }
-    Err(MyPhoneError::Network)
+    if store.is_empty() {
+        return Err(MyPhoneError::Network);
+    }
+    Ok(store)
 }
 
 fn base64_encode(bytes: &[u8]) -> String {

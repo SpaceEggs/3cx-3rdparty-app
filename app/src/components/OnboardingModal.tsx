@@ -18,6 +18,22 @@ import {
 } from "../state/store";
 import { Button, Label, Sheet, dismiss } from "./Common";
 
+function hostErrorText(error: unknown) {
+  const code = error instanceof Error ? error.message : "";
+  if (code === "link.invalid_url")
+    return "配置链接格式无效，请粘贴 https:// 开头且路径包含 /provisioning/ 的 3CX 配置链接。";
+  if (code === "link.network") return "无法连接配置服务器，请检查网络连接后重试。";
+  if (code.startsWith("link.http."))
+    return "配置服务器返回 HTTP " + code.slice("link.http.".length) + "，该链接可能已失效或过期。";
+  if (code === "link.invalid_payload") return "配置服务器没有返回有效的 3CX 配置。";
+  if (code === "link.redirect") return "配置链接跳转异常，仅支持同域名跳转。";
+  if (code === "link.invalid_config") return "下载的配置内容无效，请重新生成配置链接。";
+  if (code === "link.host_mismatch") return "配置中的服务器地址与链接域名不一致，已拒绝导入。";
+  if (code === "link.stage") return "无法暂存配置，请稍后重试。";
+  if (code === "link.dialog_failed") return "无法打开链接输入框，请重试。";
+  return "本机服务不可用，请重试";
+}
+
 export function Welcome() {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 18, padding: 24 }}>
@@ -50,7 +66,14 @@ export function OnboardingModal() {
     if (method === "screen") {
       screenPermission.set(false);
       notice.set("正在检查屏幕录制权限…");
-      const allowed = await attempt(() => host().prepareScreenQr());
+      let allowed: boolean | undefined;
+      try {
+        allowed = await host().prepareScreenQr();
+      } catch (error) {
+        notice.set(hostErrorText(error));
+        busy.set(false);
+        return;
+      }
       if (!allowed) {
         screenPermission.set(true);
         notice.set("需要屏幕录制权限：请在“系统设置 → 隐私与安全性 → 屏幕录制”中允许 Softphone，然后点击“重启应用”再重新扫码。");
@@ -60,19 +83,30 @@ export function OnboardingModal() {
       notice.set("正在识别屏幕上的二维码…");
       hideMainWindow();
       await new Promise((resolve) => setTimeout(resolve, 450));
+      let scanError = "";
       try {
-        handle = await attempt(() => host().pickSource(method));
+        handle = await host().pickSource(method);
+      } catch (error) {
+        scanError = hostErrorText(error);
       } finally {
         showMainWindow();
       }
       if (handle) notice.set("");
+      else if (scanError) notice.set(scanError);
       else notice.set("未在屏幕中找到二维码，请确认二维码当前正在屏幕上显示后重试。");
     } else {
       screenPermission.set(false);
       notice.set("");
-      handle = await attempt(() => host().pickSource(method));
+      try {
+        handle = await host().pickSource(method);
+      } catch (error) {
+        notice.set(hostErrorText(error));
+      }
     }
-    if (handle) await send({ type: "previewImport", source_handle: handle });
+    if (handle) {
+      notice.set("");
+      await send({ type: "previewImport", source_handle: handle });
+    }
     busy.set(false);
   }
   async function cancel() {

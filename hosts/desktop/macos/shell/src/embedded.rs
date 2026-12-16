@@ -49,12 +49,14 @@ impl Native {
             }
             let rt = owner()?;
             return blocking(move || {
+                let mut last_error = unavailable();
                 for qr in &candidates {
-                    if let Ok(handle) = rt.import_provisioning_url(qr) {
-                        return Ok(Some(handle));
+                    match rt.import_provisioning_url_detailed(qr) {
+                        Ok(handle) => return Ok(Some(handle)),
+                        Err(e) => last_error = e.code(),
                     }
                 }
-                Err(unavailable())
+                Err(last_error)
             })
             .await
             .map_err(|_| unavailable())?;

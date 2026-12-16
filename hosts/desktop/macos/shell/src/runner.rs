@@ -83,29 +83,46 @@ fn prompt_link() -> Result<Option<Zeroizing<String>>> {
     );
     Ok((!text.is_empty()).then_some(text))
 }
-fn call(rt: &SoftphoneDesktopRuntime, method: &str, arg: &Value) -> Result<Value> {
-    let text = || arg.as_str().ok_or(());
+fn host_error() -> String {
+    "host.unavailable".to_owned()
+}
+
+fn call(
+    rt: &SoftphoneDesktopRuntime,
+    method: &str,
+    arg: &Value,
+) -> std::result::Result<Value, String> {
+    let text = || {
+        arg.as_str()
+            .ok_or_else(|| "host.invalid_request".to_owned())
+    };
+    let parse_error = || "host.invalid_request".to_owned();
     match method {
         "dispatch_ui_json" => Ok(json!(rt.dispatch_ui_json(text()?))),
-        "events_since" => {
-            serde_json::from_str(&rt.events_since(arg.as_u64().ok_or(())?).map_err(|_| ())?)
-                .map_err(|_| ())
+        "events_since" => serde_json::from_str(
+            &rt.events_since(arg.as_u64().ok_or_else(parse_error)?)
+                .map_err(|_| host_error())?,
+        )
+        .map_err(|_| host_error()),
+        "pickSource" if matches!(text()?, "file" | "drop" | "share") => {
+            match panel(false).map_err(|_| host_error())? {
+                Some(path) => Ok(json!(import(rt, &path).map_err(|_| host_error())?)),
+                None => Ok(Value::Null),
+            }
         }
-        "pickSource" if matches!(text()?, "file" | "drop" | "share") => match panel(false)? {
-            Some(path) => Ok(json!(import(rt, &path)?)),
-            None => Ok(Value::Null),
-        },
         "pickSource" if text()? == "screen" => {
-            let candidates = crate::screen_qr::scan_screen()?;
+            let candidates = crate::screen_qr::scan_screen().map_err(|_| host_error())?;
             if candidates.is_empty() {
                 return Ok(Value::Null);
             }
+            let mut last_error = "link.invalid_payload".to_owned();
             for qr in candidates {
-                if let Ok(handle) = rt.import_provisioning_url(&qr) {
-                    return Ok(json!(handle));
+                match rt.import_provisioning_url_detailed(&qr) {
+                    Ok(handle) => return Ok(json!(handle)),
+                    Err(e) => last_error = e.code(),
                 }
             }
-            Err(())
+            Err(last_error)
         }
         "prepareScreenQr" => Ok(json!(crate::screen_qr::prepare_screen_access())),
         "openScreenSettings" => {
@@ -117,20 +134,25 @@ fn call(rt: &SoftphoneDesktopRuntime, method: &str, arg: &Value) -> Result<Value
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .map_err(|_| ())?;
+                .map_err(|_| host_error())?;
             if !status.success() {
-                return Err(());
+                return Err(host_error());
             }
             Ok(Value::Null)
         }
-        "pickSource" if text()? == "link" => match prompt_link()? {
-            Some(url) => Ok(json!(rt.import_provisioning_url(&url).map_err(|_| ())?)),
-            None => Ok(Value::Null),
-        },
-        "saveDiagnostics" => match panel(true)? {
+        "pickSource" if text()? == "link" => {
+            match prompt_link().map_err(|_| "link.dialog_failed".to_owned())? {
+                Some(url) => match rt.import_provisioning_url_detailed(&url) {
+                    Ok(handle) => Ok(json!(handle)),
+                    Err(e) => Err(e.code()),
+                },
+                None => Ok(Value::Null),
+            }
+        }
+        "saveDiagnostics" => match panel(true).map_err(|_| host_error())? {
             Some(path) => Ok(json!(rt
                 .save_diagnostics(&path, text()?)
-                .map_err(|_| ())?)),
+                .map_err(|_| host_error())?)),
             None => Ok(json!(false)),
         },
         "testMicrophone" => Ok(json!(rt.test_microphone())),
@@ -141,9 +163,9 @@ fn call(rt: &SoftphoneDesktopRuntime, method: &str, arg: &Value) -> Result<Value
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .map_err(|_| ())?;
+                .map_err(|_| host_error())?;
             if !status.success() {
-                return Err(());
+                return Err(host_error());
             }
             Ok(Value::Null)
         }
@@ -153,13 +175,13 @@ fn call(rt: &SoftphoneDesktopRuntime, method: &str, arg: &Value) -> Result<Value
                 .map(|d| json!({"id":d.id,"label":d.label}))
                 .collect(),
         )),
-        "chooseOutput" => Ok(json!(
-            rt.choose_output(serde_json::from_value(arg.clone()).map_err(|_| ())?)
-        )),
+        "chooseOutput" => Ok(json!(rt.choose_output(
+            serde_json::from_value(arg.clone()).map_err(|_| parse_error())?
+        ))),
         "quit" => Ok(json!(rt
             .quit(arg.as_bool().unwrap_or(false))
-            .map_err(|_| ())?)),
-        _ => Err(()),
+            .map_err(|_| host_error())?)),
+        _ => Err("host.invalid_request".to_owned()),
     }
 }
 fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
@@ -198,13 +220,22 @@ fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
         let id = request["id"].as_u64().ok_or(())?;
         let method = request["method"].as_str().ok_or(())?;
         let result = call(&rt, method, &request["args"]);
-        let stopped = method == "quit" && result == Ok(Value::Bool(true));
-        let reply = json!({"id":id,"ok":result.is_ok(),"value":result.unwrap_or(Value::Null)});
+        let stopped = method == "quit"
+            && result
+                .as_ref()
+                .map_or(false, |value| value == &Value::Bool(true));
+        let reply = match result {
+            Ok(value) => json!({"id":id,"ok":true,"value":value}),
+            Err(error) => json!({"id":id,"ok":false,"value":Value::Null,"error":error}),
+        };
         // Serialize the entire line with notifications, never block them on stdin.
         let mut output = io::stdout().lock();
         serde_json::to_writer(&mut output, &reply).map_err(|_| ())?;
         output
-            .write_all(b"\n")
+            .write_all(
+                b"
+",
+            )
             .and_then(|_| output.flush())
             .map_err(|_| ())?;
         if stopped {

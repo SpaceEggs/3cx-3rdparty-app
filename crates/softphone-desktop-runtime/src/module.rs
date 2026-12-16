@@ -27,6 +27,34 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProvisioningLinkError {
+    InvalidUrl,
+    Network,
+    Redirect,
+    HttpStatus(u16),
+    InvalidPayload,
+    InvalidConfig,
+    HostMismatch,
+    Unavailable,
+    Stage,
+}
+impl ProvisioningLinkError {
+    pub fn code(&self) -> String {
+        match self {
+            Self::InvalidUrl => "link.invalid_url".to_owned(),
+            Self::Network => "link.network".to_owned(),
+            Self::Redirect => "link.redirect".to_owned(),
+            Self::HttpStatus(code) => format!("link.http.{code}"),
+            Self::InvalidPayload => "link.invalid_payload".to_owned(),
+            Self::InvalidConfig => "link.invalid_config".to_owned(),
+            Self::HostMismatch => "link.host_mismatch".to_owned(),
+            Self::Unavailable => "host.unavailable".to_owned(),
+            Self::Stage => "link.stage".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleError {
     InvalidRequest,
@@ -282,11 +310,31 @@ impl SoftphoneDesktopRuntime {
         self.stage(generation, staged)
     }
     pub fn import_provisioning_url(&self, raw_url: &str) -> Result<String> {
-        let generation = self.lock()?.host.generation();
-        let (url_host, bytes) =
-            net_runtime::myphone::fetch_provisioning_config(raw_url).map_err(|_| Source)?;
+        self.import_provisioning_url_detailed(raw_url)
+            .map_err(|e| match e {
+                ProvisioningLinkError::Unavailable => Unavailable,
+                _ => Source,
+            })
+    }
+    pub fn import_provisioning_url_detailed(
+        &self,
+        raw_url: &str,
+    ) -> std::result::Result<String, ProvisioningLinkError> {
+        use ProvisioningLinkError::*;
+        let generation = self.lock().map_err(|_| Unavailable)?.host.generation();
+        let (url_host, bytes) = net_runtime::myphone::fetch_provisioning_config_detailed(raw_url)
+            .map_err(|e| {
+            use net_runtime::myphone::ProvisioningFetchError as F;
+            match e {
+                F::InvalidUrl => InvalidUrl,
+                F::Network => Network,
+                F::Redirect => Redirect,
+                F::Status(code) => HttpStatus(code),
+                F::InvalidPayload => InvalidPayload,
+            }
+        })?;
         let staged = parse_with_tunnel_default(&bytes, std::num::NonZeroU16::new(5090))
-            .map_err(|_| Source)?;
+            .map_err(|_| InvalidConfig)?;
         let host_matches = staged.preview().pbx_host.eq_ignore_ascii_case(&url_host)
             || staged
                 .settings()
@@ -299,9 +347,9 @@ impl SoftphoneDesktopRuntime {
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(&url_host));
         if !host_matches {
-            return Err(Source);
+            return Err(HostMismatch);
         }
-        self.stage(generation, staged)
+        self.stage(generation, staged).map_err(|_| Stage)
     }
     pub fn import_qr_handle(&self, qr: &str) -> Result<String> {
         if qr.len() > MAX_SIZE {

@@ -8,26 +8,26 @@ import type {AudioRoute,UiEvent} from "./src/bridge/contracts";
 const child=spawn("Softphone",["--service"],{stdin:"pipe",lines:true});
 let wake: (()=>void) | undefined;
 let serial=0,stopped=false;
-const pending=new Map<number,{resolve:(value:any)=>void;reject:()=>void}>();
+const pending=new Map<number,{resolve:(value:any)=>void;reject:(err:Error)=>void}>();
 function rpc<T>(method:string,args:unknown=null):Promise<T>{
   return new Promise((resolve,reject)=>{
     if(stopped){reject(new Error("Unavailable"));return}
     const id=++serial;
-    pending.set(id,{resolve,reject:()=>reject(new Error("HostRejected"))});
+    pending.set(id,{resolve,reject});
     try{child.write(JSON.stringify({id,method,args})+"\n")}catch{pending.delete(id);reject(new Error("Unavailable"))}
   })
 }
 function close(){
  stopped=true;
- for(const p of pending.values())p.reject();
+ for(const p of pending.values())p.reject(new Error("Unavailable"));
  pending.clear();
 }
 child.on("stdout",line=>{
  try{
-  const {id,ok,value,event}=JSON.parse(line);
+  const {id,ok,value,event,error}=JSON.parse(line);
   if(event==="changed"){wake?.();return}
   const slot=pending.get(id);pending.delete(id);
-  if(ok)slot?.resolve(value);else slot?.reject();
+  if(ok)slot?.resolve(value);else slot?.reject(new Error(typeof error==="string"&&error?error:"HostRejected"));
  }catch{close()}
 });
 child.on("exit",close);

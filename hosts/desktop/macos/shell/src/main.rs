@@ -6,6 +6,7 @@
 mod embedded;
 #[cfg(not(embedded))]
 mod runner;
+mod screen_qr;
 use audio_engine::{AudioIo, CpalAudioIo};
 use host_desktop::{Desktop, NativeAdapter, Permission};
 use secure_store::MacOsKeychainVault;

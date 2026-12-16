@@ -40,6 +40,25 @@ impl Native {
         .map_err(|_| unavailable())?
     }
     pub async fn pick_source(method: String) -> Result<Option<String>, String> {
+        if method == "screen" {
+            let candidates = blocking(crate::screen_qr::scan_screen)
+                .await
+                .map_err(|_| unavailable())?;
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            let rt = owner()?;
+            return blocking(move || {
+                for qr in &candidates {
+                    if let Ok(handle) = rt.import_provisioning_url(qr) {
+                        return Ok(Some(handle));
+                    }
+                }
+                Err(unavailable())
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        }
         if !matches!(method.as_str(), "file" | "drop" | "share") {
             return Err(unavailable());
         }

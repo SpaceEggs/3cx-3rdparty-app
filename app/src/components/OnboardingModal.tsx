@@ -41,10 +41,16 @@ export function OnboardingModal() {
   async function pick(method: Parameters<Host["pickSource"]>[0]) {
     if (busy()) return;
     busy.set(true);
-    notice.set("");
+    if (method === "screen") notice.set("正在识别屏幕上的二维码…");
+    else notice.set("");
     confirmed.set(null);
     const handle = await attempt(() => host().pickSource(method));
-    if (handle) await send({ type: "previewImport", source_handle: handle });
+    if (handle) {
+      notice.set("");
+      await send({ type: "previewImport", source_handle: handle });
+    } else if (method === "screen") {
+      notice.set("未在屏幕中找到二维码。首次使用请在“系统设置 → 隐私与安全性 → 屏幕录制”中允许本应用后重试。");
+    }
     busy.set(false);
   }
   async function cancel() {
@@ -98,7 +104,7 @@ export function OnboardingModal() {
               when={phone}
               else={
                 <View style={{ gap: 12 }}>
-                  <Button label="从图片识别二维码" disabled={busy()} action={() => pick("image")} />
+                  <Button label="识别屏幕上的二维码" disabled={busy()} action={() => pick("screen")} />
                   <Button label="粘贴配置链接" disabled={busy()} action={() => pick("link")} />
                 </View>
               }

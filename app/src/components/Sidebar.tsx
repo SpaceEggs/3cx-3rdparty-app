@@ -238,7 +238,7 @@ export function Sidebar() {
       <View style={{ height: 4 }} />
       <NavButton name="团队" icon="team" label="团队" />
       <NavButton name="按键" icon="keypad" label="按键" />
-      <NavButton name="最近" icon="recent" label="最近" />
+      <NavButton name="通话" icon="recent" label="通话" />
       <NavButton name="语音邮箱" icon="voicemail" label="语音邮箱" badge={unreadVoicemails()} />
       <If when={recordingsPermitted()}>
         <NavButton name="录音" icon="recordings" label="录音" />

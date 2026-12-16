@@ -29,7 +29,7 @@ export const theme = computed(() =>
 );
 export const trayIcon = () => theme().dark ? darkTrayIcon : lightTrayIcon;
 export const wide = () => columns(os, windowSize().width) === 2;
-export type Tab = "团队" | "按键" | "最近" | "语音邮箱" | "录音" | "设置";
+export type Tab = "团队" | "按键" | "通话" | "语音邮箱" | "录音" | "设置";
 export const state = signal<UiSnapshot | null>(null),
   notice = signal(""),
   tab = signal<Tab>("按键"),

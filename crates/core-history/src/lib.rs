@@ -98,6 +98,18 @@ pub struct PageCursor {
     ordinal: u64,
 }
 
+fn is_unanswered(row: &CallHistoryItem) -> bool {
+    matches!(
+        row.result,
+        CallResult::Missed
+            | CallResult::Declined
+            | CallResult::Busy
+            | CallResult::NoAnswer
+            | CallResult::Cancelled
+            | CallResult::Failed
+    )
+}
+
 fn validate(account: &AccountId, row: &CallHistoryItem) -> Result<(), HistoryError> {
     if account != &row.account_id {
         return Err(HistoryError::WrongAccount);
@@ -243,9 +255,7 @@ impl HistoryStore {
             .flat_map(|c| c.records.iter().map(|(&id, row)| (id, row)))
     }
     pub fn missed_count(&self, account: &AccountId) -> usize {
-        self.rows(account)
-            .filter(|(_, r)| r.result == CallResult::Missed)
-            .count()
+        self.rows(account).filter(|(_, r)| is_unanswered(r)).count()
     }
     pub fn list<'a>(
         &'a self,
@@ -264,7 +274,7 @@ impl HistoryStore {
             .rows(account)
             .filter(|(i, row)| {
                 after.is_none_or(|c| (row.started_at_utc, *i) < (c.started, c.ordinal))
-                    && (filter == Filter::All || row.result == CallResult::Missed)
+                    && (filter == Filter::All || is_unanswered(row))
                     && (query.is_empty()
                         || row.peer_number.to_lowercase().contains(&query)
                         || row

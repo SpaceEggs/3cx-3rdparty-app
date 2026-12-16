@@ -4,15 +4,18 @@
 
 use core_account::SecretString;
 use core_model::{
-    AccountId, CallDirection, CallHistoryItem, CallResult, HistorySource, PresenceProfile,
-    ProfileLabels, SyncStatus,
+    AccountId, CallDirection, CallHistoryItem, CallResult, ContactEntry, ContactGroup,
+    HistorySource, PresenceProfile, ProfileLabels, QualityReport, RecordingItem, SyncStatus,
+    VoicemailItem,
 };
+use std::collections::BTreeMap;
+
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::Arc,
@@ -50,6 +53,13 @@ pub struct SystemParameters {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MyGroupEntry {
+    pub id: i32,
+    pub name: Option<String>,
+    pub can_see_recordings: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MyInfoUpdate {
     pub action: Option<i32>,
     pub number: Option<String>,
@@ -59,8 +69,45 @@ pub struct MyInfoUpdate {
     pub missed_calls_count: Option<i32>,
     pub contact_image: Option<String>,
     pub has_connections: bool,
+    pub voice_mail_hint: bool,
     pub profiles_action: Option<i32>,
     pub profiles: Vec<ProfileEntry>,
+    pub groups: Vec<MyGroupEntry>,
+}
+
+#[derive(Clone, Default)]
+struct GroupMemberState {
+    extension: String,
+    first_name: String,
+    last_name: String,
+    contact_image: String,
+}
+
+impl GroupMemberState {
+    fn display_name(&self) -> Option<String> {
+        let first = self.first_name.trim();
+        let last = self.last_name.trim();
+        let combined = match (first.is_empty(), last.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => first.to_owned(),
+            (true, false) => last.to_owned(),
+            (false, false) => format!("{first} {last}"),
+        };
+        (!combined.is_empty()).then_some(combined)
+    }
+}
+
+#[derive(Clone, Default)]
+struct GroupState {
+    id: String,
+    name: String,
+    members: BTreeMap<i32, GroupMemberState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupDirectorySnapshot {
+    pub groups: Vec<ContactGroup>,
+    pub recordings_permitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,7 +389,10 @@ pub struct MyPhoneClient {
     avatar: Option<String>,
     peer_avatars: BTreeMap<String, String>,
     peer_names: BTreeMap<String, String>,
-    groups: Vec<DecodedGroup>,
+    groups: BTreeMap<String, GroupState>,
+    group_catalog: Vec<ContactGroup>,
+    my_groups: Vec<MyGroupEntry>,
+    can_see_recordings: bool,
     last_ws_activity: Instant,
 }
 
@@ -396,7 +446,10 @@ impl MyPhoneClient {
             avatar: None,
             peer_avatars: BTreeMap::new(),
             peer_names: BTreeMap::new(),
-            groups: Vec::new(),
+            groups: BTreeMap::new(),
+            group_catalog: Vec::new(),
+            my_groups: Vec::new(),
+            can_see_recordings: false,
             last_ws_activity: Instant::now(),
         })
     }
@@ -458,6 +511,9 @@ impl MyPhoneClient {
             self.params = SystemParameters::default();
             self.profiles.clear();
             self.groups.clear();
+            self.group_catalog.clear();
+            self.my_groups.clear();
+            self.can_see_recordings = false;
             self.current_profile = None;
             self.override_profile = None;
             self.has_override = false;
@@ -518,7 +574,7 @@ impl MyPhoneClient {
                     }
                     Ok(Some(WsMessage::Binary(bytes))) => {
                         self.apply_parameters(&bytes);
-                        self.apply_group_avatars(&bytes);
+                        self.apply_group_updates(&bytes);
                         if let Some(update) = decode_my_info_update(&bytes)? {
                             self.apply_my_info_update(update);
                             if !self.profiles.is_empty() || self.current_profile.is_some() {
@@ -605,7 +661,7 @@ impl MyPhoneClient {
             Ok(Some(WsMessage::Binary(bytes))) => {
                 self.last_ws_activity = Instant::now();
                 let params_changed = self.apply_parameters(&bytes);
-                let mut avatars_changed = self.apply_group_avatars(&bytes);
+                let mut avatars_changed = self.apply_group_updates(&bytes);
                 let mut history_hint = false;
                 let mut presence_changed = false;
                 if let Some(update) = decode_my_info_update(&bytes)? {
@@ -637,7 +693,15 @@ impl MyPhoneClient {
         account_id: &AccountId,
         extension_fallback: &str,
         limit: i32,
-    ) -> Result<(Vec<CallHistoryItem>, bool, Option<SecretString>), MyPhoneError> {
+    ) -> Result<
+        (
+            Vec<CallHistoryItem>,
+            bool,
+            Option<SecretString>,
+            BTreeMap<String, QualityReport>,
+        ),
+        MyPhoneError,
+    > {
         let mut rotated = None;
         for attempt in 0..2 {
             if !self.is_connected() {
@@ -660,16 +724,16 @@ impl MyPhoneClient {
                     if r2.is_some() {
                         rotated = r2;
                     }
-                    let Some((rows, images)) = decode_call_history(&raw, account_id)? else {
+                    let Some(decoded) = decode_call_history_full(&raw, account_id)? else {
                         return Err(MyPhoneError::Protocol);
                     };
                     let mut avatars_changed = false;
-                    for (peer, img) in images {
+                    for (peer, img) in decoded.images {
                         if self.record_peer_image(&peer, &img) {
                             avatars_changed = true;
                         }
                     }
-                    for row in &rows {
+                    for row in &decoded.items {
                         if !row.anonymous && !row.peer_number.is_empty() {
                             if let Some(name) = row.peer_name.as_deref() {
                                 if !self.peer_names.contains_key(&row.peer_number)
@@ -680,7 +744,109 @@ impl MyPhoneClient {
                             }
                         }
                     }
-                    return Ok((rows, avatars_changed, rotated));
+                    return Ok((
+                        decoded.items,
+                        avatars_changed,
+                        rotated,
+                        decoded.quality_reports,
+                    ));
+                }
+                Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
+                    self.close();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(MyPhoneError::Auth)
+    }
+
+    pub fn fetch_group_infos(
+        &mut self,
+    ) -> Result<(GroupDirectorySnapshot, Option<SecretString>), MyPhoneError> {
+        let mut rotated = None;
+        for attempt in 0..2 {
+            if !self.is_connected() {
+                let (_, _, r) = self.fetch_presence()?;
+                if r.is_some() {
+                    rotated = r;
+                }
+            }
+            match self.mp_post_once(&encode_get_group_infos()) {
+                Ok((raw, r2)) => {
+                    if r2.is_some() {
+                        rotated = r2;
+                    }
+                    let Some(mut snapshot) = decode_group_infos(&raw)? else {
+                        return Err(MyPhoneError::Protocol);
+                    };
+                    self.group_catalog = snapshot.groups.clone();
+                    snapshot.recordings_permitted |= self.can_see_recordings;
+                    self.can_see_recordings = snapshot.recordings_permitted;
+                    return Ok((snapshot, rotated));
+                }
+                Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
+                    self.close();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(MyPhoneError::Auth)
+    }
+
+    pub fn fetch_voice_mails(
+        &mut self,
+        limit: i32,
+    ) -> Result<(Vec<VoicemailItem>, Option<SecretString>), MyPhoneError> {
+        let mut rotated = None;
+        for attempt in 0..2 {
+            if !self.is_connected() {
+                let (_, _, r) = self.fetch_presence()?;
+                if r.is_some() {
+                    rotated = r;
+                }
+            }
+            match self.mp_post_once(&encode_get_voice_mails(0, limit)) {
+                Ok((raw, r2)) => {
+                    if r2.is_some() {
+                        rotated = r2;
+                    }
+                    let Some(items) = decode_voice_mails(&raw)? else {
+                        return Err(MyPhoneError::Protocol);
+                    };
+                    return Ok((items, rotated));
+                }
+                Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
+                    self.close();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(MyPhoneError::Auth)
+    }
+
+    pub fn fetch_recordings(
+        &mut self,
+        limit: i32,
+    ) -> Result<(Vec<RecordingItem>, Option<SecretString>), MyPhoneError> {
+        let mut rotated = None;
+        for attempt in 0..2 {
+            if !self.is_connected() {
+                let (_, _, r) = self.fetch_presence()?;
+                if r.is_some() {
+                    rotated = r;
+                }
+            }
+            match self.mp_post_once(&encode_get_recordings(0, limit)) {
+                Ok((raw, r2)) => {
+                    if r2.is_some() {
+                        rotated = r2;
+                    }
+                    let items = decode_recordings(&raw, self.extension_number.as_deref())?
+                        .unwrap_or_default();
+                    return Ok((items, rotated));
                 }
                 Err(MyPhoneError::Auth | MyPhoneError::Network) if attempt == 0 => {
                     self.close();
@@ -759,6 +925,10 @@ impl MyPhoneClient {
     }
 
     fn apply_my_info_update(&mut self, update: MyInfoUpdate) -> (bool, bool) {
+        if !update.groups.is_empty() {
+            self.my_groups = update.groups.clone();
+            self.can_see_recordings = self.my_groups.iter().any(|group| group.can_see_recordings);
+        }
         if !update.profiles.is_empty() {
             if update.profiles_action == Some(1)
                 || update.action == Some(1)
@@ -792,7 +962,7 @@ impl MyPhoneClient {
         if let Some(op) = update.override_profile {
             self.override_profile = Some(op);
         }
-        let mut history_hint = update.has_connections;
+        let mut history_hint = update.has_connections || update.voice_mail_hint;
         if let Some(missed) = update.missed_calls_count {
             if self.missed_calls_count.is_some() && self.missed_calls_count != Some(missed) {
                 history_hint = true;
@@ -811,57 +981,137 @@ impl MyPhoneClient {
         (history_hint, avatar_changed)
     }
 
-    fn apply_group_avatars(&mut self, raw: &[u8]) -> bool {
-        let Ok(groups) = decode_groups(raw) else {
+    fn apply_group_updates(&mut self, raw: &[u8]) -> bool {
+        let Ok(Some(message)) = decode_groups(raw) else {
             return false;
         };
         let mut changed = false;
-        if !groups.is_empty() && self.groups != groups {
-            self.groups = groups.clone();
-            changed = true;
+        let mut pending_names: Vec<(String, String)> = Vec::new();
+        let mut pending_images: Vec<(String, String)> = Vec::new();
+        for update in message.items {
+            let key = update.id.to_string();
+            if update.action == 4 {
+                if self.groups.remove(&key).is_some() {
+                    changed = true;
+                }
+                continue;
+            }
+            let state = self
+                .groups
+                .entry(key.clone())
+                .or_insert_with(|| GroupState {
+                    id: key,
+                    ..Default::default()
+                });
+            if let Some(name) = update
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                if state.name != name {
+                    state.name = name.to_owned();
+                    changed = true;
+                }
+            }
+            if let Some(members) = update.members {
+                if members.action == 1 {
+                    if !state.members.is_empty() {
+                        changed = true;
+                    }
+                    state.members.clear();
+                }
+                for member in members.items {
+                    if member.action == 4 {
+                        if state.members.remove(&member.id).is_some() {
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    let existing = state.members.get(&member.id).cloned().unwrap_or_default();
+                    let mut next = existing.clone();
+                    if let Some(ext) = member
+                        .extension
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        next.extension = ext.to_owned();
+                    }
+                    if let Some(first) = member.first_name.as_deref() {
+                        next.first_name = first.trim().to_owned();
+                    }
+                    if let Some(last) = member.last_name.as_deref() {
+                        next.last_name = last.trim().to_owned();
+                    }
+                    if let Some(img) = member.contact_image.as_deref() {
+                        let img = img.trim();
+                        if !img.is_empty() {
+                            next.contact_image = img.to_owned();
+                        }
+                    }
+                    if !next.extension.is_empty() {
+                        if let Some(name) = next.display_name() {
+                            pending_names.push((next.extension.clone(), name));
+                        }
+                        if !next.contact_image.is_empty() {
+                            pending_images
+                                .push((next.extension.clone(), next.contact_image.clone()));
+                        }
+                    }
+                    let different = existing.extension != next.extension
+                        || existing.first_name != next.first_name
+                        || existing.last_name != next.last_name
+                        || existing.contact_image != next.contact_image;
+                    if !state.members.contains_key(&member.id) || different {
+                        changed = true;
+                    }
+                    state.members.insert(member.id, next);
+                }
+            }
         }
-        for group in &groups {
-            for m in &group.members {
-                if let Some(name) = &m.display_name {
-                    if self.record_peer_name(&m.extension, name) {
-                        changed = true;
-                    }
-                }
-                if let Some(img) = &m.contact_image {
-                    if self.record_peer_image(&m.extension, img) {
-                        changed = true;
-                    }
-                }
+        for (ext, name) in pending_names {
+            if self.record_peer_name(&ext, &name) {
+                changed = true;
+            }
+        }
+        for (ext, image) in pending_images {
+            if self.record_peer_image(&ext, &image) {
+                changed = true;
             }
         }
         changed
     }
 
+    pub fn recordings_permitted(&self) -> bool {
+        self.can_see_recordings
+    }
+
     /// Team contact groups and members for the current PBX directory snapshot.
-    pub fn directory(&self) -> (Vec<core_model::ContactGroup>, Vec<core_model::ContactEntry>) {
-        use core_model::{ContactEntry, ContactGroup};
-        let mut groups = Vec::new();
-        let mut by_extension: BTreeMap<String, ContactEntry> = BTreeMap::new();
-        for (index, group) in self.groups.iter().enumerate() {
-            let id = group
-                .id
-                .clone()
-                .filter(|id| !id.trim().is_empty())
-                .unwrap_or_else(|| format!("group-{}", index + 1));
-            let name = group
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("群组 {}", index + 1));
-            if !groups.iter().any(|g: &ContactGroup| g.id == id) {
+    pub fn directory(&self) -> (Vec<ContactGroup>, Vec<ContactEntry>) {
+        let mut groups = self.group_catalog.clone();
+        for group in self.groups.values() {
+            if !groups.iter().any(|g| g.id == group.id) {
                 groups.push(ContactGroup {
-                    id: id.clone(),
-                    name,
+                    id: group.id.clone(),
+                    name: if group.name.trim().is_empty() {
+                        format!("群组 {}", group.id)
+                    } else {
+                        group.name.clone()
+                    },
                 });
             }
-            for member in &group.members {
+        }
+        for group in &mut groups {
+            if let Some(state) = self.groups.get(&group.id) {
+                if !state.name.trim().is_empty() {
+                    group.name = state.name.clone();
+                }
+            }
+        }
+        let mut by_extension: BTreeMap<String, ContactEntry> = BTreeMap::new();
+        for group in self.groups.values() {
+            for member in group.members.values() {
                 let ext = member.extension.trim();
                 if ext.is_empty() {
                     continue;
@@ -871,20 +1121,17 @@ impl MyPhoneClient {
                     .or_insert_with(|| ContactEntry {
                         id: format!("team:{ext}"),
                         external: false,
-                        display_name: member
-                            .display_name
-                            .clone()
-                            .unwrap_or_else(|| ext.to_owned()),
+                        display_name: member.display_name().unwrap_or_else(|| ext.to_owned()),
                         extension: Some(ext.to_owned()),
                         number: None,
                         group_ids: Vec::new(),
                         avatar: None,
                     });
-                if member.display_name.is_some() {
-                    entry.display_name = member.display_name.clone().unwrap();
+                if let Some(name) = member.display_name() {
+                    entry.display_name = name;
                 }
-                if !entry.group_ids.contains(&id) {
-                    entry.group_ids.push(id.clone());
+                if !entry.group_ids.contains(&group.id) {
+                    entry.group_ids.push(group.id.clone());
                 }
             }
         }
@@ -1733,6 +1980,7 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, MyPhoneError> {
 
 enum FieldVal<'a> {
     Varint(u64),
+    Fixed32(u32),
     Bytes(&'a [u8]),
     Other,
 }
@@ -1766,8 +2014,9 @@ fn read_fields(buf: &[u8]) -> Result<Vec<(u32, FieldVal<'_>)>, MyPhoneError> {
                 if pos + 4 > buf.len() {
                     return Err(MyPhoneError::Protocol);
                 }
+                let raw = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
                 pos += 4;
-                FieldVal::Other
+                FieldVal::Fixed32(raw)
             }
             _ => return Err(MyPhoneError::Protocol),
         };
@@ -1854,6 +2103,63 @@ pub fn encode_change_status(profile_id: i32) -> Vec<u8> {
     msg
 }
 
+fn encode_generic(message_id: u32, inner: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::new();
+    push_tag(&mut msg, 1, 0);
+    push_varint(&mut msg, message_id as u64);
+    push_bytes(&mut msg, message_id, inner);
+    msg
+}
+
+pub fn encode_get_group_infos() -> Vec<u8> {
+    encode_generic(566, &[])
+}
+
+pub fn encode_get_voice_mails(offset: i32, limit: i32) -> Vec<u8> {
+    let mut inner = Vec::new();
+    push_tag(&mut inner, 3, 0);
+    push_varint(&mut inner, offset.max(0) as u64);
+    push_tag(&mut inner, 4, 0);
+    push_varint(&mut inner, limit.clamp(1, 200) as u64);
+    encode_generic(565, &inner)
+}
+
+pub fn encode_get_recordings(offset: i32, limit: i32) -> Vec<u8> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let timestamp = |seconds: i64| {
+        let mut ts = Vec::new();
+        push_tag(&mut ts, 1, 0);
+        push_varint(&mut ts, seconds.max(0) as u64);
+        ts
+    };
+    let mut inner = Vec::new();
+    push_bytes(&mut inner, 1, &timestamp(now.saturating_sub(365 * 86_400)));
+    push_bytes(&mut inner, 2, &timestamp(now.saturating_add(86_400)));
+    push_tag(&mut inner, 3, 0);
+    push_varint(&mut inner, 0);
+    push_tag(&mut inner, 4, 0);
+    push_varint(&mut inner, 0);
+    push_tag(&mut inner, 5, 0);
+    push_varint(&mut inner, offset.max(0) as u64);
+    push_tag(&mut inner, 6, 0);
+    push_varint(&mut inner, limit.clamp(1, 200) as u64);
+    push_tag(&mut inner, 10, 0);
+    push_varint(&mut inner, 0);
+    encode_generic(184, &inner)
+}
+
+pub fn encode_set_voice_mail_heard(id: i32, heard: bool) -> Vec<u8> {
+    let mut inner = Vec::new();
+    push_tag(&mut inner, 1, 0);
+    push_varint(&mut inner, id as i64 as u64);
+    push_tag(&mut inner, 2, 0);
+    push_varint(&mut inner, if heard { 1 } else { 0 });
+    encode_generic(114, &inner)
+}
+
 /// Returns `true` when `GenericMessage` carries `200 LoginResponse` with `IsAuthenticated == false`.
 fn is_session_expired_response(raw: &[u8]) -> Result<bool, MyPhoneError> {
     for (field, val) in read_fields(raw)? {
@@ -1886,8 +2192,10 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
                 let mut missed_calls_count = None;
                 let mut contact_image = None;
                 let mut has_connections = false;
+                let mut voice_mail_hint = false;
                 let mut profiles_action = None;
                 let mut profiles = Vec::new();
+                let mut groups = Vec::new();
                 for (f2, v2) in read_fields(info_bytes)? {
                     match (f2, v2) {
                         (1, FieldVal::Varint(v)) => action = Some(v as i32),
@@ -1895,6 +2203,36 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
                             number = Some(String::from_utf8_lossy(b).into_owned())
                         }
                         (10, FieldVal::Varint(v)) => current_profile = Some(v as i32),
+                        (11, FieldVal::Bytes(_)) => voice_mail_hint = true,
+                        (12, FieldVal::Bytes(group_ids_bytes)) => {
+                            for (f3, v3) in read_fields(group_ids_bytes)? {
+                                if let (2, FieldVal::Bytes(group_bytes)) = (f3, v3) {
+                                    let mut group_id = 0i32;
+                                    let mut group_name = None;
+                                    let mut can_see_recordings = false;
+                                    for (f4, v4) in read_fields(group_bytes)? {
+                                        match (f4, v4) {
+                                            (2, FieldVal::Varint(v)) => group_id = v as i32,
+                                            (3, FieldVal::Bytes(b)) => {
+                                                group_name =
+                                                    Some(String::from_utf8_lossy(b).into_owned())
+                                            }
+                                            (15, FieldVal::Varint(v)) => {
+                                                can_see_recordings = v != 0
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    if group_id != 0 || group_name.is_some() {
+                                        groups.push(MyGroupEntry {
+                                            id: group_id,
+                                            name: group_name,
+                                            can_see_recordings,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         (18, FieldVal::Bytes(_)) => has_connections = true,
                         (24, FieldVal::Varint(v)) => missed_calls_count = Some(v as i32),
                         (27, FieldVal::Varint(v)) => has_override = Some(v != 0),
@@ -1948,8 +2286,10 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
                     missed_calls_count,
                     contact_image,
                     has_connections,
+                    voice_mail_hint,
                     profiles_action,
                     profiles,
+                    groups,
                 }));
             }
         }
@@ -1959,120 +2299,462 @@ pub fn decode_my_info_update(raw: &[u8]) -> Result<Option<MyInfoUpdate>, MyPhone
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupMemberEntry {
-    pub extension: String,
-    pub display_name: Option<String>,
+    pub action: i32,
+    pub id: i32,
+    pub extension: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
     pub contact_image: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedGroup {
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub members: Vec<GroupMemberEntry>,
+pub struct GroupMembersUpdate {
+    pub action: i32,
+    pub items: Vec<GroupMemberEntry>,
 }
 
-fn decode_group_member(member_bytes: &[u8]) -> Result<Option<GroupMemberEntry>, MyPhoneError> {
-    let mut ext = String::new();
-    let mut first = String::new();
-    let mut last = String::new();
-    let mut img = String::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupUpdate {
+    pub action: i32,
+    pub id: i32,
+    pub name: Option<String>,
+    pub members: Option<GroupMembersUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedGroups {
+    pub action: i32,
+    pub items: Vec<GroupUpdate>,
+}
+
+fn decode_group_member(member_bytes: &[u8]) -> Result<GroupMemberEntry, MyPhoneError> {
+    let mut entry = GroupMemberEntry {
+        action: 0,
+        id: 0,
+        extension: None,
+        first_name: None,
+        last_name: None,
+        contact_image: None,
+    };
     for (f5, v5) in read_fields(member_bytes)? {
-        if let FieldVal::Bytes(b) = v5 {
-            match f5 {
-                3 => ext = String::from_utf8_lossy(b).into_owned(),
-                4 => first = String::from_utf8_lossy(b).into_owned(),
-                5 => last = String::from_utf8_lossy(b).into_owned(),
-                28 => img = String::from_utf8_lossy(b).into_owned(),
-                _ => {}
+        match (f5, v5) {
+            (1, FieldVal::Varint(v)) => entry.action = v as i32,
+            (2, FieldVal::Varint(v)) => entry.id = v as i32,
+            (3, FieldVal::Bytes(b)) => {
+                entry.extension = Some(String::from_utf8_lossy(b).into_owned())
             }
+            (4, FieldVal::Bytes(b)) => {
+                entry.first_name = Some(String::from_utf8_lossy(b).into_owned())
+            }
+            (5, FieldVal::Bytes(b)) => {
+                entry.last_name = Some(String::from_utf8_lossy(b).into_owned())
+            }
+            (28, FieldVal::Bytes(b)) => {
+                entry.contact_image = Some(String::from_utf8_lossy(b).into_owned())
+            }
+            _ => {}
         }
     }
-    let ext_trimmed = ext.trim();
-    if ext_trimmed.is_empty() {
-        return Ok(None);
-    }
-    let f = first.trim();
-    let l = last.trim();
-    let display_name = match (f.is_empty(), l.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(f.to_owned()),
-        (true, false) => Some(l.to_owned()),
-        (false, false) => Some(format!("{f} {l}")),
-    };
-    let contact_image = (!img.trim().is_empty()).then(|| img.trim().to_owned());
-    if display_name.is_none() && contact_image.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(GroupMemberEntry {
-        extension: ext_trimmed.to_owned(),
-        display_name,
-        contact_image,
-    }))
+    Ok(entry)
 }
 
-/// Decode `208 GroupsInfo` including group ids/names and member extensions.
-pub fn decode_groups(raw: &[u8]) -> Result<Vec<DecodedGroup>, MyPhoneError> {
-    let mut out = Vec::new();
+fn decode_group_members(raw: &[u8]) -> Result<GroupMembersUpdate, MyPhoneError> {
+    let mut update = GroupMembersUpdate {
+        action: 0,
+        items: Vec::new(),
+    };
+    for (f, v) in read_fields(raw)? {
+        match (f, v) {
+            (1, FieldVal::Varint(v)) => update.action = v as i32,
+            (2, FieldVal::Bytes(member_bytes)) => {
+                update.items.push(decode_group_member(member_bytes)?)
+            }
+            _ => {}
+        }
+    }
+    Ok(update)
+}
+
+/// Decode `208 GroupsInfo`: per-group full/partial member updates streamed by the PBX.
+pub fn decode_groups(raw: &[u8]) -> Result<Option<DecodedGroups>, MyPhoneError> {
     for (field, val) in read_fields(raw)? {
         if let (208, FieldVal::Bytes(groups_bytes)) = (field, val) {
+            let mut message = DecodedGroups {
+                action: 0,
+                items: Vec::new(),
+            };
             for (f2, v2) in read_fields(groups_bytes)? {
-                if let (2, FieldVal::Bytes(group_bytes)) = (f2, v2) {
-                    let mut id = None;
-                    let mut name = None;
-                    let mut members = Vec::new();
+                match (f2, v2) {
+                    (1, FieldVal::Varint(v)) => message.action = v as i32,
+                    (2, FieldVal::Bytes(group_bytes)) => {
+                        let mut update = GroupUpdate {
+                            action: 0,
+                            id: 0,
+                            name: None,
+                            members: None,
+                        };
+                        for (f3, v3) in read_fields(group_bytes)? {
+                            match (f3, v3) {
+                                (1, FieldVal::Varint(v)) => update.action = v as i32,
+                                (2, FieldVal::Varint(v)) => update.id = v as i32,
+                                (3, FieldVal::Bytes(b)) => {
+                                    update.name = Some(String::from_utf8_lossy(b).into_owned())
+                                }
+                                (5, FieldVal::Bytes(members_bytes)) => {
+                                    update.members = Some(decode_group_members(members_bytes)?)
+                                }
+                                _ => {}
+                            }
+                        }
+                        if update.id != 0 {
+                            message.items.push(update);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(Some(message));
+        }
+    }
+    Ok(None)
+}
+
+pub fn decode_group_infos(raw: &[u8]) -> Result<Option<GroupDirectorySnapshot>, MyPhoneError> {
+    for (field, val) in read_fields(raw)? {
+        if let (269, FieldVal::Bytes(payload)) = (field, val) {
+            let mut snapshot = GroupDirectorySnapshot::default();
+            for (f2, v2) in read_fields(payload)? {
+                if let (1, FieldVal::Bytes(group_bytes)) = (f2, v2) {
+                    let mut id = 0i32;
+                    let mut name = String::new();
+                    let mut can_see_recordings = false;
                     for (f3, v3) in read_fields(group_bytes)? {
                         match (f3, v3) {
-                            (5, FieldVal::Bytes(members_bytes)) => {
-                                for (f4, v4) in read_fields(members_bytes)? {
-                                    if let (2, FieldVal::Bytes(member_bytes)) = (f4, v4) {
-                                        if let Some(member) = decode_group_member(member_bytes)? {
-                                            members.push(member);
-                                        }
-                                    }
-                                }
+                            (2, FieldVal::Varint(v)) => id = v as i32,
+                            (3, FieldVal::Bytes(b)) => {
+                                name = String::from_utf8_lossy(b).into_owned()
                             }
-                            (key, FieldVal::Varint(v)) if (1..=4).contains(&key) && v > 0 => {
-                                if id.is_none() {
-                                    id = Some(v.to_string());
-                                }
+                            (15, FieldVal::Varint(v)) => can_see_recordings = v != 0,
+                            _ => {}
+                        }
+                    }
+                    let name = name.trim();
+                    if id != 0 && !name.is_empty() {
+                        snapshot.groups.push(ContactGroup {
+                            id: id.to_string(),
+                            name: name.to_owned(),
+                        });
+                        snapshot.recordings_permitted |= can_see_recordings;
+                    }
+                }
+            }
+            return Ok(Some(snapshot));
+        }
+    }
+    Ok(None)
+}
+
+fn decode_voice_mails(raw: &[u8]) -> Result<Option<Vec<VoicemailItem>>, MyPhoneError> {
+    for (field, val) in read_fields(raw)? {
+        if let (268, FieldVal::Bytes(payload)) = (field, val) {
+            let mut items = Vec::new();
+            for (f2, v2) in read_fields(payload)? {
+                if let (2, FieldVal::Bytes(item_bytes)) = (f2, v2) {
+                    let mut id = 0i32;
+                    let mut caller_id = String::new();
+                    let mut caller_name = String::new();
+                    let mut received = None;
+                    let mut duration_ms = 0i32;
+                    let mut unread = false;
+                    let mut transcript = String::new();
+                    let mut contact_name = None;
+                    for (f3, v3) in read_fields(item_bytes)? {
+                        match (f3, v3) {
+                            (2, FieldVal::Varint(v)) => id = v as i32,
+                            (5, FieldVal::Bytes(b)) => {
+                                caller_id = String::from_utf8_lossy(b).into_owned()
                             }
-                            (key, FieldVal::Bytes(bytes)) if (1..=4).contains(&key) => {
-                                if name.is_none() {
-                                    if let Ok(text) = std::str::from_utf8(bytes) {
-                                        let trimmed = text.trim();
-                                        if !trimmed.is_empty()
-                                            && !trimmed.chars().any(char::is_control)
-                                        {
-                                            name = Some(trimmed.to_owned());
-                                        }
-                                    }
-                                }
+                            (6, FieldVal::Bytes(b)) => {
+                                caller_name = String::from_utf8_lossy(b).into_owned()
+                            }
+                            (7, FieldVal::Bytes(b)) => received = decode_datetime_utc(b)?,
+                            (8, FieldVal::Varint(v)) => duration_ms = v as i32,
+                            (9, FieldVal::Varint(v)) => unread = v != 0,
+                            (10, FieldVal::Bytes(b)) => {
+                                transcript = String::from_utf8_lossy(b).into_owned()
+                            }
+                            (11, FieldVal::Bytes(b)) => {
+                                contact_name = decode_contact(b)?.full_name()
                             }
                             _ => {}
                         }
                     }
-                    out.push(DecodedGroup { id, name, members });
+                    let from_name = [
+                        caller_name.trim(),
+                        contact_name.as_deref().unwrap_or("").trim(),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .map(str::to_owned);
+                    let transcript = transcript.trim();
+                    items.push(VoicemailItem {
+                        id: id.to_string(),
+                        from_name,
+                        from_number: caller_id.trim().to_owned(),
+                        received_at_utc: received.unwrap_or(0),
+                        duration_sec: ((duration_ms.max(0) as u64) + 500) / 1000,
+                        unread,
+                        transcript: (!transcript.is_empty()).then(|| transcript.to_owned()),
+                    });
                 }
             }
+            return Ok(Some(items));
         }
     }
-    Ok(out)
+    Ok(None)
 }
 
-/// Extract colleague directory entries from `208 GroupsInfo`.
-pub fn decode_group_directory(raw: &[u8]) -> Result<Vec<GroupMemberEntry>, MyPhoneError> {
-    Ok(decode_groups(raw)?
-        .into_iter()
-        .flat_map(|group| group.members)
-        .collect())
+fn decode_timestamp_value(raw: &[u8]) -> Result<Option<i64>, MyPhoneError> {
+    let mut seconds = None;
+    for (f, v) in read_fields(raw)? {
+        if let (1, FieldVal::Varint(v)) = (f, v) {
+            let mut s = v as i64;
+            if s > 100_000_000_000 {
+                s /= 1000;
+            }
+            seconds = Some(s);
+        }
+    }
+    Ok(seconds)
 }
 
-/// Extract `(extension_number, contact_image)` pairs from `208 GroupsInfo`.
-pub fn decode_group_avatars(raw: &[u8]) -> Result<Vec<(String, String)>, MyPhoneError> {
-    Ok(decode_group_directory(raw)?
-        .into_iter()
-        .filter_map(|m| m.contact_image.map(|i| (m.extension, i)))
-        .collect())
+fn decode_recordings(
+    raw: &[u8],
+    own_extension: Option<&str>,
+) -> Result<Option<Vec<RecordingItem>>, MyPhoneError> {
+    for (field, val) in read_fields(raw)? {
+        if field == 207 {
+            return Ok(Some(Vec::new()));
+        }
+        if let (234, FieldVal::Bytes(payload)) = (field, val) {
+            let mut out = Vec::new();
+            for (f2, v2) in read_fields(payload)? {
+                if let (1, FieldVal::Bytes(rec_bytes)) = (f2, v2) {
+                    let mut id = 0i32;
+                    let mut started = None;
+                    let mut ended = None;
+                    let mut participants = Vec::new();
+                    for (f3, v3) in read_fields(rec_bytes)? {
+                        match (f3, v3) {
+                            (1, FieldVal::Varint(v)) => id = v as i32,
+                            (3, FieldVal::Bytes(b)) => started = decode_timestamp_value(b)?,
+                            (4, FieldVal::Bytes(b)) => ended = decode_timestamp_value(b)?,
+                            (5, FieldVal::Bytes(b)) => {
+                                let mut dn_type = 0i32;
+                                let mut dn = String::new();
+                                let mut caller_id = String::new();
+                                let mut dn_name = String::new();
+                                let mut did = String::new();
+                                let mut contact_name = None;
+                                for (f4, v4) in read_fields(b)? {
+                                    match (f4, v4) {
+                                        (2, FieldVal::Varint(v)) => dn_type = v as i32,
+                                        (3, FieldVal::Bytes(b)) => {
+                                            dn = String::from_utf8_lossy(b).into_owned()
+                                        }
+                                        (4, FieldVal::Bytes(b)) => {
+                                            caller_id = String::from_utf8_lossy(b).into_owned()
+                                        }
+                                        (5, FieldVal::Bytes(b)) => {
+                                            dn_name = String::from_utf8_lossy(b).into_owned()
+                                        }
+                                        (6, FieldVal::Bytes(b)) => {
+                                            did = String::from_utf8_lossy(b).into_owned()
+                                        }
+                                        (7, FieldVal::Bytes(b)) => {
+                                            contact_name = decode_contact(b)?.full_name()
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                participants.push((
+                                    dn_type,
+                                    dn,
+                                    caller_id,
+                                    dn_name,
+                                    did,
+                                    contact_name,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if id == 0 {
+                        continue;
+                    }
+                    let own = own_extension.unwrap_or("").trim();
+                    let chosen = participants
+                        .iter()
+                        .find(|p| !own.is_empty() && p.1.trim() != own && !p.1.trim().is_empty())
+                        .or_else(|| participants.first());
+                    let Some((dn_type, dn, caller_id, dn_name, did, contact_name)) = chosen else {
+                        continue;
+                    };
+                    let peer_name = [
+                        contact_name.as_deref().unwrap_or("").trim(),
+                        dn_name.trim(),
+                        caller_id.trim(),
+                        dn.trim(),
+                        did.trim(),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .map(str::to_owned);
+                    let peer_number = [caller_id.trim(), dn.trim(), did.trim()]
+                        .into_iter()
+                        .find(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_owned();
+                    let started_at_utc = started.unwrap_or(0);
+                    let duration_sec = match (started, ended) {
+                        (Some(a), Some(b)) if b >= a => (b - a) as u64,
+                        _ => 0,
+                    };
+                    let direction = if own.is_empty() || dn.trim() == own {
+                        CallDirection::Incoming
+                    } else if *dn_type == 1 {
+                        CallDirection::Incoming
+                    } else {
+                        CallDirection::Outgoing
+                    };
+                    out.push(RecordingItem {
+                        id: format!("rec-{id}"),
+                        peer_name,
+                        peer_number,
+                        direction,
+                        started_at_utc,
+                        duration_sec,
+                    });
+                }
+            }
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Default, Debug, Clone)]
+struct DecodedLegQuality {
+    codec: Option<String>,
+    mos_from_pbx: Option<f32>,
+    mos_to_pbx: Option<f32>,
+    rtt: Option<f32>,
+    rx_jitter: Option<f32>,
+    rx_lost: Option<f32>,
+    rx_packets: Option<i32>,
+    tx_jitter: Option<f32>,
+    tx_lost: Option<f32>,
+    tx_packets: Option<i32>,
+}
+
+fn decode_leg_quality(raw: &[u8]) -> Result<DecodedLegQuality, MyPhoneError> {
+    let mut leg = DecodedLegQuality::default();
+    for (f, v) in read_fields(raw)? {
+        match (f, v) {
+            (5, FieldVal::Bytes(b)) => {
+                let s = String::from_utf8_lossy(b).trim().to_owned();
+                if !s.is_empty() {
+                    leg.codec = Some(s);
+                }
+            }
+            (6, FieldVal::Fixed32(bits)) => leg.mos_from_pbx = Some(f32::from_bits(bits)),
+            (7, FieldVal::Fixed32(bits)) => leg.rtt = Some(f32::from_bits(bits)),
+            (8, FieldVal::Fixed32(bits)) => leg.rx_jitter = Some(f32::from_bits(bits)),
+            (9, FieldVal::Fixed32(bits)) => leg.rx_lost = Some(f32::from_bits(bits)),
+            (10, FieldVal::Varint(v)) => leg.rx_packets = Some(v as i32),
+            (11, FieldVal::Fixed32(bits)) => leg.mos_to_pbx = Some(f32::from_bits(bits)),
+            (12, FieldVal::Fixed32(bits)) => leg.tx_jitter = Some(f32::from_bits(bits)),
+            (13, FieldVal::Fixed32(bits)) => leg.tx_lost = Some(f32::from_bits(bits)),
+            (14, FieldVal::Varint(v)) => leg.tx_packets = Some(v as i32),
+            _ => {}
+        }
+    }
+    Ok(leg)
+}
+
+fn decode_quality_report(raw: &[u8], call_key: &str) -> Result<QualityReport, MyPhoneError> {
+    let mut summary = 0i32;
+    let mut mos = None;
+    let mut legs = Vec::new();
+    for (f, v) in read_fields(raw)? {
+        match (f, v) {
+            (2, FieldVal::Varint(v)) => summary = v as i32,
+            (3, FieldVal::Bytes(b)) => legs.push(decode_leg_quality(b)?),
+            (4, FieldVal::Bytes(b)) => legs.push(decode_leg_quality(b)?),
+            (6, FieldVal::Fixed32(bits)) => mos = Some(f32::from_bits(bits)),
+            _ => {}
+        }
+    }
+    let positive = |v: Option<f32>| v.filter(|x| x.is_finite() && *x > 0.0);
+    let mos = mos
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            legs.iter()
+                .flat_map(|l| [l.mos_from_pbx, l.mos_to_pbx])
+                .filter_map(positive)
+                .reduce(f32::max)
+        })
+        .map(f64::from);
+    let jitter_ms = legs
+        .iter()
+        .flat_map(|l| [l.rx_jitter, l.tx_jitter])
+        .filter_map(positive)
+        .reduce(f32::max)
+        .map(f64::from);
+    let latency_ms = legs
+        .iter()
+        .filter_map(|l| positive(l.rtt))
+        .reduce(f32::max)
+        .map(f64::from);
+    let total_packets: i64 = legs
+        .iter()
+        .map(|l| l.rx_packets.unwrap_or(0).max(0) as i64 + l.tx_packets.unwrap_or(0).max(0) as i64)
+        .sum();
+    let total_lost: f64 = legs
+        .iter()
+        .map(|l| {
+            l.rx_lost.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0) as f64
+                + l.tx_lost.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0) as f64
+        })
+        .sum();
+    let has_lost = legs
+        .iter()
+        .any(|l| l.rx_lost.is_some() || l.tx_lost.is_some());
+    let packet_loss_pct = if has_lost {
+        if total_packets > 0 {
+            Some((total_lost / total_packets as f64) * 100.0)
+        } else {
+            Some(total_lost)
+        }
+    } else {
+        None
+    };
+    let codec = legs.iter().find_map(|l| l.codec.clone());
+    let grade = match summary {
+        1 => Some("良好".to_owned()),
+        2..=7 => Some("网络质量".to_owned()),
+        8..=10 => Some("PBX 侧".to_owned()),
+        _ => None,
+    };
+    Ok(QualityReport {
+        call_key: call_key.to_owned(),
+        grade,
+        mos,
+        jitter_ms,
+        packet_loss_pct,
+        latency_ms,
+        codec,
+    })
 }
 
 #[derive(Default)]
@@ -2162,24 +2844,40 @@ fn is_anonymous_number(s: &str) -> bool {
 
 pub type DecodedCallHistory = (Vec<CallHistoryItem>, Vec<(String, String)>);
 
+pub struct DecodedCallHistoryFull {
+    pub items: Vec<CallHistoryItem>,
+    pub images: Vec<(String, String)>,
+    pub quality_reports: BTreeMap<String, QualityReport>,
+}
+
 /// Decode `204 CallHistory` (`ResponseCallHistory`) into normalized `CallHistoryItem`s and
 /// any `(peer_number, contact_image)` hints discovered on `PartyContact`.
 pub fn decode_call_history(
     raw: &[u8],
     account_id: &AccountId,
 ) -> Result<Option<DecodedCallHistory>, MyPhoneError> {
+    Ok(decode_call_history_full(raw, account_id)?.map(|decoded| (decoded.items, decoded.images)))
+}
+
+pub fn decode_call_history_full(
+    raw: &[u8],
+    account_id: &AccountId,
+) -> Result<Option<DecodedCallHistoryFull>, MyPhoneError> {
     for (field, val) in read_fields(raw)? {
         if let (204, FieldVal::Bytes(resp_bytes)) = (field, val) {
             let mut items = Vec::new();
             let mut images = Vec::new();
+            let mut quality_reports = BTreeMap::new();
             for (f2, v2) in read_fields(resp_bytes)? {
                 if let (1, FieldVal::Bytes(rec_bytes)) = (f2, v2) {
                     let mut rec_id = 0i32;
                     let mut conn_bytes: Option<&[u8]> = None;
+                    let mut quality_bytes: Vec<&[u8]> = Vec::new();
                     for (f3, v3) in read_fields(rec_bytes)? {
                         match (f3, v3) {
                             (2, FieldVal::Varint(v)) => rec_id = v as i32,
                             (3, FieldVal::Bytes(b)) => conn_bytes = Some(b),
+                            (4, FieldVal::Bytes(b)) => quality_bytes.push(b),
                             _ => {}
                         }
                     }
@@ -2300,9 +2998,10 @@ pub fn decode_call_history(
                                 (Some(a), Some(e)) if e >= a => (e - a) as u64,
                                 _ => 0,
                             };
+                            let server_id = format!("3cx:{rec_id}:{party_id}");
                             items.push(CallHistoryItem {
                                 account_id: account_id.clone(),
-                                server_id: Some(format!("3cx:{rec_id}:{party_id}")),
+                                server_id: Some(server_id.clone()),
                                 call_id: None,
                                 direction,
                                 peer_name,
@@ -2316,11 +3015,22 @@ pub fn decode_call_history(
                                 source: HistorySource::Server,
                                 sync_status: SyncStatus::Synced,
                             });
+                            if !quality_bytes.is_empty() {
+                                if let Ok(report) =
+                                    decode_quality_report(quality_bytes[0], &server_id)
+                                {
+                                    quality_reports.insert(server_id, report);
+                                }
+                            }
                         }
                     }
                 }
             }
-            return Ok(Some((items, images)));
+            return Ok(Some(DecodedCallHistoryFull {
+                items,
+                images,
+                quality_reports,
+            }));
         }
     }
     Ok(None)
@@ -3048,28 +3758,56 @@ mod tests {
 
     #[test]
     fn group_directory_and_provisioning_url_validation() {
-        // Encode a 208 GroupsInfo packet with member ext 105, FirstName "Alice", LastName "Chen", ContactImage "/a.png".
+        // 208 GroupsInfo payload: field1 action, field2 group{1 action,2 id,3 name,5 members{1 action,2 member}}.
         let mut member = Vec::new();
         push_bytes(&mut member, 3, b"105");
         push_bytes(&mut member, 4, b"Alice");
         push_bytes(&mut member, 5, b"Chen");
         push_bytes(&mut member, 28, b"/a.png");
         let mut members = Vec::new();
+        push_tag(&mut members, 1, 0);
+        push_varint(&mut members, 1);
         push_bytes(&mut members, 2, &member);
         let mut group = Vec::new();
+        push_tag(&mut group, 1, 0);
+        push_varint(&mut group, 1);
+        push_tag(&mut group, 2, 0);
+        push_varint(&mut group, 7);
+        push_bytes(&mut group, 3, "销售".as_bytes());
         push_bytes(&mut group, 5, &members);
         let mut groups = Vec::new();
+        push_tag(&mut groups, 1, 0);
+        push_varint(&mut groups, 1);
         push_bytes(&mut groups, 2, &group);
         let mut envelope = Vec::new();
         push_bytes(&mut envelope, 208, &groups);
 
-        let dir = decode_group_directory(&envelope).unwrap();
+        let decoded = decode_groups(&envelope).unwrap().unwrap();
+        assert_eq!(decoded.items.len(), 1);
+        assert_eq!(decoded.items[0].id, 7);
+        assert_eq!(decoded.items[0].name.as_deref(), Some("销售"));
+        let members = decoded.items[0].members.as_ref().unwrap();
+        assert_eq!(members.items.len(), 1);
+        assert_eq!(members.items[0].extension.as_deref(), Some("105"));
+        assert_eq!(members.items[0].first_name.as_deref(), Some("Alice"));
+        assert_eq!(members.items[0].last_name.as_deref(), Some("Chen"));
+        assert_eq!(members.items[0].contact_image.as_deref(), Some("/a.png"));
+
+        // 269 ResponseGroupInfos: field1 repeated GroupId{2 id,3 name}.
+        let mut group_id = Vec::new();
+        push_tag(&mut group_id, 2, 0);
+        push_varint(&mut group_id, 28);
+        push_bytes(&mut group_id, 3, "3CX China".as_bytes());
+        let mut info_payload = Vec::new();
+        push_bytes(&mut info_payload, 1, &group_id);
+        let mut info = Vec::new();
+        push_bytes(&mut info, 269, &info_payload);
+        let info = decode_group_infos(&info).unwrap().unwrap();
         assert_eq!(
-            dir,
-            vec![GroupMemberEntry {
-                extension: "105".to_owned(),
-                display_name: Some("Alice Chen".to_owned()),
-                contact_image: Some("/a.png".to_owned()),
+            info.groups,
+            vec![ContactGroup {
+                id: "28".to_owned(),
+                name: "3CX China".to_owned()
             }]
         );
 
@@ -3099,31 +3837,64 @@ mod tests {
     }
 
     #[test]
-    fn group_names_ids_and_members_decode() {
-        let mut member = Vec::new();
-        push_bytes(&mut member, 3, b"105");
-        push_bytes(&mut member, 4, b"Alice");
-        push_bytes(&mut member, 5, b"Chen");
-        let mut members = Vec::new();
-        push_bytes(&mut members, 2, &member);
-        let mut group = Vec::new();
-        push_tag(&mut group, 1, 0);
-        push_varint(&mut group, 7);
-        push_bytes(&mut group, 2, "销售".as_bytes());
-        push_bytes(&mut group, 5, &members);
-        let mut groups = Vec::new();
-        push_bytes(&mut groups, 2, &group);
-        let mut envelope = Vec::new();
-        push_bytes(&mut envelope, 208, &groups);
-        let decoded = decode_groups(&envelope).unwrap();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].id.as_deref(), Some("7"));
-        assert_eq!(decoded[0].name.as_deref(), Some("销售"));
-        assert_eq!(decoded[0].members.len(), 1);
-        assert_eq!(decoded[0].members[0].extension, "105");
-        assert_eq!(
-            decoded[0].members[0].display_name.as_deref(),
-            Some("Alice Chen")
-        );
+    fn voicemail_and_quality_reports_decode() {
+        let mut dt = Vec::new();
+        push_tag(&mut dt, 1, 0);
+        push_varint(&mut dt, 2026);
+        push_tag(&mut dt, 2, 0);
+        push_varint(&mut dt, 3);
+        push_tag(&mut dt, 3, 0);
+        push_varint(&mut dt, 31);
+        push_tag(&mut dt, 4, 0);
+        push_varint(&mut dt, 11);
+        push_tag(&mut dt, 5, 0);
+        push_varint(&mut dt, 16);
+        push_tag(&mut dt, 6, 0);
+        push_varint(&mut dt, 35);
+        let mut vm = Vec::new();
+        push_tag(&mut vm, 2, 0);
+        push_varint(&mut vm, 602);
+        push_bytes(&mut vm, 5, b"808");
+        push_bytes(&mut vm, 6, b"Shawn Shen");
+        push_bytes(&mut vm, 7, &dt);
+        push_tag(&mut vm, 8, 0);
+        push_varint(&mut vm, 46400);
+        push_tag(&mut vm, 9, 0);
+        push_varint(&mut vm, 1);
+        push_bytes(&mut vm, 10, "请回电".as_bytes());
+        let mut payload = Vec::new();
+        push_bytes(&mut payload, 2, &vm);
+        let mut raw = Vec::new();
+        push_bytes(&mut raw, 268, &payload);
+        let items = decode_voice_mails(&raw).unwrap().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "602");
+        assert_eq!(items[0].from_name.as_deref(), Some("Shawn Shen"));
+        assert_eq!(items[0].from_number, "808");
+        assert_eq!(items[0].duration_sec, 46);
+        assert!(items[0].unread);
+        assert_eq!(items[0].transcript.as_deref(), Some("请回电"));
+        assert_eq!(items[0].received_at_utc, 1774955795);
+
+        // QualityReport: Summary=AllGood, Party1 Codec=PCMA, RTT=32.0, RxJitter=5.0, MOS=4.2.
+        let mut leg = Vec::new();
+        push_bytes(&mut leg, 5, b"PCMA");
+        push_tag(&mut leg, 7, 5);
+        leg.extend_from_slice(&32.0f32.to_le_bytes());
+        push_tag(&mut leg, 8, 5);
+        leg.extend_from_slice(&5.0f32.to_le_bytes());
+        let mut quality = Vec::new();
+        push_tag(&mut quality, 2, 0);
+        push_varint(&mut quality, 1);
+        push_bytes(&mut quality, 3, &leg);
+        push_tag(&mut quality, 6, 5);
+        quality.extend_from_slice(&4.2f32.to_le_bytes());
+        let report = decode_quality_report(&quality, "key").unwrap();
+        assert_eq!(report.call_key, "key");
+        assert_eq!(report.grade.as_deref(), Some("良好"));
+        assert_eq!(report.codec.as_deref(), Some("PCMA"));
+        assert!((report.mos.unwrap() - 4.2).abs() < 0.001);
+        assert_eq!(report.latency_ms, Some(32.0));
+        assert_eq!(report.jitter_ms, Some(5.0));
     }
 }

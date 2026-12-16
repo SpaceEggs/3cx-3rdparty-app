@@ -218,7 +218,8 @@ impl SoftphoneDesktopRuntime {
                     .find(|(state, _)| &state.account_id == id)
                     .cloned()
             });
-            let resumed = if let (Some(config), Some((state, guid))) = (&self.config, active_entry) {
+            let resumed = if let (Some(config), Some((state, guid))) = (&self.config, active_entry)
+            {
                 let credential = c.host.vault().load(&state.account_id)?.ok_or(Storage)?;
                 credential
                     .transport_account(state.preview.clone(), guid)?
@@ -244,8 +245,8 @@ impl SoftphoneDesktopRuntime {
             return Ok(());
         };
         let credential = c.host.vault().load(&active.account_id)?.ok_or(Storage)?;
-        let Some(account) = credential
-            .transport_account(active.preview.clone(), c.host.active_ext_guid())?
+        let Some(account) =
+            credential.transport_account(active.preview.clone(), c.host.active_ext_guid())?
         else {
             return Ok(());
         };

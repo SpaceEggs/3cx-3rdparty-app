@@ -96,7 +96,7 @@ function TabContent() {
           </If>
         </View>
       </If>
-      <If when={activeTab() === "最近"}>
+      <If when={activeTab() === "通话"}>
         <HistoryPanel />
       </If>
       <If when={activeTab() === "语音邮箱"}>

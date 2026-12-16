@@ -813,8 +813,8 @@ fn sync_history_and_avatars(
     weak: &std::sync::Weak<Mutex<Control>>,
     generation: u64,
 ) {
-    if let Ok((rows, _avatars_changed, rotated)) =
-        client.fetch_call_history(account_id, extension, 100)
+    if let Ok((rows, _avatars_changed, rotated, reports)) =
+        client.fetch_call_history(account_id, extension, 200)
     {
         if let Some(control) = weak.upgrade() {
             if let Ok(mut c) = control.lock() {
@@ -825,11 +825,68 @@ fn sync_history_and_avatars(
                     if let Ok(true) = c.host.sync_history_snapshot(generation, account_id, rows) {
                         let _ = c.persist();
                     }
+                    let _ = c.host.sync_quality_reports(generation, account_id, reports);
                 }
             }
         }
     }
     sync_directory(client, account_id, weak, generation);
+    sync_workspace(client, account_id, weak, generation);
+}
+
+fn push_rotated_token(
+    weak: &std::sync::Weak<Mutex<Control>>,
+    generation: u64,
+    token: Option<SecretString>,
+) {
+    if let Some(tok) = token {
+        if let Some(control) = weak.upgrade() {
+            if let Ok(mut c) = control.lock() {
+                if !c.stopped && c.host.generation() == generation {
+                    let _ = c.host.update_refresh_token(generation, tok);
+                }
+            }
+        }
+    }
+}
+
+fn sync_workspace(
+    client: &mut MyPhoneClient,
+    account_id: &AccountId,
+    weak: &std::sync::Weak<Mutex<Control>>,
+    generation: u64,
+) {
+    if let Ok((_snapshot, rotated)) = client.fetch_group_infos() {
+        push_rotated_token(weak, generation, rotated);
+    }
+    sync_directory(client, account_id, weak, generation);
+    if let Ok((items, rotated)) = client.fetch_voice_mails(100) {
+        push_rotated_token(weak, generation, rotated);
+        if let Some(control) = weak.upgrade() {
+            if let Ok(c) = control.lock() {
+                if !c.stopped && c.host.generation() == generation {
+                    let _ = c.host.sync_voicemails(generation, account_id, items);
+                }
+            }
+        }
+    }
+    let permitted = client.recordings_permitted();
+    let mut recordings = Vec::new();
+    if permitted {
+        if let Ok((items, rotated)) = client.fetch_recordings(100) {
+            push_rotated_token(weak, generation, rotated);
+            recordings = items;
+        }
+    }
+    if let Some(control) = weak.upgrade() {
+        if let Ok(c) = control.lock() {
+            if !c.stopped && c.host.generation() == generation {
+                let _ = c
+                    .host
+                    .sync_recordings(generation, account_id, permitted, recordings);
+            }
+        }
+    }
 }
 
 fn sync_directory(

@@ -36,10 +36,10 @@ impl fmt::Debug for DataKey {
     }
 }
 
-fn aad(account: &AccountId) -> Result<Aad<Vec<u8>>> {
+fn aad(account: &AccountId, namespace: &[u8]) -> Result<Aad<Vec<u8>>> {
     Ok(Aad::from(
         [
-            NAMESPACE,
+            namespace,
             account_name(account)?.as_bytes(),
             &SCHEMA_VERSION.to_le_bytes(),
         ]
@@ -48,7 +48,16 @@ fn aad(account: &AccountId) -> Result<Aad<Vec<u8>>> {
 }
 
 pub fn encrypt(key: &DataKey, account: &AccountId, plaintext: &[u8]) -> Result<Vec<u8>> {
-    let aad = aad(account)?;
+    seal(key, account, plaintext, NAMESPACE)
+}
+
+pub(crate) fn seal(
+    key: &DataKey,
+    account: &AccountId,
+    plaintext: &[u8],
+    namespace: &[u8],
+) -> Result<Vec<u8>> {
+    let aad = aad(account, namespace)?;
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| Error::RandomUnavailable)?;
     let mut out = Zeroizing::new(Vec::with_capacity(HEADER + plaintext.len() + TAG));
@@ -77,7 +86,16 @@ impl fmt::Debug for Plaintext {
     }
 }
 pub fn decrypt(key: &DataKey, account: &AccountId, wire: &[u8]) -> Result<Plaintext> {
-    let aad = aad(account)?;
+    open(key, account, wire, NAMESPACE)
+}
+
+pub(crate) fn open(
+    key: &DataKey,
+    account: &AccountId,
+    wire: &[u8],
+    namespace: &[u8],
+) -> Result<Plaintext> {
+    let aad = aad(account, namespace)?;
     if wire.len() < HEADER + TAG
         || &wire[..4] != MAGIC
         || wire[4..6] != SCHEMA_VERSION.to_le_bytes()

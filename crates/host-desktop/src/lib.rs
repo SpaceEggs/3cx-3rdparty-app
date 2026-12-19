@@ -200,11 +200,36 @@ impl<
         guid: Option<String>,
         history: core_history::HistoryStore,
     ) -> Result<()> {
+        let id = state.account_id.clone();
+        self.restore_desktop_accounts(vec![(state, guid)], Some(id), history)
+    }
+    pub fn restore_desktop_accounts(
+        &mut self,
+        accounts: Vec<(AccountState, Option<String>)>,
+        active: Option<AccountId>,
+        history: core_history::HistoryStore,
+    ) -> Result<()> {
         self.running()?;
-        if self.vault.load(&state.account_id)?.is_none() {
-            return Err(HostError::Storage);
+        for (state, _) in &accounts {
+            if self.vault.load(&state.account_id)?.is_none() {
+                return Err(HostError::Storage);
+            }
         }
-        Ok(self.lock().restore_desktop(state, guid, history)?)
+        Ok(self
+            .lock()
+            .restore_desktop_accounts(accounts, active, history)?)
+    }
+    pub fn active_ext_guid(&self) -> Option<String> {
+        self.lock().active_ext_guid()
+    }
+    pub fn restore_history_if_missing(
+        &self,
+        generation: u64,
+        id: &AccountId,
+        snapshot: core_history::AccountSnapshot,
+    ) -> Result<bool> {
+        self.current(generation)?;
+        Ok(self.lock().restore_history_if_missing(id, snapshot)?)
     }
     pub fn export_history(&self, id: &AccountId) -> Result<core_history::AccountSnapshot> {
         self.running()?;
@@ -240,14 +265,10 @@ impl<
     /// Native buttons and AppView writes share the bridge replay table.
     pub fn dispatch(&mut self, cmd: UiCommand) -> Result<UiResponse> {
         self.running()?;
+        let had_account = self.snapshot().account.is_some();
         let mut changed = false;
-        let mut had_account = false;
         let mut engine = self.lock();
         let response = engine.dispatch_persisted(cmd, &mut |change| {
-            had_account = !matches!(
-                &change,
-                core_account::CredentialChange::Store { previous: None, .. }
-            );
             self.removal = vault::persist(&mut self.vault, change)
                 .map_err(|_| ImportError::CredentialStorage)?;
             changed = true;
@@ -317,6 +338,65 @@ impl<
     ) -> Result<()> {
         self.current(generation)?;
         Ok(self.lock().sync_avatars(avatar, peer_avatars, peer_names)?)
+    }
+    pub fn sync_contacts(
+        &self,
+        generation: u64,
+        id: &AccountId,
+        groups: Vec<ContactGroup>,
+        contacts: Vec<ContactEntry>,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().sync_contacts(id, groups, contacts)?)
+    }
+    pub fn sync_voicemails(
+        &self,
+        generation: u64,
+        id: &AccountId,
+        items: Vec<VoicemailItem>,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().sync_voicemails(id, items)?)
+    }
+    pub fn restore_sidebar(
+        &self,
+        id: &AccountId,
+        avatar: Option<String>,
+        hint: bool,
+    ) -> Result<()> {
+        self.running()?;
+        Ok(self.lock().restore_sidebar(id, avatar, hint)?)
+    }
+    pub fn sync_recordings(
+        &self,
+        generation: u64,
+        id: &AccountId,
+        permitted: bool,
+        items: Vec<RecordingItem>,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().sync_recordings(id, permitted, items)?)
+    }
+    pub fn sync_recording_transcript(
+        &self,
+        generation: u64,
+        id: &AccountId,
+        recording_id: &str,
+        transcript: String,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self
+            .lock()
+            .sync_recording_transcript(id, recording_id, transcript)?)
+    }
+    pub fn sync_quality_reports(
+        &self,
+        generation: u64,
+        id: &AccountId,
+        reports: std::collections::BTreeMap<String, QualityReport>,
+    ) -> Result<()> {
+        self.current(generation)?;
+        Ok(self.lock().sync_quality_reports(id, reports)?)
     }
     pub fn action_failed(
         &self,

@@ -1,4 +1,5 @@
 use super::*;
+use core_model::AccountId;
 use core_model::CapabilityStatus::*;
 use ImportError::*;
 
@@ -408,4 +409,49 @@ fn parses_and_redacts_refresh_token_and_myphone_server() {
             .map(SecretString::expose_secret),
         Some("synthetic-refresh")
     );
+}
+
+#[test]
+fn multi_account_add_switch_and_remove_keep_one_active() {
+    let mut store = AccountStore::new();
+    let id = stage(&mut store, XML);
+    let first = store.commit_import(id, true).unwrap();
+    let other = XML
+        .replace("0205", "0206")
+        .replace("guid-a", "guid-b")
+        .replace("A &amp; B", "Second");
+    let id = stage(&mut store, &other);
+    assert_eq!(store.commit_import(id, true), Err(ReplaceRequired));
+    let id = stage(&mut store, &other);
+    let second = store
+        .commit_with_options(
+            id,
+            true,
+            CommitOptions {
+                add_account: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(first.account_id, second.account_id);
+    assert_eq!(store.list_accounts().count(), 2);
+    assert_eq!(store.active_account(), Some(&second));
+    assert_eq!(store.active_id(), Some(&second.account_id));
+    assert_eq!(store.active_ext_guid().as_deref(), Some("guid-b"));
+    let switched = store.switch_account(first.account_id.clone()).unwrap();
+    assert_eq!(switched, first);
+    assert_eq!(store.active_account(), Some(&first));
+    assert_eq!(store.active_id(), Some(&first.account_id));
+    assert_eq!(store.active_ext_guid().as_deref(), Some("guid-a"));
+    assert_eq!(
+        store.switch_account(AccountId("f".repeat(32))),
+        Err(AccountNotFound)
+    );
+    // Removing the active account promotes the remaining account.
+    store.remove_account(first.account_id.clone()).unwrap();
+    assert_eq!(store.list_accounts().count(), 1);
+    assert_eq!(store.active_account(), Some(&second));
+    store.remove_account(second.account_id.clone()).unwrap();
+    assert!(store.active_account().is_none());
+    assert_eq!(store.list_accounts().count(), 0);
 }

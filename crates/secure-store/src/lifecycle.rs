@@ -9,7 +9,7 @@ use std::cell::RefCell;
 /// reprovisioning keeps history. Switching or removing an account purges it.
 pub struct DesktopStorage<C, K> {
     credentials: C,
-    history: RefCell<EncryptedHistoryStore<K>>,
+    pub(crate) history: RefCell<EncryptedHistoryStore<K>>,
 }
 impl<C: SecureCredentialStore, K: KeyRing> DesktopStorage<C, K> {
     pub fn new(credentials: C, history: EncryptedHistoryStore<K>) -> Self {

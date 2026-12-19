@@ -40,6 +40,41 @@ impl Native {
         .map_err(|_| unavailable())?
     }
     pub async fn pick_source(method: String) -> Result<Option<String>, String> {
+        if method == "image" {
+            let filter = FileFilter::new(
+                "图片",
+                ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"],
+            );
+            let Some(mut files) = pick_paths(OpenDialog::files().filter(filter))
+                .await
+                .map_err(|_| unavailable())?
+            else {
+                return Ok(None);
+            };
+            let Some(path) = files.pop() else {
+                return Ok(None);
+            };
+            let candidates = blocking(move || crate::qr_image::decode_qr_image(&path))
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| "image.no_qr".to_owned())?;
+            if candidates.is_empty() {
+                return Err("image.no_qr".to_owned());
+            }
+            let rt = owner()?;
+            return blocking(move || {
+                let mut last_error = unavailable();
+                for qr in &candidates {
+                    match rt.import_provisioning_url_detailed(qr) {
+                        Ok(handle) => return Ok(Some(handle)),
+                        Err(e) => last_error = e.code(),
+                    }
+                }
+                Err(last_error)
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        }
         if !matches!(method.as_str(), "file" | "drop" | "share") {
             return Err(unavailable());
         }

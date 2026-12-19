@@ -1,7 +1,7 @@
 /// <reference types="bun-types/test" />
 import { expect, test } from "bun:test";
 import type { CallHistoryItem, LiveCall } from "../bridge/contracts";
-import { historyRow, incomingBanner, presence, sanitizeDial, dialModel, canComplete } from "../state/models";
+import { historyRow, incomingBanner, presence, sanitizeDial, dialModel, canComplete, dateTime, contactName, contactTarget, contactPresence, contactInitials, voicemailName, recordingPeer, qualityForRow } from "../state/models";
 import { columns, platformTheme } from "../theme/platformTheme";
 
 const now = new Date(2026, 0, 1, 16, 30);
@@ -168,16 +168,14 @@ test("desktop columns adapt to width, tablets stay single-column", () => {
   }
   for (const os of ["ios", "android"] as const) expect(columns(os, 1200)).toBe(1);
 });
-test("dialer and panels share a flat light or dark surface", () => {
-  for (const os of ["macos", "ios", "android", "windows"] as const) {
-    for (const dark of [true, false]) {
-      const t = platformTheme(os, dark);
-      expect(t.canvas.backgroundColor).toBe(dark ? "#000000" : "#ffffff");
-      expect(t.panel.backgroundColor).toBe(t.canvas.backgroundColor);
-      expect(t.capsule.glassEffect).toBeUndefined();
-      expect(t.ink).not.toBe(t.surface);
-    }
+test("theme changes preserve platform-specific materials", () => {
+  for (const dark of [true, false]) {
+    expect(platformTheme("ios", dark).capsule.glassEffect).toBe("clear");
+    expect(platformTheme("macos", dark).panel.glassEffect).toBe("regular");
+    expect(platformTheme("windows", dark).radius).toBe(8);
+    expect(platformTheme("android", dark).capsule.borderRadius).toBe(40);
   }
+  expect(platformTheme("android", true).ink).not.toBe(platformTheme("android", false).ink);
 });
 test("incoming banner formats caller name, number, and anonymous states", () => {
   expect(incomingBanner({ ...leg("c"), peer_name: "Lin Tony", peer_number: "805" })).toEqual({
@@ -200,4 +198,53 @@ test("incoming banner formats caller name, number, and anonymous states", () => 
     subtitle: "3CX 来电",
     avatar: "☎",
   });
+});
+
+test("workspace projections handle contacts, voicemail, recordings and quality", () => {
+  const contact = {
+    id: "team:105",
+    external: false,
+    display_name: "  ",
+    extension: "105",
+    number: null,
+    group_ids: ["g1"],
+  };
+  expect(contactName(contact)).toBe("105");
+  expect(contactTarget(contact)).toBe("105");
+  expect(contactTarget({ ...contact, number: "+8613900001111" })).toBe("+8613900001111");
+  const voicemail = {
+    id: "v1",
+    from_name: null,
+    from_number: "105",
+    received_at_utc: 10,
+    duration_sec: 65,
+    unread: true,
+    transcript: null,
+  };
+  expect(voicemailName(voicemail)).toBe("105");
+  expect(recordingPeer({ ...item, peer_name: " Alice ", direction: "Incoming", started_at_utc: 1, duration_sec: 2, id: "r1" })).toBe("Alice");
+  const report = { call_key: "srv-1", grade: "Good", mos: 4.2 };
+  expect(qualityForRow({ ...item, server_id: "srv-1" }, { "srv-1": report })).toEqual(report);
+  expect(qualityForRow({ ...item, server_id: "other", call_id: "c" }, { c: report })).toEqual(report);
+  expect(qualityForRow({ ...item, server_id: null, call_id: null }, {})).toBeNull();
+  const now = new Date(2026, 0, 1, 16, 30);
+  expect(dateTime(new Date(2026, 0, 1, 8, 2).getTime() / 1000, now)).toBe("08:02");
+  expect(dateTime(new Date(2025, 11, 31, 8, 2).getTime() / 1000, now)).toBe("昨天 08:02");
+  expect(dateTime(new Date(2025, 0, 2, 8, 2).getTime() / 1000, now)).toBe("2025/01/02");
+});
+
+test("team cards distinguish unknown, unregistered, active and external contacts", () => {
+  const c = { id: "team:105", display_name: "Alice Chen", extension: "105", external: false };
+  const presence = {
+    registered: true, profile: "Available", name: "", status: "workingtime",
+    busy: false, ringing: false, dnd: false,
+  };
+  expect(contactPresence(c)?.title).toBe("状态未知");
+  expect(contactPresence({ ...c, external: true, presence })).toBeNull();
+  expect(contactPresence({ ...c, presence })?.title).toBe("workingtime");
+  expect(contactPresence({ ...c, presence: { ...presence, registered: false } })?.title).toBe("未注册");
+  expect(contactPresence({ ...c, presence: { ...presence, busy: true } })?.title).toBe("通话中");
+  expect(contactPresence({ ...c, presence: { ...presence, status: "", profile: "Away" } })?.title).toBe("离开");
+  expect(contactInitials(c.display_name)).toBe("AC");
+  expect(contactInitials("王小明")).toBe("王小");
 });

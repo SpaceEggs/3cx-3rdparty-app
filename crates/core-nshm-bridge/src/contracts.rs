@@ -9,6 +9,8 @@ pub struct ImportOptions {
     #[serde(default)]
     pub confirm_extension_identity: bool,
     pub replace: Option<AccountId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_account: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -45,6 +47,18 @@ pub enum UiCommand {
     RemoveAccount {
         request_id: String,
         account_id: AccountId,
+    },
+    SwitchAccount {
+        request_id: String,
+        account_id: AccountId,
+    },
+    MarkVoicemailRead {
+        request_id: String,
+        voicemail_id: String,
+    },
+    GetRecordingTranscript {
+        request_id: String,
+        recording_id: String,
     },
     SetPresence {
         request_id: String,
@@ -124,6 +138,9 @@ impl UiCommand {
             | Self::CancelPreview { request_id, .. }
             | Self::CommitImport { request_id, .. }
             | Self::RemoveAccount { request_id, .. }
+            | Self::SwitchAccount { request_id, .. }
+            | Self::MarkVoicemailRead { request_id, .. }
+            | Self::GetRecordingTranscript { request_id, .. }
             | Self::SetPresence { request_id, .. }
             | Self::Dial { request_id, .. }
             | Self::Answer { request_id, .. }
@@ -172,6 +189,22 @@ pub struct UiSnapshot {
     pub route: AudioRoute,
     pub missed_count: usize,
     pub preview: Option<ImportPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<ContactEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contact_groups: Vec<ContactGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voicemails: Vec<VoicemailItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recordings: Vec<RecordingItem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recordings_permitted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recordings_hint: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quality_reports: BTreeMap<String, QualityReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +246,23 @@ pub enum UiResponse {
 pub enum EngineEvent {
     AccountChanged {
         account: Option<AccountState>,
+    },
+    AccountsChanged {
+        accounts: Vec<AccountSummary>,
+    },
+    ContactsChanged {
+        contacts: Vec<ContactEntry>,
+        groups: Vec<ContactGroup>,
+    },
+    VoicemailsChanged {
+        items: Vec<VoicemailItem>,
+    },
+    RecordingsChanged {
+        items: Vec<RecordingItem>,
+        permitted: bool,
+    },
+    QualityReportsChanged {
+        reports: BTreeMap<String, QualityReport>,
     },
     PreviewChanged {
         preview: Option<ImportPreview>,

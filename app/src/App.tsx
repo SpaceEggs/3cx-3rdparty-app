@@ -1,7 +1,6 @@
 import {
   mount,
   View,
-  Image,
   Text,
   Notifications,
   cleanup,
@@ -12,7 +11,17 @@ import {
   signal,
   setColorScheme,
 } from "nsh";
-import { Window, Application, Menu, Tray, displays, titleBar, type MenuItem, type TrayTitleRun, type WindowRef } from "nsh/desktop";
+import {
+  Window,
+  Application,
+  Menu,
+  Tray,
+  displays,
+  titleBar,
+  type MenuItem,
+  type TrayTitleRun,
+  type WindowRef,
+} from "nsh/desktop";
 import {
   theme as t,
   trayIcon,
@@ -20,7 +29,6 @@ import {
   state,
   tab,
   phone,
-  wide,
   current,
   collapsed,
   modal,
@@ -30,102 +38,91 @@ import {
   send,
   os,
   incoming,
+  recordingsPermitted,
 } from "./state/store";
 import type { PresenceProfile } from "./bridge/contracts";
-import { CALL_ICONS, row, Avatar, Button, Label, Sheet, dismiss } from "./components/Common";
+import { row, Sheet, dismiss } from "./components/Common";
 import { incomingBanner, presence, profileLabel, profiles } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
-import { HistoryPanel, HistoryDetails } from "./components/HistoryPanel";
+import { HistoryPanel } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
 import { CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
 import { SettingsPanel, Removal } from "./components/SettingsPanel";
 import { Welcome, OnboardingModal } from "./components/OnboardingModal";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
+import { Sidebar } from "./components/Sidebar";
+import { TeamPanel } from "./components/TeamPanel";
+import { VoicemailPanel } from "./components/VoicemailPanel";
+import { RecordingsPanel } from "./components/RecordingsPanel";
+import { Button, Label } from "./components/Common";
 
 let main: WindowRef | undefined;
 let explainedClose = false;
-const expanded = () => !!current() && !collapsed();
-const navigation = [
-  { page: "拨号", label: "拨号盘", icon: CALL_ICONS.grid },
-  { page: "通话记录", label: "最近", icon: CALL_ICONS.recent },
-  { page: "设置", label: "设置", icon: CALL_ICONS.settings },
-] as const;
 
-function Tabs() {
+const expanded = () => !!current() && !collapsed();
+const activeTab = () => {
+  if (tab() === "录音" && !recordingsPermitted()) return "按键";
+  return tab();
+};
+
+function TopBar() {
   return (
-    <View
-      style={wide() ? {
-        width: 84, paddingVertical: 18, alignItems: "center", gap: 10,
-        backgroundColor: t().dark ? "#151517" : "#f7f8fa",
-        borderRightWidth: 1, borderColor: t().border,
-      } : { ...row, backgroundColor: t().tint, paddingVertical: 6 }}
-    >
-      <Each of={navigation}>
-        {(item) => {
-          const selected = () => (expanded() ? "拨号" : tab()) === item().page;
-          const color = () => selected() ? t().accent : t().secondary;
-          return (
-            <View style={wide() ? (item().page === "设置" ? { flex: 1, justifyContent: "flex-end" } : {}) : { flex: 1 }}>
-              <View
-                role="button"
-                focusable
-                accessibilityLabel={item().label}
-                accessibilityState={{ selected: selected() }}
-                onPress={() => {
-                  if (expanded() && item().page !== "拨号") collapsed.set(true);
-                  tab.set(item().page);
-                }}
-                activeStyle={{ opacity: 0.6 }}
-                focusVisibleStyle={{ borderWidth: 2, borderColor: t().accent }}
-                style={{
-                  ...(wide() ? { width: 66, height: 70 } : { height: 52 }),
-                  alignItems: "center", justifyContent: "center", gap: 5, borderRadius: 13,
-                  backgroundColor: wide() && selected() ? t().selected : "transparent",
-                }}
-              >
-                <Image src={item().icon} style={{ width: 24, height: 24, tintColor: color() }} />
-                <Text style={{ color: color(), fontSize: 13 }}>{item().label}</Text>
-              </View>
-            </View>
-          );
-        }}
-      </Each>
+    <View style={{ ...row, minHeight: 48, gap: 10 }}>
+      <View style={{ flex: 1, gap: 2 }}>
+        <Label>{state()?.account?.preview.account_name || "分机"}</Label>
+        <Label small>
+          {(state()?.account?.preview.extension || "未登录") +
+            (state()?.account?.preview.pbx_host ? " · " + state()!.account!.preview.pbx_host : "")}
+        </Label>
+      </View>
+      <If when={state()?.status.foreground_only}>
+        <Label small>仅前台可接听来电</Label>
+      </If>
+      <PresenceControl />
+    </View>
+  );
+}
+
+function TabContent() {
+  return (
+    <View style={{ flex: 1 }}>
+      <If when={activeTab() === "团队"}>
+        <TeamPanel />
+      </If>
+      <If when={activeTab() === "按键"}>
+        <View style={{ ...t().panel, flex: 1 }}>
+          <If when={expanded()} else={<DialpadPanel />}>
+            <CallPanel />
+          </If>
+        </View>
+      </If>
+      <If when={activeTab() === "通话"}>
+        <HistoryPanel />
+      </If>
+      <If when={activeTab() === "语音邮箱"}>
+        <VoicemailPanel />
+      </If>
+      <If when={activeTab() === "录音"}>
+        <RecordingsPanel />
+      </If>
+      <If when={activeTab() === "设置"}>
+        <SettingsPanel />
+      </If>
     </View>
   );
 }
 
 function Workspace() {
   return (
-    <View style={{ flex: 1, flexDirection: wide() ? "row" : "column-reverse" }}>
-      <Tabs />
-      <If
-        when={tab() === "设置" && !expanded()}
-        else={
-          <View style={{ flex: 1, flexDirection: "row" }}>
-            <If when={wide() || tab() === "通话记录"}>
-              <View style={wide() ? { width: "40%", borderRightWidth: 1, borderColor: t().border } : { flex: 1 }}>
-                <HistoryPanel separate={wide() && tab() === "通话记录" && !expanded()} />
-              </View>
-            </If>
-            <If when={wide() || tab() !== "通话记录"}>
-              <View style={{ ...t().panel, flex: 1 }}>
-                <If when={expanded()} else={
-                  <If when={tab() === "通话记录"} else={<DialpadPanel />}>
-                    <HistoryDetails separate />
-                  </If>
-                }>
-                  <CallPanel />
-                </If>
-              </View>
-            </If>
-          </View>
-        }
-      >
-        <SettingsPanel />
+    <View style={{ flex: 1, gap: 10 }}>
+      <If when={!!current() && (activeTab() !== "按键" || collapsed())}>
+        <CallBar />
       </If>
+      <TabContent />
     </View>
   );
 }
+
 function App() {
   const initialized = signal(false);
   effect(() => {
@@ -140,8 +137,10 @@ function App() {
       style={{
         ...t().canvas,
         flex: 1,
-        paddingTop: os === "macos" ? 0 : safeArea().top,
-        paddingBottom: safeArea().bottom,
+        gap: os === "macos" ? 6 : 12,
+        paddingHorizontal: phone ? 10 : 14,
+        paddingTop: os === "macos" ? 0 : safeArea().top + 12,
+        paddingBottom: safeArea().bottom + 12,
       }}
     >
       <If when={os === "macos"}>
@@ -150,63 +149,29 @@ function App() {
           style={{
             height: titleBar().height || 36,
             flexShrink: 0,
-
+            marginHorizontal: -14,
           }}
         />
       </If>
       <If when={notice()}>
-        <View style={{ ...row, paddingHorizontal: 16 }}>
+        <View style={row}>
           <View style={{ flex: 1 }} accessibilityLiveRegion="polite">
             <Label small>{notice()}</Label>
           </View>
           <Button label="知道了" action={() => notice.set("")} />
         </View>
       </If>
-      <If
-        when={expanded() && !wide()}
-        else={
-          <View style={{ flex: 1 }}>
-            <View style={{ ...row, paddingHorizontal: wide() ? 24 : 14, paddingBottom: 12, paddingTop: 6, borderBottomWidth: 1, borderColor: t().border }}>
-              <If when={wide()}>
-                <View style={{ ...row, flex: 1 }}>
-                  <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: t().accent, alignItems: "center", justifyContent: "center" }}>
-                    <Image src={CALL_ICONS.handset} style={{ width: 21, height: 21, tintColor: "#ffffff" }} />
-                  </View>
-                  <Text style={{ fontSize: 22, fontWeight: "600", color: t().ink }}>Softphone</Text>
-                </View>
-              </If>
-              <Avatar
-                uri={state()?.avatar}
-                fallback={state()?.account?.preview.account_name?.slice(0, 1) || "☎"}
-                size={36}
-              />
-              <View style={wide() ? { maxWidth: 180, gap: 2 } : { flex: 1, gap: 2 }}>
-                <Label>{state()?.account?.preview.account_name || "分机"}</Label>
-                <Label small>{state()?.account?.preview.extension || "未登录"}</Label>
-              </View>
-              <PresenceControl />
-              <If when={wide()}>
-                <View role="button" focusable accessibilityLabel={t().dark ? "浅色模式" : "深色模式"}
-                  onPress={() => appearance.set(t().dark ? "浅色" : "深色")}
-                  style={{ width: 42, height: 42, alignItems: "center", justifyContent: "center" }}>
-                  <Text style={{ fontSize: 24, color: t().ink }}>{t().dark ? "☀︎" : "☾"}</Text>
-                </View>
-              </If>
-            </View>
-            <If when={current() && collapsed()}>
-              <CallBar />
+      <View style={{ flex: 1, flexDirection: "row", gap: phone ? 8 : 12 }}>
+        <Sidebar />
+        <View style={{ flex: 1, gap: 10 }}>
+          <If when={state()?.account || current()} else={<Welcome />}>
+            <If when={!(phone && expanded() && activeTab() === "按键")}>
+              <TopBar />
             </If>
-            <If when={state()?.status.foreground_only}>
-              <Label small>仅前台可接听来电</Label>
-            </If>
-            <If when={state()?.account || current()} else={<Welcome />}>
-              <Workspace />
-            </If>
-          </View>
-        }
-      >
-        <CallPanel />
-      </If>
+            <Workspace />
+          </If>
+        </View>
+      </View>
       <If when={modal() === "驻留"}>
         <Sheet title="关闭后仍可接听">
           <Label>
@@ -411,7 +376,7 @@ mount(() => {
       title="3CX 分机"
       defaultSize={{ width: 1024, height: 780 }}
       titleBar={os === "macos" ? { style: "hidden", height: 36 } : { style: "default" }}
-      backdrop="none"
+      backdrop={os === "windows" || os === "macos" ? "window" : "none"}
       ref={(ref) => {
         main = ref;
       }}

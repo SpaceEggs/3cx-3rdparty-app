@@ -12,6 +12,7 @@ import {
   routeName,
   phone,
   notice,
+  addAccount,
 } from "../state/store";
 import { Button, Label, row, Sheet, dismiss } from "./Common";
 const capability = { Verified: "已验证", Pending: "待验证", Unsupported: "不支持", Failed: "验证失败" };
@@ -43,7 +44,7 @@ const healthNames = {
 };
 function Card(p: { title: string; children: JSX.Element }) {
   return (
-    <View style={{ ...t().panel, borderRadius: 14, padding: 20, gap: 10 }}>
+    <View style={{ ...t().panel, padding: 20, gap: 10 }}>
       <Label title>{p.title}</Label>
       {p.children}
     </View>
@@ -66,11 +67,11 @@ export function SettingsPanel() {
   }
   return (
     <Scroll
-      style={{ flex: 1, backgroundColor: t().tint }}
+      style={{ flex: 1 }}
       contentStyle={{
         flexDirection: wide() ? "row" : "column",
         gap: 16,
-        padding: 16,
+        paddingBottom: 16,
         alignItems: "stretch",
       }}
     >
@@ -84,7 +85,14 @@ export function SettingsPanel() {
                 <Line name="拨号" value={capability[a().capabilities.dial]} />
                 <Line name="后台来电" value={capability[a().capabilities.push]} />
                 <Line name="记录同步" value={capability[a().capabilities.history]} />
-                <Button label="更换分机" disabled={!!current()} action={() => modal.set("导入")} />
+                <Button
+                  label="更换分机"
+                  disabled={!!current()}
+                  action={() => {
+                    addAccount.set(false);
+                    modal.set("导入");
+                  }}
+                />
               </View>
             )}
           </If>

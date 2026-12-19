@@ -27,6 +27,34 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProvisioningLinkError {
+    InvalidUrl,
+    Network,
+    Redirect,
+    HttpStatus(u16),
+    InvalidPayload,
+    InvalidConfig,
+    HostMismatch,
+    Unavailable,
+    Stage,
+}
+impl ProvisioningLinkError {
+    pub fn code(&self) -> String {
+        match self {
+            Self::InvalidUrl => "link.invalid_url".to_owned(),
+            Self::Network => "link.network".to_owned(),
+            Self::Redirect => "link.redirect".to_owned(),
+            Self::HttpStatus(code) => format!("link.http.{code}"),
+            Self::InvalidPayload => "link.invalid_payload".to_owned(),
+            Self::InvalidConfig => "link.invalid_config".to_owned(),
+            Self::HostMismatch => "link.host_mismatch".to_owned(),
+            Self::Unavailable => "host.unavailable".to_owned(),
+            Self::Stage => "link.stage".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleError {
     InvalidRequest,
@@ -95,10 +123,14 @@ struct Control {
 }
 impl Control {
     fn persist(&self) -> Result<()> {
-        if let Some(account) = self.host.snapshot().account {
+        let ui = self.host.snapshot();
+        if let Some(account) = ui.account {
             let id = account.account_id;
             let snapshot = self.host.export_history(&id)?;
-            self.host.vault().checkpoint(&id, &snapshot)?;
+            let sidebar = (ui.avatar, ui.recordings_permitted || ui.recordings_hint);
+            self.host
+                .vault()
+                .checkpoint_workspace(&id, &snapshot, &sidebar)?;
         }
         Ok(())
     }
@@ -204,23 +236,58 @@ impl SoftphoneDesktopRuntime {
         if c.host.snapshot().account.is_some() {
             return Ok(true);
         }
-        if let Some((state, guid, cache)) = c.host.vault().hydrate()? {
-            let resumed = if let Some(config) = &self.config {
+        if let Some(hydrated) = c.host.vault().hydrate_all()? {
+            let active = hydrated.active.or_else(|| {
+                hydrated
+                    .accounts
+                    .first()
+                    .map(|(state, _)| state.account_id.clone())
+            });
+            let active_entry = active.as_ref().and_then(|id| {
+                hydrated
+                    .accounts
+                    .iter()
+                    .find(|(state, _)| &state.account_id == id)
+                    .cloned()
+            });
+            let resumed = if let (Some(config), Some((state, guid))) = (&self.config, active_entry)
+            {
                 let credential = c.host.vault().load(&state.account_id)?.ok_or(Storage)?;
                 credential
-                    .transport_account(state.preview.clone(), guid.clone())?
+                    .transport_account(state.preview.clone(), guid)?
                     .map(|account| Connection::start(config, account))
                     .transpose()?
             } else {
                 None
             };
-            c.host.restore_desktop(state, guid, cache)?;
+            c.host
+                .restore_desktop_accounts(hydrated.accounts, active.clone(), hydrated.history)?;
+            if let Some(id) = active {
+                c.host
+                    .restore_sidebar(&id, hydrated.sidebar.0, hydrated.sidebar.1)?;
+            }
             if let Some(conn) = resumed {
                 self.attach(&mut c, conn)?;
             }
             return Ok(true);
         }
         Ok(false)
+    }
+    fn start_active_connection(&self, c: &mut Control) -> Result<()> {
+        let Some(config) = &self.config else {
+            return Ok(());
+        };
+        let Some(active) = c.host.snapshot().account else {
+            return Ok(());
+        };
+        let credential = c.host.vault().load(&active.account_id)?.ok_or(Storage)?;
+        let Some(account) =
+            credential.transport_account(active.preview.clone(), c.host.active_ext_guid())?
+        else {
+            return Ok(());
+        };
+        let conn = Connection::start(config, account)?;
+        self.attach(c, conn)
     }
     pub fn persist_active_history(&self) -> Result<()> {
         self.lock()?.persist()
@@ -251,11 +318,31 @@ impl SoftphoneDesktopRuntime {
         self.stage(generation, staged)
     }
     pub fn import_provisioning_url(&self, raw_url: &str) -> Result<String> {
-        let generation = self.lock()?.host.generation();
-        let (url_host, bytes) =
-            net_runtime::myphone::fetch_provisioning_config(raw_url).map_err(|_| Source)?;
+        self.import_provisioning_url_detailed(raw_url)
+            .map_err(|e| match e {
+                ProvisioningLinkError::Unavailable => Unavailable,
+                _ => Source,
+            })
+    }
+    pub fn import_provisioning_url_detailed(
+        &self,
+        raw_url: &str,
+    ) -> std::result::Result<String, ProvisioningLinkError> {
+        use ProvisioningLinkError::*;
+        let generation = self.lock().map_err(|_| Unavailable)?.host.generation();
+        let (url_host, bytes) = net_runtime::myphone::fetch_provisioning_config_detailed(raw_url)
+            .map_err(|e| {
+            use net_runtime::myphone::ProvisioningFetchError as F;
+            match e {
+                F::InvalidUrl => InvalidUrl,
+                F::Network => Network,
+                F::Redirect => Redirect,
+                F::Status(code) => HttpStatus(code),
+                F::InvalidPayload => InvalidPayload,
+            }
+        })?;
         let staged = parse_with_tunnel_default(&bytes, std::num::NonZeroU16::new(5090))
-            .map_err(|_| Source)?;
+            .map_err(|_| InvalidConfig)?;
         let host_matches = staged.preview().pbx_host.eq_ignore_ascii_case(&url_host)
             || staged
                 .settings()
@@ -268,9 +355,9 @@ impl SoftphoneDesktopRuntime {
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(&url_host));
         if !host_matches {
-            return Err(Source);
+            return Err(HostMismatch);
         }
-        self.stage(generation, staged)
+        self.stage(generation, staged).map_err(|_| Stage)
     }
     pub fn import_qr_handle(&self, qr: &str) -> Result<String> {
         if qr.len() > MAX_SIZE {
@@ -333,6 +420,18 @@ impl SoftphoneDesktopRuntime {
     }
     fn dispatch(&self, command: UiCommand) -> Result<UiResponse> {
         let mut c = self.lock()?;
+        if let UiCommand::GetRecordingTranscript { recording_id, .. } = &command {
+            let numeric = recording_id
+                .trim()
+                .strip_prefix("rec-")
+                .unwrap_or(recording_id.trim())
+                .parse::<i32>()
+                .ok();
+            if let (Some(id), Some(presence)) = (numeric, &c.presence) {
+                presence.fetch_transcription(id);
+            }
+            return Ok(UiResponse::Ok {});
+        }
         let pending = if let UiCommand::CommitImport { preview_id, .. } = &command {
             self.verify(&mut c, preview_id)?
         } else {
@@ -351,6 +450,14 @@ impl SoftphoneDesktopRuntime {
             }
         );
         let wake_snapshot = matches!(&command, UiCommand::GetSnapshot {});
+        if matches!(
+            &command,
+            UiCommand::SwitchAccount { .. }
+                | UiCommand::RemoveAccount { .. }
+                | UiCommand::CommitImport { .. }
+        ) {
+            let _ = c.persist();
+        }
         let generation = c.host.generation();
         let response = c.host.dispatch(command)?;
         if wake_snapshot
@@ -400,6 +507,21 @@ impl SoftphoneDesktopRuntime {
             if let Some(conn) = pending {
                 self.attach(&mut c, conn)?;
                 c.apply_update(net_runtime::SessionUpdate::Registered)?;
+            } else if let Some(active) = c.host.snapshot().account {
+                if let Ok(Some((history, sidebar))) =
+                    c.host.vault().load_workspace(&active.account_id)
+                {
+                    c.host
+                        .restore_sidebar(&active.account_id, sidebar.0, sidebar.1)?;
+                    if let Some(snapshot) = history.export_account(&active.account_id) {
+                        let _ = c.host.restore_history_if_missing(
+                            c.host.generation(),
+                            &active.account_id,
+                            snapshot,
+                        );
+                    }
+                }
+                self.start_active_connection(&mut c)?;
             }
         }
         c.forward()?;
@@ -432,6 +554,40 @@ impl SoftphoneDesktopRuntime {
             .map_err(|_| RevisionGap)?;
         serde_json::to_string(&events).map_err(|_| Unavailable)
     }
+    /// Only resolve IDs from the active account's visible mailbox or recordings.
+    pub fn request_media(
+        &self,
+        account: &str,
+        item: &str,
+        owner: std::sync::Weak<()>,
+    ) -> Result<mpsc::Receiver<Vec<u8>>> {
+        let c = self.lock()?;
+        let snapshot = c.host.snapshot();
+        if snapshot.account.as_ref().map(|a| a.account_id.0.as_str()) != Some(account)
+            || !snapshot.calls.is_empty()
+        {
+            return Err(InvalidRequest);
+        }
+        let recording = item.starts_with("rec-");
+        let allowed = if recording {
+            snapshot.recordings_permitted && snapshot.recordings.iter().any(|r| r.id == item)
+        } else {
+            snapshot.voicemails.iter().any(|v| v.id == item)
+        };
+        if !allowed {
+            return Err(InvalidRequest);
+        }
+        let id = item
+            .strip_prefix("rec-")
+            .unwrap_or(item)
+            .parse::<i32>()
+            .map_err(|_| InvalidRequest)?;
+        Ok(c.presence
+            .as_ref()
+            .ok_or(Unavailable)?
+            .media(recording, id, owner))
+    }
+
     pub fn test_microphone(&self) -> bool {
         if self.lock().is_err() || self.testing.swap(true, Ordering::AcqRel) {
             return false;
@@ -674,5 +830,123 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn multi_account_add_switch_and_remove_runtime() {
+        let _guard = TEST_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        struct Verify;
+        impl NativeServices for Verify {
+            fn verify(&self, _: &StagedImport) -> bool {
+                true
+            }
+        }
+        let dir = temp_dir("multi-account");
+        let vault = Shared(Arc::new(Mutex::new(Box::new(MemorySystemVault::default()))));
+        let open = || {
+            SoftphoneDesktopRuntime::new(
+                &dir,
+                Desktop::MacOs,
+                vault.clone(),
+                adapter(),
+                Arc::new(Verify),
+            )
+            .unwrap()
+        };
+        let rt = open();
+        let xml = |ext: u16| {
+            format!("<tconfig><ConfigVersion>2</ConfigVersion><PbxVersion>20</PbxVersion><CryptoVersion>0</CryptoVersion><Extension>{ext}</Extension><EXTGUID>guid-{ext}</EXTGUID><AuthID>fixture-id</AuthID><AuthPass>fixture-pass</AuthPass><PBXPublicAddr>pbx.invalid</PBXPublicAddr><PBXSipPort>5060</PBXSipPort><UseTunnel>0</UseTunnel></tconfig>")
+        };
+        let add = |ext: u16, add_account: bool, tag: &str| -> String {
+            let handle = rt.import_file_handle(xml(ext).into_bytes()).unwrap();
+            let preview_raw = rt.dispatch_ui_json(
+                &serde_json::json!({"type":"previewImport","request_id":format!("preview-{tag}"),"source_handle":handle}).to_string(),
+            );
+            let preview: UiResponse = serde_json::from_str(&preview_raw).unwrap();
+            let UiResponse::AccountPreview { import } = preview else {
+                panic!("preview rejected: {preview_raw}");
+            };
+            let commit_raw = rt.dispatch_ui_json(
+                &serde_json::json!({"type":"commitImport","request_id":format!("commit-{tag}"),"preview_id":import.preview_id,"options":{"confirm_extension_identity":false,"replace":null,"add_account":add_account}}).to_string(),
+            );
+            let commit: UiResponse = serde_json::from_str(&commit_raw).unwrap();
+            let UiResponse::AccountState { account } = commit else {
+                panic!("commit rejected: {commit_raw}");
+            };
+            assert_eq!(account.preview.extension, ext.to_string());
+            account.account_id.0
+        };
+        let first = add(205, false, "one");
+        {
+            let c = rt.lock().unwrap();
+            let id = AccountId(first.clone());
+            c.host
+                .restore_sidebar(&id, Some("cached-avatar".into()), false)
+                .unwrap();
+            c.host
+                .sync_recordings(c.host.generation(), &id, true, vec![])
+                .unwrap();
+        }
+        let second = add(206, true, "two");
+        assert_ne!(first, second);
+        let raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let UiResponse::Snapshot { snapshot } = serde_json::from_str(&raw).unwrap() else {
+            panic!();
+        };
+        assert_eq!(snapshot.accounts.len(), 2);
+        assert!(snapshot.avatar.is_none() && !snapshot.recordings_hint);
+        assert_eq!(snapshot.account.unwrap().account_id.0, second);
+        assert_eq!(snapshot.accounts.iter().filter(|a| a.active).count(), 1);
+        let switched = rt.dispatch_ui_json(
+            &serde_json::json!({"type":"switchAccount","request_id":"switch-one","account_id":first}).to_string(),
+        );
+        let UiResponse::AccountState { account } = serde_json::from_str(&switched).unwrap() else {
+            panic!("switch rejected: {switched}");
+        };
+        assert_eq!(account.account_id.0, first);
+        let raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let UiResponse::Snapshot { snapshot } = serde_json::from_str(&raw).unwrap() else {
+            panic!();
+        };
+        assert_eq!(snapshot.accounts.len(), 2);
+        assert_eq!(snapshot.account.unwrap().account_id.0, first);
+        assert_eq!(snapshot.accounts.iter().filter(|a| a.active).count(), 1);
+        assert_eq!(snapshot.avatar.as_deref(), Some("cached-avatar"));
+        assert!(snapshot.recordings_hint && !snapshot.recordings_permitted);
+        assert_eq!(rt.quit(true), Ok(true));
+        drop(rt);
+        let rt = open();
+        let raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let UiResponse::Snapshot { snapshot } = serde_json::from_str(&raw).unwrap() else {
+            panic!()
+        };
+        assert_eq!(snapshot.avatar.as_deref(), Some("cached-avatar"));
+        assert!(snapshot.recordings_hint && !snapshot.recordings_permitted);
+        assert!(snapshot.recordings.is_empty());
+        {
+            let c = rt.lock().unwrap();
+            c.host
+                .sync_recordings(
+                    c.host.generation(),
+                    &AccountId(first.clone()),
+                    false,
+                    vec![],
+                )
+                .unwrap();
+            assert!(!c.host.snapshot().recordings_hint);
+        }
+        let removed = rt.dispatch_ui_json(
+            &serde_json::json!({"type":"removeAccount","request_id":"remove-one","account_id":first}).to_string(),
+        );
+        let removed: UiResponse = serde_json::from_str(&removed).unwrap();
+        assert!(matches!(removed, UiResponse::Ok {}));
+        let raw = rt.dispatch_ui_json(r#"{"type":"getSnapshot"}"#);
+        let UiResponse::Snapshot { snapshot } = serde_json::from_str(&raw).unwrap() else {
+            panic!();
+        };
+        assert_eq!(snapshot.accounts.len(), 1);
+        assert_eq!(snapshot.account.unwrap().account_id.0, second);
+        assert_eq!(rt.quit(true), Ok(true));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

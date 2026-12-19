@@ -478,9 +478,9 @@ fn strict_typescript_examples_round_trip_exactly() {
         .unwrap()
         .0;
     let examples: Value = serde_json::from_str(json).unwrap();
-    check::<UiCommand>(&examples["commands"], 21);
+    check::<UiCommand>(&examples["commands"], 24);
     check::<UiResponse>(&examples["responses"], 8);
-    check::<UiEvent>(&examples["events"], 10);
+    check::<UiEvent>(&examples["events"], 15);
 }
 
 #[test]
@@ -560,4 +560,199 @@ fn invalidation_blocks_late_push_until_reregistered() {
     .unwrap();
     push(&mut e, &a);
     assert_eq!(e.snapshot().health.push, PushReachability::Reachable);
+}
+
+#[test]
+fn team_contacts_groups_external_and_voicemail_recording_quality_state() {
+    let (mut e, a) = ready();
+    let groups = vec![ContactGroup {
+        id: "g1".into(),
+        name: "销售".into(),
+    }];
+    let contacts = vec![ContactEntry {
+        id: "team:101".into(),
+        external: false,
+        display_name: "Alice".into(),
+        extension: Some("101".into()),
+        number: None,
+        group_ids: vec!["g1".into()],
+        presence: None,
+        avatar: None,
+    }];
+    e.sync_contacts(&a, groups.clone(), contacts.clone())
+        .unwrap();
+    let s = e.snapshot();
+    assert_eq!(s.contact_groups, groups);
+    assert_eq!(s.contacts, contacts);
+    assert_eq!(s.accounts.len(), 1);
+    assert!(s.accounts[0].active);
+    assert_eq!(s.accounts[0].account_id, a);
+    let internal = CallHistoryItem {
+        account_id: a.clone(),
+        server_id: Some("srv-1".into()),
+        call_id: None,
+        direction: CallDirection::Incoming,
+        peer_name: Some("Alice".into()),
+        peer_number: "101".into(),
+        anonymous: false,
+        result: CallResult::Answered,
+        started_at_utc: 10,
+        answered_at_utc: Some(11),
+        ended_at_utc: Some(20),
+        duration_sec: 9,
+        source: HistorySource::Server,
+        sync_status: SyncStatus::Synced,
+    };
+    let mut external = internal.clone();
+    external.server_id = Some("srv-2".into());
+    external.peer_name = Some("外部客户".into());
+    external.peer_number = "+8613900001111".into();
+    e.commit_history_page(&a, None, None, vec![internal, external])
+        .unwrap();
+    let s = e.snapshot();
+    assert_eq!(s.contacts.len(), 2);
+    let ext = s.contacts.iter().find(|c| c.external).unwrap();
+    assert_eq!(ext.display_name, "外部客户");
+    assert_eq!(ext.number.as_deref(), Some("+8613900001111"));
+
+    e.sync_voicemails(
+        &a,
+        vec![VoicemailItem {
+            id: "vm-1".into(),
+            from_name: Some("Alice".into()),
+            from_number: "101".into(),
+            received_at_utc: 100,
+            duration_sec: 12,
+            unread: true,
+            transcript: Some("请回电".into()),
+        }],
+    )
+    .unwrap();
+    assert!(e.snapshot().voicemails[0].unread);
+    write(
+        &mut e,
+        json!({"type":"markVoicemailRead","voicemail_id":"vm-1","request_id":"read-vm"}),
+    );
+    assert!(!e.snapshot().voicemails[0].unread);
+    assert_eq!(
+        rpc(
+            &mut e,
+            json!({"type":"markVoicemailRead","voicemail_id":"missing","request_id":"read-missing"})
+        )["type"],
+        "error"
+    );
+
+    let recording = RecordingItem {
+        id: "rec-1".into(),
+        peer_name: Some("Alice".into()),
+        peer_number: "101".into(),
+        direction: CallDirection::Incoming,
+        started_at_utc: 10,
+        duration_sec: 9,
+        summary: None,
+        has_transcription: false,
+        transcript: None,
+    };
+    e.sync_recordings(&a, false, vec![recording.clone()])
+        .unwrap();
+    assert!(!e.snapshot().recordings_permitted);
+    assert!(e.snapshot().recordings.is_empty());
+    e.sync_recordings(&a, true, vec![recording.clone()])
+        .unwrap();
+    assert!(e.snapshot().recordings_permitted);
+    assert_eq!(e.snapshot().recordings, vec![recording]);
+
+    let mut reports = BTreeMap::new();
+    reports.insert(
+        "srv-1".into(),
+        QualityReport {
+            call_key: "srv-1".into(),
+            grade: Some("Good".into()),
+            mos: Some(4.2),
+            jitter_ms: Some(5.0),
+            packet_loss_pct: Some(0.1),
+            latency_ms: Some(32.0),
+            codec: Some("PCMA".into()),
+        },
+    );
+    e.sync_quality_reports(&a, reports.clone()).unwrap();
+    assert_eq!(e.snapshot().quality_reports, reports);
+}
+
+#[test]
+fn multi_account_add_switch_is_single_active_and_preserves_history() {
+    let (mut e, first) = ready();
+    e.commit_history_page(
+        &first,
+        None,
+        None,
+        vec![CallHistoryItem {
+            account_id: first.clone(),
+            server_id: Some("a-row".into()),
+            call_id: None,
+            direction: CallDirection::Incoming,
+            peer_name: None,
+            peer_number: "111".into(),
+            anonymous: false,
+            result: CallResult::Missed,
+            started_at_utc: 1,
+            answered_at_utc: None,
+            ended_at_utc: None,
+            duration_sec: 0,
+            source: HistorySource::Server,
+            sync_status: SyncStatus::Synced,
+        }],
+    )
+    .unwrap();
+    let xml2 = String::from_utf8(XML.to_vec())
+        .unwrap()
+        .replace("<Extension>900</Extension>", "<Extension>901</Extension>")
+        .replace("fixture-guid", "fixture-guid-2");
+    let handle = e.stage_config(xml2.as_bytes()).unwrap();
+    let p = serde_json::from_value::<PreviewId>(
+        rpc(
+            &mut e,
+            json!({"type":"previewImport","request_id":"p2","source_handle":handle}),
+        )["import"]["preview_id"]
+            .clone(),
+    )
+    .unwrap();
+    e.verify_preview_result(&p, true).unwrap();
+    let r = rpc(
+        &mut e,
+        json!({"type":"commitImport","request_id":"c2","preview_id":p,"options":{"add_account":true}}),
+    );
+    assert_eq!(r["type"], "accountState");
+    let second: AccountId = serde_json::from_value(r["account"]["account_id"].clone()).unwrap();
+    assert_ne!(first, second);
+    let s = e.snapshot();
+    assert_eq!(s.accounts.len(), 2);
+    assert_eq!(s.account.as_ref().map(|a| &a.account_id), Some(&second));
+    assert_eq!(s.accounts.iter().filter(|a| a.active).count(), 1);
+    let switched = rpc(
+        &mut e,
+        json!({"type":"switchAccount","request_id":"sw","account_id":first}),
+    );
+    assert_eq!(switched["type"], "accountState");
+    assert_eq!(
+        e.snapshot().account.as_ref().map(|a| &a.account_id),
+        Some(&first)
+    );
+    assert_eq!(
+        rpc(
+            &mut e,
+            json!({"type":"switchAccount","request_id":"sw2","account_id":second})
+        )["type"],
+        "accountState"
+    );
+    assert_eq!(
+        e.snapshot().account.as_ref().map(|a| &a.account_id),
+        Some(&second)
+    );
+    assert!(history(&mut e).is_empty());
+    rpc(
+        &mut e,
+        json!({"type":"switchAccount","request_id":"sw3","account_id":first}),
+    );
+    assert_eq!(history(&mut e).len(), 1);
 }

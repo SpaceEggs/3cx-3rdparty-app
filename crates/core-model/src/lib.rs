@@ -186,6 +186,85 @@ pub struct CallHistoryItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub account_id: AccountId,
+    pub preview: AccountPreview,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactGroup {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionPresence {
+    pub registered: Option<bool>,
+    pub busy: bool,
+    pub ringing: bool,
+    pub dnd: bool,
+    pub profile: String,
+    pub name: String,
+    pub status: String,
+}
+
+/// Directory entry from the PBX team/contacts view. External contacts are
+/// discovered from PBX call history rather than the internal extension list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactEntry {
+    pub id: String,
+    pub external: bool,
+    pub display_name: String,
+    pub extension: Option<String>,
+    pub number: Option<String>,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<ExtensionPresence>,
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoicemailItem {
+    pub id: String,
+    pub from_name: Option<String>,
+    pub from_number: String,
+    pub received_at_utc: i64,
+    pub duration_sec: u64,
+    pub unread: bool,
+    pub transcript: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingItem {
+    pub id: String,
+    pub peer_name: Option<String>,
+    pub peer_number: String,
+    pub direction: CallDirection,
+    pub started_at_utc: i64,
+    pub duration_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_transcription: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityReport {
+    /// Matches either a history row server_id or call_id.
+    pub call_key: String,
+    pub grade: Option<String>,
+    pub mos: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub packet_loss_pct: Option<f64>,
+    pub latency_ms: Option<f64>,
+    pub codec: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineError {
     pub code: String,
     pub retryable: bool,

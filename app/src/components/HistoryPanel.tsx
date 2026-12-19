@@ -208,7 +208,11 @@ function CallActionButton(p: { label: string; disabled?: boolean; action: () => 
   );
 }
 
-function CallList(p: { narrow?: boolean }) {
+function CallList(p: { narrow?: boolean; overview?: boolean }) {
+  const viewDetail = (item: CallHistoryItem) => {
+    detail.set(item);
+    if (p.overview) tab.set("通话");
+  };
   return (
     <Scroll
       style={{ flex: 1 }}
@@ -228,7 +232,8 @@ function CallList(p: { narrow?: boolean }) {
             <View
               style={{
                 ...row,
-                minHeight: 74,
+                minHeight: 72,
+                borderBottomWidth: 1, borderColor: t().border,
                 paddingHorizontal: 12,
                 paddingVertical: 8,
                 gap: 10,
@@ -240,7 +245,7 @@ function CallList(p: { narrow?: boolean }) {
                 focusable
                 accessibilityLabel={[h().title, resultLabel(item()), h().time].join(" ")}
                 accessibilityState={{ selected: active() }}
-                onPress={() => detail.set(item())}
+                onPress={() => viewDetail(item())}
                 style={{ ...row, flex: 1, gap: 10, minHeight: 58 }}
                 activeStyle={{ opacity: 0.72 }}
               >
@@ -267,7 +272,7 @@ function CallList(p: { narrow?: boolean }) {
                     >
                       {h().title}
                     </Text>
-                    <If when={!!number()}>
+                    <If when={!!number() && number() !== h().title}>
                       <Text style={{ color: t().secondary, fontSize: 12 }}>{number()}</Text>
                     </If>
                   </View>
@@ -295,7 +300,7 @@ function CallList(p: { narrow?: boolean }) {
                 role="button"
                 focusable
                 accessibilityLabel="查看详情"
-                onPress={() => detail.set(item())}
+                onPress={() => viewDetail(item())}
                 style={{ width: 28, height: 36, alignItems: "center", justifyContent: "center" }}
                 activeStyle={{ opacity: 0.62 }}
               >
@@ -488,6 +493,45 @@ function DetailPlaceholder() {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8, padding: 24 }}>
       <Label small>选择一条通话查看联系人详情</Label>
+    </View>
+  );
+}
+
+export function RecentCalls() {
+  return (
+    <View style={{ width: "40%", minWidth: 306, maxWidth: 470, borderRightWidth: 1, borderColor: t().border }}>
+      <View style={{ padding: 16, gap: 12 }}>
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <Label title>最近通话</Label>
+          <View role="button" focusable accessibilityLabel="刷新" disabled={loading()}
+            onPress={() => loadHistory()} activeStyle={{ opacity: 0.6 }}
+            style={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}>
+            <Image src={CALL_ICONS.refresh} style={{ width: 20, height: 20, tintColor: t().accent }} />
+          </View>
+        </View>
+        <View style={{ ...row, gap: 0, borderRadius: 10, padding: 3, backgroundColor: t().tint }}>
+          <Each of={[false, true]}>
+            {(onlyMissed) => {
+              const active = () => missed() === onlyMissed();
+              const title = () => onlyMissed() ? "未接 " + (state()?.missed_count || "") : "全部";
+              return (
+                <View role="button" focusable accessibilityLabel={title()}
+                  accessibilityState={{ selected: active() }}
+                  onPress={() => filter(query(), onlyMissed())}
+                  style={{ flex: 1, height: 34, borderRadius: 8,
+                    alignItems: "center", justifyContent: "center",
+                    backgroundColor: active() ? t().surface : "transparent" }}>
+                  <Text style={{ color: active() ? t().accent : t().secondary, fontSize: 14, fontWeight: "600" }}>
+                    {title()}
+                  </Text>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+        <Field label="搜索姓名或号码" value={query()} change={(text) => filter(text, missed())} />
+      </View>
+      <CallList overview />
     </View>
   );
 }

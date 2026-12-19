@@ -168,14 +168,16 @@ test("desktop columns adapt to width, tablets stay single-column", () => {
   }
   for (const os of ["ios", "android"] as const) expect(columns(os, 1200)).toBe(1);
 });
-test("theme changes preserve platform-specific materials", () => {
-  for (const dark of [true, false]) {
-    expect(platformTheme("ios", dark).capsule.glassEffect).toBe("clear");
-    expect(platformTheme("macos", dark).panel.glassEffect).toBe("regular");
-    expect(platformTheme("windows", dark).radius).toBe(8);
-    expect(platformTheme("android", dark).capsule.borderRadius).toBe(40);
+test("dialer and panels share a flat light or dark surface", () => {
+  for (const os of ["macos", "ios", "android", "windows"] as const) {
+    for (const dark of [true, false]) {
+      const t = platformTheme(os, dark);
+      expect(t.canvas.backgroundColor).toBe(dark ? "#000000" : "#ffffff");
+      expect(t.panel.backgroundColor).toBe(t.canvas.backgroundColor);
+      expect(t.capsule.glassEffect).toBeUndefined();
+      expect(t.ink).not.toBe(t.surface);
+    }
   }
-  expect(platformTheme("android", true).ink).not.toBe(platformTheme("android", false).ink);
 });
 test("incoming banner formats caller name, number, and anonymous states", () => {
   expect(incomingBanner({ ...leg("c"), peer_name: "Lin Tony", peer_number: "805" })).toEqual({

@@ -1,6 +1,7 @@
 import {
   mount,
   View,
+  Image,
   Text,
   Notifications,
   cleanup,
@@ -29,6 +30,7 @@ import {
   state,
   tab,
   phone,
+  wide,
   current,
   collapsed,
   modal,
@@ -39,22 +41,22 @@ import {
   os,
   incoming,
   recordingsPermitted,
+  accountMenu,
 } from "./state/store";
 import type { PresenceProfile } from "./bridge/contracts";
-import { row, Sheet, dismiss } from "./components/Common";
+import { row, Sheet, dismiss, CALL_ICONS, Button, Label } from "./components/Common";
 import { incomingBanner, presence, profileLabel, profiles } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
-import { HistoryPanel } from "./components/HistoryPanel";
+import { HistoryPanel, RecentCalls } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
 import { CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
 import { SettingsPanel, Removal } from "./components/SettingsPanel";
 import { Welcome, OnboardingModal } from "./components/OnboardingModal";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
-import { Sidebar } from "./components/Sidebar";
+import { AccountDrawer, Sidebar } from "./components/Sidebar";
 import { TeamPanel } from "./components/TeamPanel";
 import { VoicemailPanel } from "./components/VoicemailPanel";
 import { RecordingsPanel } from "./components/RecordingsPanel";
-import { Button, Label } from "./components/Common";
 
 let main: WindowRef | undefined;
 let explainedClose = false;
@@ -67,8 +69,18 @@ const activeTab = () => {
 
 function TopBar() {
   return (
-    <View style={{ ...row, minHeight: 48, gap: 10 }}>
-      <View style={{ flex: 1, gap: 2 }}>
+    <View style={{ ...row, minHeight: 68, paddingHorizontal: wide() ? 22 : 10,
+      borderBottomWidth: 1, borderColor: t().border }}>
+      <If when={wide()}>
+        <View style={{ ...row, flex: 1 }}>
+          <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: t().accent,
+            alignItems: "center", justifyContent: "center" }}>
+            <Image src={CALL_ICONS.handset} style={{ width: 21, height: 21, tintColor: "#ffffff" }} />
+          </View>
+          <Text style={{ fontSize: 22, fontWeight: "600", color: t().ink }}>Softphone</Text>
+        </View>
+      </If>
+      <View style={wide() ? { maxWidth: 245, gap: 2 } : { flex: 1, gap: 2 }}>
         <Label>{state()?.account?.preview.account_name || "分机"}</Label>
         <Label small>
           {(state()?.account?.preview.extension || "未登录") +
@@ -79,6 +91,13 @@ function TopBar() {
         <Label small>仅前台可接听来电</Label>
       </If>
       <PresenceControl />
+      <If when={wide()}>
+        <View role="button" focusable accessibilityLabel={t().dark ? "浅色模式" : "深色模式"}
+          onPress={() => appearance.set(t().dark ? "浅色" : "深色")}
+          style={{ width: 42, height: 42, alignItems: "center", justifyContent: "center" }}>
+          <Text style={{ fontSize: 24, color: t().ink }}>{t().dark ? "☀︎" : "☾"}</Text>
+        </View>
+      </If>
     </View>
   );
 }
@@ -90,10 +109,15 @@ function TabContent() {
         <TeamPanel />
       </If>
       <If when={activeTab() === "按键"}>
-        <View style={{ ...t().panel, flex: 1 }}>
-          <If when={expanded()} else={<DialpadPanel />}>
-            <CallPanel />
+        <View style={{ ...t().panel, flex: 1, flexDirection: "row" }}>
+          <If when={wide()}>
+            <RecentCalls />
           </If>
+          <View style={{ flex: 1 }}>
+            <If when={expanded()} else={<DialpadPanel />}>
+              <CallPanel />
+            </If>
+          </View>
         </View>
       </If>
       <If when={activeTab() === "通话"}>
@@ -114,7 +138,7 @@ function TabContent() {
 
 function Workspace() {
   return (
-    <View style={{ flex: 1, gap: 10 }}>
+    <View style={{ flex: 1 }}>
       <If when={!!current() && (activeTab() !== "按键" || collapsed())}>
         <CallBar />
       </If>
@@ -125,6 +149,10 @@ function Workspace() {
 
 function App() {
   const initialized = signal(false);
+  effect(() => {
+    const call = current();
+    if (call && incoming(call)) accountMenu.set(false);
+  });
   effect(() => {
     if (lifecycle() === "active")
       untracked(() => {
@@ -137,10 +165,8 @@ function App() {
       style={{
         ...t().canvas,
         flex: 1,
-        gap: os === "macos" ? 6 : 12,
-        paddingHorizontal: phone ? 10 : 14,
-        paddingTop: os === "macos" ? 0 : safeArea().top + 12,
-        paddingBottom: safeArea().bottom + 12,
+        paddingTop: os === "macos" ? 0 : safeArea().top,
+        paddingBottom: safeArea().bottom,
       }}
     >
       <If when={os === "macos"}>
@@ -149,7 +175,6 @@ function App() {
           style={{
             height: titleBar().height || 36,
             flexShrink: 0,
-            marginHorizontal: -14,
           }}
         />
       </If>
@@ -161,14 +186,21 @@ function App() {
           <Button label="知道了" action={() => notice.set("")} />
         </View>
       </If>
-      <View style={{ flex: 1, flexDirection: "row", gap: phone ? 8 : 12 }}>
+      <View style={{ flex: 1, flexDirection: "row" }}>
         <Sidebar />
-        <View style={{ flex: 1, gap: 10 }}>
-          <If when={state()?.account || current()} else={<Welcome />}>
-            <If when={!(phone && expanded() && activeTab() === "按键")}>
-              <TopBar />
+        <View style={{ flex: 1 }}>
+          <If when={accountMenu()} else={
+            <If when={state()?.account || current()} else={<Welcome />}>
+              <If when={!(phone && expanded() && activeTab() === "按键")}>
+                <TopBar />
+              </If>
+              <Workspace />
             </If>
-            <Workspace />
+          }>
+            <If when={current()}>
+              <CallBar />
+            </If>
+            <AccountDrawer />
           </If>
         </View>
       </View>
@@ -376,7 +408,7 @@ mount(() => {
       title="3CX 分机"
       defaultSize={{ width: 1024, height: 780 }}
       titleBar={os === "macos" ? { style: "hidden", height: 36 } : { style: "default" }}
-      backdrop={os === "windows" || os === "macos" ? "window" : "none"}
+      backdrop="none"
       ref={(ref) => {
         main = ref;
       }}

@@ -1,5 +1,4 @@
-import { View, Text, Image, Scroll, signal } from "nsh";
-import { Popover } from "nsh/base";
+import { View, Text, Image, Scroll, signal, windowSize, cleanup, keymap } from "nsh";
 import {
   theme as t,
   state,
@@ -18,8 +17,8 @@ import {
 import { Avatar, Button, Label, NAV_ICONS, row } from "./Common";
 import type { AccountSummary } from "../bridge/contracts";
 
-const sidebarWidth = () => (phone ? 74 : 104);
-const selectedInk = (dark: boolean) => (dark ? "#09203a" : "#ffffff");
+const sidebarWidth = () => (phone ? 68 : 88);
+const compact = () => phone || windowSize().height < 630;
 
 function NavButton(p: {
   name: Tab;
@@ -28,8 +27,8 @@ function NavButton(p: {
   badge?: number;
   pending?: boolean;
 }) {
-  const selected = () => tab() === p.name;
-  const fg = () => (selected() ? selectedInk(t().dark) : t().secondary);
+  const selected = () => !accountMenu() && tab() === p.name;
+  const fg = () => (selected() ? t().accent : t().secondary);
   return (
     <View
       role="button"
@@ -43,14 +42,14 @@ function NavButton(p: {
         tab.set(p.name);
       }}
       style={{
-        width: phone ? 58 : 88,
-        minHeight: phone ? 58 : 74,
-        borderRadius: phone ? 14 : 18,
+        width: phone ? 58 : 70,
+        minHeight: compact() ? 52 : 68,
+        borderRadius: 13,
         alignItems: "center",
         justifyContent: "center",
         gap: 6,
-        paddingVertical: 8,
-        backgroundColor: selected() ? t().accent : "transparent",
+        paddingVertical: compact() ? 4 : 8,
+        backgroundColor: selected() ? t().selected : "transparent",
       }}
       activeStyle={{ opacity: 0.72 }}
       focusVisibleStyle={{ borderWidth: 2, borderColor: t().accent }}
@@ -58,7 +57,7 @@ function NavButton(p: {
       <View style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center" }}>
         <Image
           src={NAV_ICONS[p.icon]}
-          style={{ width: 23, height: 23, tintColor: selected() ? selectedInk(t().dark) : t().ink }}
+          style={{ width: 24, height: 24, tintColor: fg() }}
         />
         <If when={(p.badge ?? 0) > 0}>
           <View
@@ -84,7 +83,7 @@ function NavButton(p: {
       <Text
         style={{
           color: fg(),
-          fontSize: phone ? 11 : 12,
+          fontSize: phone ? 11 : 13,
           fontWeight: selected() ? "600" : "500",
           numberOfLines: 1,
         }}
@@ -154,14 +153,19 @@ function AccountRow(p: { item: () => AccountSummary }) {
   );
 }
 
-function AccountDrawer() {
+export function AccountDrawer() {
+  const close = () => accountMenu.set(false);
+  if (!phone) cleanup(keymap.bind("escape", close, { when: "notEditing" }));
   return (
-    <View style={{ gap: 8 }}>
-      <View style={{ ...row, justifyContent: "space-between", paddingHorizontal: 4 }}>
-        <Label title>账号</Label>
-        <Label small>{accounts().length + " 个"}</Label>
+    <View style={{ flex: 1, padding: 20, gap: 16, maxWidth: 570 }}>
+      <View style={row}>
+        <View style={{ flex: 1, gap: 4 }}>
+          <Label title>切换账号</Label>
+          <Label small>{accounts().length + " 个账号"}</Label>
+        </View>
+        <Button label="返回" action={close} />
       </View>
-      <Scroll style={{ maxHeight: 360 }} contentStyle={{ gap: 4 }}>
+      <Scroll style={{ flexShrink: 1 }} contentStyle={{ gap: 6 }}>
         <Each of={accounts()}>
           {(item) => <AccountRow item={item} />}
         </Each>
@@ -174,7 +178,6 @@ function AccountDrawer() {
       </If>
       <View style={{ height: 1, backgroundColor: t().border, marginVertical: 2 }} />
       <Button
-        grow
         label="＋ 添加账号"
         action={() => {
           accountMenu.set(false);
@@ -190,7 +193,9 @@ export function Sidebar() {
   return (
     <View
       style={{
-        ...t().panel,
+        backgroundColor: t().dark ? "#151517" : "#f7f8fa",
+        borderRightWidth: 1,
+        borderColor: t().border,
         width: sidebarWidth(),
         flexShrink: 0,
         alignItems: "center",
@@ -199,49 +204,38 @@ export function Sidebar() {
         gap: 4,
       }}
     >
-      <Popover
-        open={accountMenu()}
-        onOpenChange={(e) => accountMenu.set(e.open)}
-        placement="right"
-        align="start"
-        offset={12}
-        margin={12}
-        popupStyle={{ ...t().popover, width: 300, minHeight: 420, padding: 14, gap: 10 }}
-        trigger={
-          <View
-            role="button"
-            focusable
-            accessibilityLabel="切换账号"
-            accessibilityState={{ expanded: accountMenu() }}
-            style={{
-              width: phone ? 54 : 66,
-              height: phone ? 66 : 74,
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 3,
-              borderRadius: 18,
-              backgroundColor: accountMenu() ? t().selected : "transparent",
-            }}
-            activeStyle={{ opacity: 0.72 }}
-          >
-            <Avatar
-              uri={state()?.avatar}
-              fallback={state()?.account?.preview.account_name?.slice(0, 1) || "☎"}
-              size={phone ? 38 : 44}
-            />
-            <Text style={{ color: t().secondary, fontSize: 11, fontWeight: "600" }}>
-              {state()?.account?.preview.extension || "未登录"}
-            </Text>
-          </View>
-        }
+      <View
+        role="button"
+        focusable
+        accessibilityLabel="切换账号"
+        tooltip="切换账号"
+        onPress={() => accountMenu.set(!accountMenu())}
+        accessibilityState={{ expanded: accountMenu() }}
+        style={{
+          width: phone ? 54 : 72,
+          height: phone ? 66 : 74,
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 3,
+          borderRadius: 18,
+          backgroundColor: accountMenu() ? t().selected : "transparent",
+        }}
+        activeStyle={{ opacity: 0.72 }}
       >
-        <AccountDrawer />
-      </Popover>
+        <Avatar
+          uri={state()?.avatar}
+          fallback={state()?.account?.preview.account_name?.slice(0, 1) || "☎"}
+          size={phone ? 38 : 44}
+        />
+        <Text style={{ color: t().secondary, fontSize: 11, fontWeight: "600" }}>
+          {(state()?.account?.preview.extension || "未登录") + (accountMenu() ? " ⌃" : " ⌄")}
+        </Text>
+      </View>
 
-      <View style={{ height: 4 }} />
+      <View style={{ height: 1, width: 46, backgroundColor: t().border, marginVertical: 6 }} />
       <NavButton name="团队" icon="team" label="团队" />
-      <NavButton name="按键" icon="phone" label="电话" />
-      <NavButton name="通话" icon="recent" label="记录" />
+      <NavButton name="按键" icon="phone" label="拨号盘" />
+      <NavButton name="通话" icon="recent" label="最近" />
       <NavButton name="语音邮箱" icon="voicemail" label="语音邮箱" badge={unreadVoicemails()} />
       <If when={recordingsPermitted() || state()?.recordings_hint}>
         <NavButton name="录音" icon="recordings" label="录音" pending={!recordingsPermitted()} />

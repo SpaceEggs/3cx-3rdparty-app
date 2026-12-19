@@ -349,7 +349,7 @@ impl Call {
                 "Allow",
                 "INVITE, ACK, CANCEL, OPTIONS, BYE, REFER, NOTIFY, INFO, UPDATE",
             )?
-            .header("User-Agent", "CoreSIP/1")?;
+            .header("User-Agent", core_sip::USER_AGENT)?;
         self.invite = Some(Transaction {
             branch,
             challenge: auth.is_some(),

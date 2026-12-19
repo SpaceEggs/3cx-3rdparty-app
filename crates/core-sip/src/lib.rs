@@ -6,6 +6,11 @@ use core_transport::framing::Frame;
 pub use digest::*;
 pub use registration::*;
 
+#[cfg(target_os = "macos")]
+pub const USER_AGENT: &str = "Softphone macOS/1.0.0";
+#[cfg(not(target_os = "macos"))]
+pub const USER_AGENT: &str = "CoreSIP/1";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Syntax,

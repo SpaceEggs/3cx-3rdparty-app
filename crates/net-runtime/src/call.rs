@@ -199,7 +199,7 @@ impl<F: FnMut(Event), C: Control, U: Datagram> Tunnel<'_, F, C, U> {
                         "Allow",
                         "INVITE, ACK, CANCEL, OPTIONS, BYE, REFER, NOTIFY, INFO, UPDATE",
                     )?
-                    .header("User-Agent", "CoreSIP/1")?
+                    .header("User-Agent", core_sip::USER_AGENT)?
                     .with_body("application/sdp", offer_sdp.as_bytes())?;
                 if let Some((name, val)) = auth {
                     m = m.header(name, val)?;

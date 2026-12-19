@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Softphone</title>
+  <defs>
+    <path id="phone" d="M253 201 C294 174 341 183 361 226 L404 319 Q425 363 385 394 L334 432 Q306 453 324 488 C360 561 461 662 534 698 Q569 716 590 688 L628 637 Q659 597 703 618 L796 661 C839 681 848 728 821 769 C769 848 704 896 607 871 C420 823 199 602 151 415 C126 318 174 253 253 201Z"/>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#0bb9ee"/><stop offset=".1" stop-color="#fff"/><stop offset=".21" stop-color="#58ddff"/><stop offset=".32" stop-color="#007aac"/><stop offset=".47" stop-color="#ebffff"/><stop offset=".6" stop-color="#37ccff"/><stop offset=".76" stop-color="#006a9d"/><stop offset=".91" stop-color="#eaffff"/><stop offset="1" stop-color="#15caff"/>
+    </linearGradient>
+    <clipPath id="inside"><use href="#phone"/></clipPath>
+  </defs>
+  <path fill="#373737" d="M0 0H1024V1024H0Z"/>
+  <g transform="translate(17 -19)">
+    <path fill="none" stroke="#0596d4" stroke-width="72" stroke-linecap="round" d="M496 205 A321 321 0 0 1 817 526 M496 349 A177 177 0 0 1 673 526"/>
+    <use href="#phone" fill="#0596d4"/>
+    <g clip-path="url(#inside)" fill="none" stroke="url(#rim)">
+      <use href="#phone" stroke-width="30" opacity=".14"/>
+      <use href="#phone" stroke-width="19" opacity=".32"/>
+      <use href="#phone" stroke-width="10" opacity=".65"/>
+      <use href="#phone" stroke-width="4"/>
+    </g>
+  </g>
+</svg>

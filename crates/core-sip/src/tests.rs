@@ -67,6 +67,7 @@ fn challenge_retry_identity_and_rejection() {
     for status in [401, 407] {
         let mut m = machine();
         let a = sent(m.register(300));
+        assert_eq!(a.values("User-Agent").next(), Some(crate::USER_AGENT));
         let ch = challenge(&a, status);
         let b = sent(m.receive(&ch, 0));
         assert_ne!(a.get("Via"), b.get("Via"));

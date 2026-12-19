@@ -99,7 +99,7 @@ impl RegistrationMachine {
             .header("CSeq", format!("{seq} REGISTER"))?
             .header("Contact", format!("<{}>;expires={seconds}", self.contact))?
             .header("Expires", seconds.to_string())?
-            .header("User-Agent", "CoreSIP/1")?;
+            .header("User-Agent", crate::USER_AGENT)?;
         if let Some(res) = &challenge {
             let (name, value) =
                 self.credentials

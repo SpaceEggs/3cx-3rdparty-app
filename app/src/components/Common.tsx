@@ -9,6 +9,12 @@ const svgIcon = (body: string) =>
   )}`;
 
 export const CALL_ICONS = {
+  refresh: svgIcon('<path d="M21 5v6h-6M3 19v-6h6M4 8a9 9 0 0 1 16-1l1 4M20 16a9 9 0 0 1-16 1l-1-4"/>'),
+  erase: svgIcon('<path d="M22 5H9l-7 7 7 7h13zM12 9l6 6M18 9l-6 6"/>'),
+  clear: svgIcon('<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6m0-6-6 6"/>'),
+  recent: svgIcon('<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 3"/>'),
+  settings: svgIcon('<path d="M3 7h5m5 0h8M3 17h9m5 0h4"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>'),
+  handset: svgIcon('<path fill="#000000" d="M5 2q-4 2-2 7 3 8 12 12 5 2 7-3l-5-4-3 2q-4-2-6-6l2-3z"/>'),
   mic: svgIcon(
     '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>',
   ),
@@ -66,7 +72,7 @@ export function CallPrimaryPill(p: {
         height: 50,
         borderRadius: 25,
         backgroundColor:
-          p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#09864b" : "#1668d8",
+          p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#22b953" : t().accent,
         opacity: p.disabled ? 0.46 : 1,
       }}
       activeStyle={{ opacity: 0.72 }}
@@ -165,12 +171,11 @@ export function Button(p: {
         opacity: p.disabled ? 0.46 : 1,
         ...(p.tone
           ? {
-              glassEffect: "none",
               backgroundColor:
-                p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#09864b" : "#1668d8",
+                p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#22b953" : t().accent,
             }
           : p.selected
-            ? { glassEffect: "none", backgroundColor: t().selected }
+            ? { backgroundColor: t().selected }
             : {}),
       }}
       activeStyle={{ opacity: 0.68 }}
@@ -219,12 +224,12 @@ export function Field(p: {
       onChange={(e) => p.change(e.value)}
       onSubmit={() => p.submit?.()}
       style={{
-        backgroundColor: t().tint,
+        backgroundColor: p.dial ? t().surface : t().tint,
         color: t().ink,
         height: p.dial ? 58 : 44,
         borderRadius: t().radius,
         paddingHorizontal: 14,
-        fontSize: p.dial ? 25 : 16,
+        fontSize: p.dial ? 30 : 15,
         textAlign: p.dial ? "center" : "left",
       }}
     />

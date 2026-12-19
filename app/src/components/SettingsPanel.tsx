@@ -43,7 +43,7 @@ const healthNames = {
 };
 function Card(p: { title: string; children: JSX.Element }) {
   return (
-    <View style={{ ...t().panel, padding: 20, gap: 10 }}>
+    <View style={{ ...t().panel, borderRadius: 14, padding: 20, gap: 10 }}>
       <Label title>{p.title}</Label>
       {p.children}
     </View>
@@ -66,11 +66,11 @@ export function SettingsPanel() {
   }
   return (
     <Scroll
-      style={{ flex: 1 }}
+      style={{ flex: 1, backgroundColor: t().tint }}
       contentStyle={{
         flexDirection: wide() ? "row" : "column",
         gap: 16,
-        paddingBottom: 16,
+        padding: 16,
         alignItems: "stretch",
       }}
     >

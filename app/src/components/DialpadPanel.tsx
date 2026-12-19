@@ -1,11 +1,13 @@
-import { View, Text, Scroll, windowSize, cleanup, effect, signal, keymap, Keyboard } from "nsh";
-import { theme as t, number, ready, dial, dialing, modal, phone } from "../state/store";
+import { View, Text, Image, Scroll, windowSize, cleanup, effect, signal, keymap, Keyboard } from "nsh";
+import { theme as t, number, ready, dial, dialing, modal, phone, state } from "../state/store";
 import { dialModel } from "../state/models";
-import { Field, Button, CallPrimaryPill, Label, row } from "./Common";
+import { Field, CALL_ICONS, Label, row } from "./Common";
 import type { Digit } from "../bridge/contracts";
 
 export const padSize = () =>
-  Math.min(66, Math.max(48, (windowSize().height - 390) / 4), windowSize().width / 5);
+  Math.min(78, Math.max(52, (windowSize().height - 374) / 4), windowSize().width / 5);
+
+const columnGap = () => Math.min(32, Math.max(12, (windowSize().width - 3 * (padSize() + 12) - 32) / 2));
 
 export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
   const size = padSize;
@@ -13,7 +15,7 @@ export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
     <View style={{ gap: 12, alignItems: "center" }}>
       <Each of={["123", "456", "789", "*0#"]}>
         {(line) => (
-          <View style={{ ...row, gap: 20 }}>
+          <View style={{ ...row, gap: p.plus ? columnGap() : 20 }}>
             <Each of={line().split("") as Digit[]}>
               {(key) => (
                 <View
@@ -24,16 +26,15 @@ export function Pad(p: { press: (digit: Digit) => void; plus?: () => void }) {
                   onLongPress={key() === "0" ? p.plus : undefined}
                   activeStyle={{ opacity: 0.6 }}
                   style={{
-                    ...t().capsule,
-                    width: size(),
+                    width: size() + (p.plus ? 12 : 0),
                     height: size(),
                     alignItems: "center",
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 25, color: t().ink }}>{key()}</Text>
-                  <Text style={{ fontSize: 10, letterSpacing: 1.2, color: t().secondary }}>
-                    {[p.plus ? "+" : "", "", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ"][
+                  <Text style={{ fontSize: size() > 60 ? 37 : 30, fontWeight: "300", color: t().ink }}>{key() === "*" ? "∗" : key()}</Text>
+                  <Text style={{ fontSize: 12, letterSpacing: 1, color: t().ink }}>
+                    {[p.plus ? "+" : "\u00a0", "\u00a0", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ"][
                       Number(key())
                     ] ?? ""}
                   </Text>
@@ -83,15 +84,15 @@ export function DialpadPanel() {
         flexGrow: 1,
         alignItems: "center",
         justifyContent: "center",
-        padding: 18,
-        gap: 18,
+        padding: 12,
+        gap: 14,
       }}
     >
       <View
         style={{
           width: "100%",
           maxWidth: 340,
-          height: 112,
+          height: 98,
           alignItems: "center",
           justifyContent: "center",
           gap: 6,
@@ -104,6 +105,11 @@ export function DialpadPanel() {
           <If when={model().error}>
             <Label danger>{model().error}</Label>
           </If>
+          <If when={!model().error && state()?.account}>
+            <Text style={{ fontSize: 15, color: t().accent }}>
+              {"呼叫使用：分机 " + state()?.account?.preview.extension}
+            </Text>
+          </If>
         </View>
       </View>
       <View
@@ -115,21 +121,43 @@ export function DialpadPanel() {
       >
         <Pad press={append} plus={() => append("+")} />
       </View>
-      <View style={{ ...row, height: 52, justifyContent: "center", gap: 14 }}>
-        <View style={{ width: 76, alignItems: "flex-end" }}>
-          <Button label="清空" disabled={!number()} action={clear} />
-        </View>
-        <CallPrimaryPill
-          icon="phone"
-          label="拨打"
-          tone="positive"
-          disabled={!canDial()}
-          action={submit}
-        />
-        <View style={{ width: 76, alignItems: "flex-start" }}>
-          <Button label="退格" disabled={!number()} action={backspace} />
-        </View>
+      <View style={{ ...row, height: 76, justifyContent: "center", gap: columnGap() + padSize() - 56 }}>
+        <DialAction icon="clear" label="清空" disabled={!number()} action={clear} />
+        <DialAction icon="handset" label="拨打" disabled={!canDial()} action={submit} />
+        <DialAction icon="erase" label="退格" disabled={!number()} action={backspace} />
       </View>
     </Scroll>
+  );
+}
+
+function DialAction(p: {
+  icon: "clear" | "handset" | "erase";
+  label: string;
+  disabled: boolean;
+  action: () => void;
+}) {
+  const call = p.icon === "handset";
+  return (
+    <View
+      role="button"
+      accessibilityLabel={p.label}
+      accessibilityState={{ disabled: p.disabled }}
+      disabled={p.disabled}
+      focusable={!p.disabled}
+      onPress={() => { if (!p.disabled) p.action(); }}
+      style={{
+        width: 68, height: 68, borderRadius: 34,
+        alignItems: "center", justifyContent: "center",
+        backgroundColor: call ? "#37cd5a" : "transparent",
+        opacity: p.disabled && !call ? 0.45 : 1,
+      }}
+      activeStyle={{ opacity: 0.6 }}
+      focusVisibleStyle={{ borderWidth: 2, borderColor: t().accent }}
+    >
+      <Image src={CALL_ICONS[p.icon]} style={{
+        width: call ? 32 : 28, height: call ? 32 : 28,
+        tintColor: call ? "#ffffff" : t().ink,
+      }} />
+    </View>
   );
 }

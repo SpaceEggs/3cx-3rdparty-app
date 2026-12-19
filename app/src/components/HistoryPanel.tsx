@@ -1,4 +1,4 @@
-import { View, Scroll } from "nsh";
+import { View, Scroll, Text, Image } from "nsh";
 import {
   history,
   query,
@@ -15,22 +15,50 @@ import {
   theme as t,
 } from "../state/store";
 import { historyRow, resultName, direction, duration } from "../state/models";
-import { Avatar, Button, Field, Label, row } from "./Common";
+import { Avatar, Button, CALL_ICONS, Field, Label, row } from "./Common";
 export function HistoryPanel() {
   return (
-    <View style={{ ...t().panel, flex: 1, padding: 16, gap: 12 }}>
+    <View style={{ ...t().panel, flex: 1, padding: 20, gap: 14 }}>
       <View style={{ ...row, justifyContent: "space-between" }}>
-        <Label title>通话记录</Label>
-        <Button label="刷新" disabled={loading()} action={() => loadHistory()} />
+        <Label title>最近通话</Label>
+        <View
+          role="button"
+          accessibilityLabel="刷新"
+          accessibilityState={{ disabled: loading() }}
+          disabled={loading()}
+          focusable={!loading()}
+          onPress={() => loadHistory()}
+          style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+          activeStyle={{ opacity: 0.6 }}
+        >
+          <Image src={CALL_ICONS.refresh} style={{ width: 20, height: 20, tintColor: t().accent }} />
+        </View>
       </View>
-      <View style={row}>
-        <Button grow label="全部" selected={!missed()} action={() => filter(query(), false)} />
-        <Button
-          grow
-          label={"未接 " + (state()?.missed_count || "")}
-          selected={missed()}
-          action={() => filter(query(), true)}
-        />
+      <View style={{ ...row, gap: 0, borderRadius: 10, padding: 3, backgroundColor: t().tint }}>
+        <Each of={[false, true]}>
+          {(onlyMissed) => {
+            const active = () => missed() === onlyMissed();
+            const title = () => onlyMissed() ? "未接 " + (state()?.missed_count || "") : "全部";
+            return (
+              <View
+                role="button"
+                focusable
+                accessibilityLabel={title()}
+                accessibilityState={{ selected: active() }}
+                onPress={() => filter(query(), onlyMissed())}
+                style={{
+                  flex: 1, height: 34, borderRadius: 8,
+                  alignItems: "center", justifyContent: "center",
+                  backgroundColor: active() ? t().surface : "transparent",
+                }}
+              >
+                <Text style={{ color: active() ? t().accent : t().secondary, fontSize: 14, fontWeight: "600" }}>
+                  {title()}
+                </Text>
+              </View>
+            );
+          }}
+        </Each>
       </View>
       <Field label="搜索姓名或号码" value={query()} change={(text) => filter(text, missed())} />
       <If when={state()?.account?.capabilities.history !== "Verified"}>
@@ -40,7 +68,7 @@ export function HistoryPanel() {
       </If>
       <Scroll
         style={{ flex: 1 }}
-        contentStyle={{ gap: 4 }}
+        contentStyle={{ gap: 0 }}
         onScroll={(e) => {
           if (cursor() && !loading() && e.offset.y + e.size.height >= e.contentSize.height - 100)
             void loadHistory(true);
@@ -58,14 +86,15 @@ export function HistoryPanel() {
               <View
                 role="button"
                 focusable
-                accessibilityLabel={[h().title, h().subtitle, h().time].join(" ")}
+                accessibilityLabel={[h().title, item().result === "Missed" ? "未接" : h().subtitle, h().time].join(" ")}
                 accessibilityState={{ selected: active() }}
                 onPress={() => detail.set(item())}
                 style={{
                   ...row,
-                  borderRadius: t().radius,
+                  borderBottomWidth: 1,
+                  borderColor: t().border,
                   minHeight: 68,
-                  paddingRight: 12,
+                  paddingRight: 6,
                   backgroundColor: active() ? t().selected : "transparent",
                 }}
               >
@@ -83,12 +112,12 @@ export function HistoryPanel() {
                     displayName().slice(0, 1) ||
                     (item().direction === "Incoming" ? "↙" : "↗")
                   }
-                  size={38}
+                  size={42}
                   tint
                 />
                 <View style={{ flex: 1, gap: 4 }}>
                   <Label danger={item().result === "Missed"}>{h().title}</Label>
-                  <Label small>{h().subtitle}</Label>
+                  <Label small danger={item().result === "Missed"}>{(item().direction === "Incoming" ? "↙  " : "↗  ") + (item().result === "Missed" ? "未接" : h().subtitle)}</Label>
                 </View>
                 <Label small>{h().time}</Label>
               </View>

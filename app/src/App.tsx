@@ -1,6 +1,7 @@
 import {
   mount,
   View,
+  Image,
   Text,
   Notifications,
   cleanup,
@@ -31,7 +32,7 @@ import {
   incoming,
 } from "./state/store";
 import type { PresenceProfile } from "./bridge/contracts";
-import { row, Avatar, Button, Label, Sheet, dismiss } from "./components/Common";
+import { CALL_ICONS, row, Avatar, Button, Label, Sheet, dismiss } from "./components/Common";
 import { incomingBanner, presence, profileLabel, profiles } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
 import { HistoryPanel } from "./components/HistoryPanel";
@@ -45,18 +46,21 @@ let main: WindowRef | undefined;
 let explainedClose = false;
 function Tabs() {
   return (
-    <View
-      style={{
-        ...t().capsule,
-        ...row,
-        alignSelf: "center",
-        padding: 6,
-        gap: 4,
-        marginBottom: phone ? 6 : 0,
-      }}
-    >
+    <View style={{ ...row, backgroundColor: t().tint, paddingVertical: 6 }}>
       <Each of={["拨号", "通话记录", "设置"] as const}>
-        {(name) => <Button label={name()} selected={tab() === name()} action={() => tab.set(name())} />}
+        {(name) => {
+          const color = () => tab() === name() ? t().accent : t().secondary;
+          return (
+            <View role="button" focusable accessibilityLabel={name()}
+              accessibilityState={{ selected: tab() === name() }}
+              onPress={() => tab.set(name())}
+              style={{ flex: 1, alignItems: "center", gap: 4, paddingVertical: 4 }}>
+              <Image src={name() === "拨号" ? CALL_ICONS.grid : name() === "设置" ? CALL_ICONS.settings : CALL_ICONS.recent}
+                style={{ width: 23, height: 23, tintColor: color() }} />
+              <Text style={{ color: color(), fontSize: 12 }}>{name()}</Text>
+            </View>
+          );
+        }}
       </Each>
     </View>
   );
@@ -64,16 +68,13 @@ function Tabs() {
 const expanded = () => !!current() && !collapsed();
 function Workspace() {
   return (
-    <View style={{ flex: 1, gap: 12 }}>
-      <If when={!wide() && !phone}>
-        <Tabs />
-      </If>
+    <View style={{ flex: 1 }}>
       <If
         when={tab() === "设置" && !expanded()}
         else={
-          <View style={{ flex: 1, flexDirection: "row", gap: 16 }}>
+          <View style={{ flex: 1, flexDirection: "row" }}>
             <If when={wide() || tab() === "通话记录"}>
-              <View style={wide() ? { width: "40%" } : { flex: 1 }}>
+              <View style={wide() ? { width: "40%", borderRightWidth: 1, borderColor: t().border } : { flex: 1 }}>
                 <HistoryPanel />
               </View>
             </If>
@@ -89,7 +90,7 @@ function Workspace() {
       >
         <SettingsPanel />
       </If>
-      <If when={phone}>
+      <If when={!wide()}>
         <Tabs />
       </If>
     </View>
@@ -109,10 +110,8 @@ function App() {
       style={{
         ...t().canvas,
         flex: 1,
-        gap: os === "macos" ? 6 : 12,
-        paddingHorizontal: phone ? 12 : 18,
-        paddingTop: os === "macos" ? 0 : safeArea().top + 12,
-        paddingBottom: safeArea().bottom + 12,
+        paddingTop: os === "macos" ? 0 : safeArea().top,
+        paddingBottom: safeArea().bottom,
       }}
     >
       <If when={os === "macos"}>
@@ -121,12 +120,12 @@ function App() {
           style={{
             height: titleBar().height || 36,
             flexShrink: 0,
-            marginHorizontal: -18,
+
           }}
         />
       </If>
       <If when={notice()}>
-        <View style={row}>
+        <View style={{ ...row, paddingHorizontal: 16 }}>
           <View style={{ flex: 1 }} accessibilityLiveRegion="polite">
             <Label small>{notice()}</Label>
           </View>
@@ -136,18 +135,33 @@ function App() {
       <If
         when={expanded() && !wide()}
         else={
-          <View style={{ flex: 1, gap: 12 }}>
-            <View style={row}>
+          <View style={{ flex: 1 }}>
+            <View style={{ ...row, paddingHorizontal: wide() ? 24 : 14, paddingBottom: 12, paddingTop: 6, borderBottomWidth: 1, borderColor: t().border }}>
+              <If when={wide()}>
+                <View style={{ ...row, flex: 1 }}>
+                  <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: t().accent, alignItems: "center", justifyContent: "center" }}>
+                    <Image src={CALL_ICONS.handset} style={{ width: 21, height: 21, tintColor: "#ffffff" }} />
+                  </View>
+                  <Text style={{ fontSize: 22, fontWeight: "600", color: t().ink }}>Softphone</Text>
+                </View>
+              </If>
               <Avatar
                 uri={state()?.avatar}
                 fallback={state()?.account?.preview.account_name?.slice(0, 1) || "☎"}
-                size={42}
+                size={36}
               />
-              <View style={{ flex: 1, gap: 3 }}>
+              <View style={wide() ? { maxWidth: 180, gap: 2 } : { flex: 1, gap: 2 }}>
                 <Label>{state()?.account?.preview.account_name || "分机"}</Label>
                 <Label small>{state()?.account?.preview.extension || "未登录"}</Label>
               </View>
               <PresenceControl />
+              <If when={wide()}>
+                <View role="button" focusable accessibilityLabel={t().dark ? "浅色模式" : "深色模式"}
+                  onPress={() => appearance.set(t().dark ? "浅色" : "深色")}
+                  style={{ width: 42, height: 42, alignItems: "center", justifyContent: "center" }}>
+                  <Text style={{ fontSize: 24, color: t().ink }}>{t().dark ? "☀︎" : "☾"}</Text>
+                </View>
+              </If>
               <If when={wide() && state()?.account}>
                 <Button
                   label={tab() === "设置" && !expanded() ? "返回" : "设置"}
@@ -378,7 +392,7 @@ mount(() => {
       title="3CX 分机"
       defaultSize={{ width: 1024, height: 780 }}
       titleBar={os === "macos" ? { style: "hidden", height: 36 } : { style: "default" }}
-      backdrop={os === "windows" || os === "macos" ? "window" : "none"}
+      backdrop="none"
       ref={(ref) => {
         main = ref;
       }}

@@ -35,7 +35,7 @@ import type { PresenceProfile } from "./bridge/contracts";
 import { CALL_ICONS, row, Avatar, Button, Label, Sheet, dismiss } from "./components/Common";
 import { incomingBanner, presence, profileLabel, profiles } from "./state/models";
 import { PresenceControl } from "./components/PresenceControl";
-import { HistoryPanel } from "./components/HistoryPanel";
+import { HistoryPanel, HistoryDetails } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
 import { CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
 import { SettingsPanel, Removal } from "./components/SettingsPanel";
@@ -44,20 +44,48 @@ import { DiagnosticsModal } from "./components/DiagnosticsModal";
 
 let main: WindowRef | undefined;
 let explainedClose = false;
+const expanded = () => !!current() && !collapsed();
+const navigation = [
+  { page: "拨号", label: "拨号盘", icon: CALL_ICONS.grid },
+  { page: "通话记录", label: "最近", icon: CALL_ICONS.recent },
+  { page: "设置", label: "设置", icon: CALL_ICONS.settings },
+] as const;
+
 function Tabs() {
   return (
-    <View style={{ ...row, backgroundColor: t().tint, paddingVertical: 6 }}>
-      <Each of={["拨号", "通话记录", "设置"] as const}>
-        {(name) => {
-          const color = () => tab() === name() ? t().accent : t().secondary;
+    <View
+      style={wide() ? {
+        width: 84, paddingVertical: 18, alignItems: "center", gap: 10,
+        backgroundColor: t().dark ? "#151517" : "#f7f8fa",
+        borderRightWidth: 1, borderColor: t().border,
+      } : { ...row, backgroundColor: t().tint, paddingVertical: 6 }}
+    >
+      <Each of={navigation}>
+        {(item) => {
+          const selected = () => (expanded() ? "拨号" : tab()) === item().page;
+          const color = () => selected() ? t().accent : t().secondary;
           return (
-            <View role="button" focusable accessibilityLabel={name()}
-              accessibilityState={{ selected: tab() === name() }}
-              onPress={() => tab.set(name())}
-              style={{ flex: 1, alignItems: "center", gap: 4, paddingVertical: 4 }}>
-              <Image src={name() === "拨号" ? CALL_ICONS.grid : name() === "设置" ? CALL_ICONS.settings : CALL_ICONS.recent}
-                style={{ width: 23, height: 23, tintColor: color() }} />
-              <Text style={{ color: color(), fontSize: 12 }}>{name()}</Text>
+            <View style={wide() ? (item().page === "设置" ? { flex: 1, justifyContent: "flex-end" } : {}) : { flex: 1 }}>
+              <View
+                role="button"
+                focusable
+                accessibilityLabel={item().label}
+                accessibilityState={{ selected: selected() }}
+                onPress={() => {
+                  if (expanded() && item().page !== "拨号") collapsed.set(true);
+                  tab.set(item().page);
+                }}
+                activeStyle={{ opacity: 0.6 }}
+                focusVisibleStyle={{ borderWidth: 2, borderColor: t().accent }}
+                style={{
+                  ...(wide() ? { width: 66, height: 70 } : { height: 52 }),
+                  alignItems: "center", justifyContent: "center", gap: 5, borderRadius: 13,
+                  backgroundColor: wide() && selected() ? t().selected : "transparent",
+                }}
+              >
+                <Image src={item().icon} style={{ width: 24, height: 24, tintColor: color() }} />
+                <Text style={{ color: color(), fontSize: 13 }}>{item().label}</Text>
+              </View>
             </View>
           );
         }}
@@ -65,22 +93,27 @@ function Tabs() {
     </View>
   );
 }
-const expanded = () => !!current() && !collapsed();
+
 function Workspace() {
   return (
-    <View style={{ flex: 1 }}>
+    <View style={{ flex: 1, flexDirection: wide() ? "row" : "column-reverse" }}>
+      <Tabs />
       <If
         when={tab() === "设置" && !expanded()}
         else={
           <View style={{ flex: 1, flexDirection: "row" }}>
             <If when={wide() || tab() === "通话记录"}>
               <View style={wide() ? { width: "40%", borderRightWidth: 1, borderColor: t().border } : { flex: 1 }}>
-                <HistoryPanel />
+                <HistoryPanel separate={wide() && tab() === "通话记录" && !expanded()} />
               </View>
             </If>
             <If when={wide() || tab() !== "通话记录"}>
               <View style={{ ...t().panel, flex: 1 }}>
-                <If when={expanded()} else={<DialpadPanel />}>
+                <If when={expanded()} else={
+                  <If when={tab() === "通话记录"} else={<DialpadPanel />}>
+                    <HistoryDetails separate />
+                  </If>
+                }>
                   <CallPanel />
                 </If>
               </View>
@@ -89,9 +122,6 @@ function Workspace() {
         }
       >
         <SettingsPanel />
-      </If>
-      <If when={!wide()}>
-        <Tabs />
       </If>
     </View>
   );
@@ -161,17 +191,6 @@ function App() {
                   style={{ width: 42, height: 42, alignItems: "center", justifyContent: "center" }}>
                   <Text style={{ fontSize: 24, color: t().ink }}>{t().dark ? "☀︎" : "☾"}</Text>
                 </View>
-              </If>
-              <If when={wide() && state()?.account}>
-                <Button
-                  label={tab() === "设置" && !expanded() ? "返回" : "设置"}
-                  action={() => {
-                    if (expanded()) {
-                      collapsed.set(true);
-                      tab.set("设置");
-                    } else tab.set(tab() === "设置" ? "拨号" : "设置");
-                  }}
-                />
               </If>
             </View>
             <If when={current() && collapsed()}>

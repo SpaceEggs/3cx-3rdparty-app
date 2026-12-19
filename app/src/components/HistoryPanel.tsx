@@ -16,7 +16,7 @@ import {
 } from "../state/store";
 import { historyRow, resultName, direction, duration } from "../state/models";
 import { Avatar, Button, CALL_ICONS, Field, Label, row } from "./Common";
-export function HistoryPanel() {
+export function HistoryPanel(p: { separate: boolean }) {
   return (
     <View style={{ ...t().panel, flex: 1, padding: 20, gap: 14 }}>
       <View style={{ ...row, justifyContent: "space-between" }}>
@@ -77,7 +77,7 @@ export function HistoryPanel() {
         <Each of={history()}>
           {(item) => {
             const h = () => historyRow(item(), undefined, state()?.peer_names),
-              active = () => detail() === item(),
+              active = () => (detail() ?? (p.separate ? history()[0] : null)) === item(),
               displayName = () =>
                 item().peer_name?.trim() ||
                 (!item().anonymous ? state()?.peer_names?.[item().peer_number]?.trim() : "") ||
@@ -132,10 +132,35 @@ export function HistoryPanel() {
           <Button label="加载更多" disabled={loading()} action={() => loadHistory(true)} />
         </If>
       </Scroll>
-      <If when={detail()}>
+      <If when={!p.separate}>
+        <HistoryDetails />
+      </If>
+    </View>
+  );
+}
+
+export function HistoryDetails(p: { separate?: boolean }) {
+  const item = () => detail() ?? (p.separate ? history()[0] : null);
+  return (
+    <View style={p.separate ? { flex: 1, alignItems: "center", justifyContent: "center" } : {}}>
+      <If when={item()} else={
+        <If when={p.separate}>
+          <Label small>{loading() ? "正在加载" : "暂无通话记录"}</Label>
+        </If>
+      }>
         {(h) => (
-          <View style={{ gap: 8 }}>
-            <Label>{h().anonymous ? "匿名来电" : h().peer_number}</Label>
+          <View style={p.separate ? { alignItems: "center", gap: 14, padding: 18 } : { gap: 8 }}>
+            <If when={p.separate}>
+              <Avatar
+                uri={h().anonymous ? null : state()?.peer_avatars?.[h().peer_number]}
+                fallback={historyRow(h(), undefined, state()?.peer_names).title.slice(0, 1)}
+                size={80}
+              />
+              <Label title>{historyRow(h(), undefined, state()?.peer_names).title}</Label>
+            </If>
+            <If when={!p.separate || (!h().anonymous && historyRow(h(), undefined, state()?.peer_names).title !== h().peer_number)}>
+              <Label>{h().anonymous ? "匿名来电" : h().peer_number}</Label>
+            </If>
             <Label small>
               {direction(h()) + " · " + resultName[h().result] + " · " + duration(h().duration_sec)}
             </Label>

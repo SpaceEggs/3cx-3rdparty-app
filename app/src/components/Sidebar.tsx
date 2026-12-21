@@ -1,4 +1,4 @@
-import { View, Text, Image, Scroll, signal, windowSize, cleanup, keymap } from "nsh";
+import { View, Text, Image, signal, windowSize } from "nsh";
 import {
   theme as t,
   state,
@@ -14,7 +14,7 @@ import {
   phone,
   type Tab,
 } from "../state/store";
-import { Avatar, Button, Label, NAV_ICONS, row } from "./Common";
+import { Avatar, Button, Label, NAV_ICONS, Sheet, row } from "./Common";
 import type { AccountSummary } from "../bridge/contracts";
 
 const sidebarWidth = () => (phone ? 68 : 88);
@@ -27,7 +27,7 @@ function NavButton(p: {
   badge?: number;
   pending?: boolean;
 }) {
-  const selected = () => !accountMenu() && tab() === p.name;
+  const selected = () => tab() === p.name;
   const fg = () => (selected() ? t().accent : t().secondary);
   return (
     <View
@@ -153,31 +153,21 @@ function AccountRow(p: { item: () => AccountSummary }) {
   );
 }
 
-export function AccountDrawer() {
-  const close = () => accountMenu.set(false);
-  if (!phone) cleanup(keymap.bind("escape", close, { when: "notEditing" }));
+export function AccountDialog() {
   return (
-    <View style={{ flex: 1, padding: 20, gap: 16, maxWidth: 570 }}>
-      <View style={row}>
-        <View style={{ flex: 1, gap: 4 }}>
-          <Label title>切换账号</Label>
-          <Label small>{accounts().length + " 个账号"}</Label>
-        </View>
-        <Button label="返回" action={close} />
-      </View>
-      <Scroll style={{ flexShrink: 1 }} contentStyle={{ gap: 6 }}>
+    <Sheet title="切换账号" close={() => accountMenu.set(false)}>
+      <Label small>{accounts().length + " 个账号"}</Label>
+      <View style={{ gap: 6 }}>
         <Each of={accounts()}>
           {(item) => <AccountRow item={item} />}
         </Each>
-        <If when={!accounts().length}>
-          <Label small>暂无账号</Label>
-        </If>
-      </Scroll>
+      </View>
       <If when={!!current()}>
         <Label small>通话中无法切换账号</Label>
       </If>
       <View style={{ height: 1, backgroundColor: t().border, marginVertical: 2 }} />
       <Button
+        disabled={!!current()}
         label="＋ 添加账号"
         action={() => {
           accountMenu.set(false);
@@ -185,7 +175,7 @@ export function AccountDrawer() {
           modal.set("导入");
         }}
       />
-    </View>
+    </Sheet>
   );
 }
 

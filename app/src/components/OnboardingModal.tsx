@@ -1,4 +1,4 @@
-import { signal, View } from "nsh";
+import { cleanup, signal, View } from "nsh";
 import {
   attempt,
   host,
@@ -17,6 +17,7 @@ import { Button, Label, Sheet, dismiss } from "./Common";
 
 function hostErrorText(error: unknown) {
   const code = error instanceof Error ? error.message : "";
+  if (code === "login.unavailable") return "登录窗口无法启动或已中断，请重新打开。";
   if (code === "link.invalid_url")
     return "配置链接格式无效，请粘贴 https:// 开头、路径包含 /provisioning/ 或 /p/ 的 3CX 配置链接。";
   if (code === "link.network") return "无法连接配置服务器，请检查网络连接后重试。";
@@ -36,7 +37,7 @@ export function Welcome() {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 18, padding: 24 }}>
       <Label title>添加分机</Label>
-      <Label small>导入二维码图片或选择配置文件，确认分机信息后注册。</Label>
+      <Label small>登录 3CX 或导入分机配置，确认信息后注册。</Label>
       <Button
         tone="primary"
         label={state()?.preview ? "查看分机预览" : "添加分机"}
@@ -55,6 +56,44 @@ export function Welcome() {
 export function OnboardingModal() {
   const confirmed = signal<string | null>(null),
     busy = signal(false);
+  const login = host().login;
+  const signingIn = signal(false);
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function stopLogin() {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signingIn()) void login?.("cancel").catch(() => {});
+    signingIn.set(false);
+  }
+  cleanup(() => {
+    disposed = true;
+    stopLogin();
+  });
+  async function authenticate(action: "start" | "poll") {
+    if (!login || disposed) return;
+    if (action === "start") {
+      if (busy() || current()) return;
+      busy.set(true);
+      signingIn.set(true);
+      confirmed.set(null);
+      notice.set("");
+    }
+    try {
+      const result = await login(action);
+      if (disposed || !signingIn()) return;
+      if (action === "start" || (result && typeof result !== "string")) {
+        timer = setTimeout(() => void authenticate("poll"), 400);
+        return;
+      }
+      signingIn.set(false);
+      if (typeof result === "string") await send({type: "previewImport", source_handle: result});
+    } catch (error) {
+      if (disposed || !signingIn()) return;
+      stopLogin();
+      notice.set(hostErrorText(error));
+    }
+    busy.set(false);
+  }
   async function pick(method: Parameters<Host["pickSource"]>[0]) {
     if (busy()) return;
     busy.set(true);
@@ -73,6 +112,7 @@ export function OnboardingModal() {
     busy.set(false);
   }
   async function cancel() {
+    stopLogin();
     const preview = state()?.preview;
     if (preview) await send({ type: "cancelPreview", preview_id: preview.preview_id });
     addAccount.set(false);
@@ -117,8 +157,17 @@ export function OnboardingModal() {
         when={state()?.preview}
         else={
           <View style={{ gap: 12 }}>
-            <Label small>配置仅由本机处理，不会经由浏览器或剪贴板外传。</Label>
-            <Button label="选择配置文件" tone="primary" disabled={busy()} action={() => pick("file")} />
+            <If when={!!login}>
+              <Button
+                label={signingIn() ? "正在等待 3CX 登录…" : "用户名和密码登录"}
+                tone="primary"
+                disabled={busy() || !!current()}
+                action={() => authenticate("start")}
+              />
+              <Label small>在 3CX 登录窗口输入邮箱或分机号和密码。启用两步验证时，请按提示输入验证码。登录后从应用页导入分机二维码。</Label>
+              <Label small>其他导入方式</Label>
+            </If>
+            <Button label="选择配置文件" tone={login ? undefined : "primary"} disabled={busy()} action={() => pick("file")} />
             <If
               when={phone}
               else={
@@ -150,7 +199,7 @@ export function OnboardingModal() {
               />
             </If>
             <Button
-              label={state()?.account ? "确认替换当前分机" : "确认并注册"}
+              label={addAccount() ? "确认添加并切换" : state()?.account ? "确认替换当前分机" : "确认并注册"}
               tone="primary"
               disabled={
                 busy() ||

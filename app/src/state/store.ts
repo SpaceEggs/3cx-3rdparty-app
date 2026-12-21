@@ -18,6 +18,7 @@ export interface MediaStatus {
   duration?: number;
 }
 export interface Host extends Transport {
+  login?(action: "start" | "poll" | "cancel"): Promise<{pending: true} | string | null>;
   media?(request: {
     session: number;
     action: "start" | "status" | "pause" | "resume" | "stop";

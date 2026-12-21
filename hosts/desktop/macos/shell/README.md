@@ -20,3 +20,25 @@ The check validates the resource layout without opening a window, using the Keyc
 The private directory is `~/Library/Application Support/com.thirdparty.softphone/`. Put deployment material under its `tunnel-identity/` subdirectory, outside the application bundle. It expects `ca.pem` (server trust anchors), `chain.pem` (client certificate and issuer chain), `key.pem` (client private key), and `pin.sha256` (64 hex characters for the SHA-256 of server leaf DER). Restrict the directory to the current user. Missing deployment identity leaves the app offline. A partial identity fails startup. New accounts require successful registration before commit. Accounts saved before transport settings were persisted need reimporting for live service.
 
 Closing the window keeps the call and registration alive. Use the menu bar to show the window or quit. The live worker accepts one dialog at a time and rejects a concurrent incoming invitation as busy. Only blind transfer is supported by this worker.
+
+## Sign in with a 3CX account
+
+The GUI bundle includes the signed SoftphoneLogin helper. From the account
+switcher, choose Add account and then username/password login. Enter the
+HTTPS origin of the PBX, including the port if needed. Complete password
+and any two-factor challenge on the PBX's own page in a nonpersistent
+WebKit session. Cross-origin sign-in providers are outside this flow.
+
+Open Apps, display the mobile device provisioning QR, and choose Import.
+Only the WebKit view of the Apps page is scanned, in memory. The helper
+accepts a single same-origin provisioning URL and passes it to the Rust
+service over a private pipe. The existing preview and explicit confirmation
+still apply. PBXs that disable QR provisioning need another import method.
+The helper is not required for existing registered accounts.
+
+Test origin checks, OTP rejection, and a synthetic device QR locally with
+
+```sh
+xcrun swiftc -swift-version 6 -warnings-as-errors -D LOGIN_TEST hosts/desktop/macos/shell/Login.swift -o /tmp/softphone-login-check
+/tmp/softphone-login-check
+```

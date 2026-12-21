@@ -196,6 +196,7 @@ fn call(
     }
 }
 fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
+    let mut login = super::login::Login::default();
     let mut playback = super::playback::Playback::default();
     let mut input = io::stdin().lock();
     let events = rt.subscribe_events().map_err(|_| ())?;
@@ -231,7 +232,9 @@ fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
         let request: Value = serde_json::from_slice(&line).map_err(|_| ())?;
         let id = request["id"].as_u64().ok_or(())?;
         let method = request["method"].as_str().ok_or(())?;
-        let result = if method == "media" {
+        let result = if method == "login" {
+            login.handle(&rt, request["args"].as_str().unwrap_or_default())
+        } else if method == "media" {
             playback.handle(&rt, &request["args"]).map_err(|_| host_error())
         } else {
             call(&rt, method, &request["args"])

@@ -53,7 +53,7 @@ import { CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
 import { SettingsPanel, Removal } from "./components/SettingsPanel";
 import { Welcome, OnboardingModal } from "./components/OnboardingModal";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
-import { AccountDrawer, Sidebar } from "./components/Sidebar";
+import { AccountDialog, Sidebar } from "./components/Sidebar";
 import { TeamPanel } from "./components/TeamPanel";
 import { VoicemailPanel } from "./components/VoicemailPanel";
 import { RecordingsPanel } from "./components/RecordingsPanel";
@@ -189,21 +189,17 @@ function App() {
       <View style={{ flex: 1, flexDirection: "row" }}>
         <Sidebar />
         <View style={{ flex: 1 }}>
-          <If when={accountMenu()} else={
-            <If when={state()?.account || current()} else={<Welcome />}>
-              <If when={!(phone && expanded() && activeTab() === "按键")}>
-                <TopBar />
-              </If>
-              <Workspace />
+          <If when={state()?.account || current()} else={<Welcome />}>
+            <If when={!(phone && expanded() && activeTab() === "按键")}>
+              <TopBar />
             </If>
-          }>
-            <If when={current()}>
-              <CallBar />
-            </If>
-            <AccountDrawer />
+            <Workspace />
           </If>
         </View>
       </View>
+      <If when={accountMenu()}>
+        <AccountDialog />
+      </If>
       <If when={modal() === "驻留"}>
         <Sheet title="关闭后仍可接听">
           <Label>
@@ -407,6 +403,7 @@ mount(() => {
       id="main"
       title="3CX 分机"
       defaultSize={{ width: 1024, height: 780 }}
+      minSize={{ width: 840, height: 680 }}
       titleBar={os === "macos" ? { style: "hidden", height: 36 } : { style: "default" }}
       backdrop="none"
       ref={(ref) => {

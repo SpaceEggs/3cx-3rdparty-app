@@ -1,5 +1,5 @@
 import { View, Text, Image, Scroll, windowSize, cleanup, effect, signal, keymap, Keyboard } from "nsh";
-import { theme as t, number, ready, dial, dialing, modal, phone, state } from "../state/store";
+import { theme as t, number, ready, dial, dialing, modal, phone, state, accountMenu } from "../state/store";
 import { dialModel } from "../state/models";
 import { Field, CALL_ICONS, Label, row } from "./Common";
 import type { Digit } from "../bridge/contracts";
@@ -58,20 +58,21 @@ export function DialpadPanel() {
   const clear = () => edit("");
   const model = () => dialModel(number());
   const canDial = () => !dialing() && ready() && !!model().target;
+  const blocked = () => !!modal() || accountMenu();
   const submit = () => {
-    if (!modal() && canDial()) void dial(number());
+    if (!blocked() && canDial()) void dial(number());
   };
   const editingNumber = signal(false);
   if (!phone) {
     // Bind only while the dial pad is mounted. Native text fields edit themselves.
     const keys: Record<string, () => void> = {};
     for (const digit of "0123456789") {
-      keys[digit] = () => { if (!modal()) append(digit); };
+      keys[digit] = () => { if (!blocked()) append(digit); };
     }
-    keys.backspace = () => { if (!modal()) backspace(); };
+    keys.backspace = () => { if (!blocked()) backspace(); };
     cleanup(keymap.bind(keys, { when: "notEditing", repeat: true }));
     effect(() => {
-      if (modal() || !number()) return;
+      if (blocked() || !number()) return;
       // The focused number input already submits on Return. Other fields keep their keys.
       cleanup(keymap.bind("enter", submit, { when: "notEditing", overFocused: "pointer" }));
       cleanup(keymap.bind("escape", clear, { when: editingNumber() ? "always" : "notEditing" }));

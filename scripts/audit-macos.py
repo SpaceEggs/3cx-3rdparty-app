@@ -16,6 +16,7 @@ allowed = {"Info.plist", "MacOS/" + binary, "Resources/app.bundle.js", "Resource
 allowed.add("Resources/Softphone.icns")
 if mode == "gui":
     allowed.add("MacOS/SoftphoneAppKit")
+    allowed.add("MacOS/SoftphoneLogin")
     allowed.add("MacOS/SoftphoneMedia")
     allowed.add("Resources/SoftphoneLight.icns")
     allowed.update("Resources/nsh/" + item for item in ("bundle.nshc", "app.json", "capabilities.json"))

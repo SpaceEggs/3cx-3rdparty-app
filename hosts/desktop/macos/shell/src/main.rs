@@ -9,6 +9,8 @@ mod qr_image;
 mod runner;
 #[cfg(not(embedded))]
 mod playback;
+#[cfg(not(embedded))]
+mod login;
 use audio_engine::{AudioIo, CpalAudioIo};
 use host_desktop::{Desktop, NativeAdapter, Permission};
 use secure_store::MacOsKeychainVault;
@@ -110,6 +112,7 @@ fn run() -> Result<()> {
         }
         #[cfg(not(embedded))]
         if !contents.join("MacOS/SoftphoneAppKit").is_file()
+            || !contents.join("MacOS/SoftphoneLogin").is_file()
             || !contents.join("Resources/nsh/bundle.nshc").is_file()
         {
             return Err(());

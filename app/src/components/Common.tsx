@@ -276,6 +276,7 @@ export function Sheet(p: { title: string; children: JSX.Element; close?: () => v
         ...t().panel,
         backgroundColor: t().surface,
         margin: "auto",
+        borderRadius: 18,
         width: Math.min(420, windowSize().width - 32),
         maxHeight: windowSize().height * 0.85,
         padding: 20,

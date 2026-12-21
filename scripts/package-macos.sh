@@ -32,7 +32,7 @@ xcrun swiftc scripts/macos-icon.swift -o "$STAGE/macos-icon"
 make_icon() {
     local ICONSET="$STAGE/$1.iconset"
     mkdir -p "$ICONSET"
-    "$STAGE/macos-icon" "app/assets/branding/$2.png" "$STAGE/$1.png"
+    "$STAGE/macos-icon" "$2" "$STAGE/$1.png"
     for size in 16 32 128 256 512; do
         for scale in 1 2; do
             pixels=$((size * scale))
@@ -44,8 +44,8 @@ make_icon() {
     done
     iconutil -c icns "$ICONSET" -o "$RES/$1.icns"
 }
-make_icon Softphone softphone-flat
-if [[ $MODE == gui ]]; then make_icon SoftphoneLight softphone-light-gray; fi
+make_icon Softphone --dark-logo
+if [[ $MODE == gui ]]; then make_icon SoftphoneLight --light-logo; fi
 if [[ $MODE == host ]]; then
     EXE=softphone-desktop-host
     export CARGO_TARGET_DIR="$ROOT/target"
@@ -66,6 +66,7 @@ else
     install -m755 "$RELEASE/Softphone" "$MAC/Softphone"
     cp "$RELEASE/gui/Contents/Resources/app.bundle.js" "$RES/"
     if [[ $MODE == gui ]]; then
+        xcrun swiftc -swift-version 6 -O -module-name SoftphoneLogin "$SHELL_DIR/Login.swift" -o "$MAC/SoftphoneLogin"
         xcrun swiftc -O -module-name SoftphoneMedia "$SHELL_DIR/MediaPlayer.swift" -o "$MAC/SoftphoneMedia"
         install -m755 "$RELEASE/gui/Contents/MacOS/SoftphoneAppKit" "$MAC/SoftphoneAppKit"
         mkdir -p "$RES/nsh"
@@ -90,6 +91,7 @@ if [[ -z "$IDENTITY" ]]; then
     IDENTITY="${IDENTITY:--}"
 fi
 if [[ $MODE == gui ]]; then
+    codesign --force --sign "$IDENTITY" "$MAC/SoftphoneLogin"
     codesign --force --sign "$IDENTITY" "$MAC/SoftphoneMedia"
     codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$MAC/SoftphoneAppKit"
 fi

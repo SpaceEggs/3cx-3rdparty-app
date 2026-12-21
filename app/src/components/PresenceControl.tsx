@@ -5,7 +5,7 @@ import { profiles, presence, profileLabel } from "../state/models";
 import type { PresenceProfile } from "../bridge/contracts";
 import { row, dismiss } from "./Common";
 function Dot(p: { color: string }) {
-  return <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: p.color }} />;
+  return <View style={{ width: 14, height: 14, borderRadius: 4, backgroundColor: p.color }} />;
 }
 export function PresenceControl() {
   const info = () => presence(state()?.status, state()?.profile_labels);
@@ -23,7 +23,7 @@ export function PresenceControl() {
           role="button"
           focusable
           accessibilityLabel={"切换状态 " + info().title + " " + info().subtitle}
-          style={{ ...t().capsule, ...row, paddingHorizontal: 16, minHeight: 48, minWidth: 120 }}
+          style={{ ...row, paddingHorizontal: 8, minHeight: 44 }}
           activeStyle={{ opacity: 0.72 }}
         >
           <Dot color={info().color} />
@@ -33,6 +33,7 @@ export function PresenceControl() {
               <Text style={{ color: t().secondary, fontSize: 12 }}>{info().subtitle}</Text>
             </If>
           </View>
+          <Text style={{ color: t().secondary, fontSize: 13 }}>⌄</Text>
         </View>
       }
     >

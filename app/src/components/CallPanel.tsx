@@ -21,6 +21,8 @@ import {
   wide,
   selectedCall,
   transferTarget,
+  tab,
+  accountMenu,
 } from "../state/store";
 import type { AudioRoute } from "../bridge/contracts";
 import { incomingBanner, peer, sanitizeDial } from "../state/models";
@@ -59,8 +61,7 @@ function CallActionTile(p: {
         alignItems: "center",
         gap: 7,
         opacity: p.disabled ? 0.42 : 1,
-        glassEffect: p.selected ? "none" : t().capsule.glassEffect,
-        backgroundColor: p.selected ? t().selected : t().apple ? "transparent" : t().tint,
+        backgroundColor: p.selected ? t().selected : t().tint,
       }}
       activeStyle={{ opacity: 0.68 }}
       focusVisibleStyle={{ borderWidth: 2, borderColor: t().accent }}
@@ -187,7 +188,6 @@ export function IncomingBanner(p: { onReveal: () => void }) {
             style={{
               flex: 1,
               ...t().panel,
-              ...(t().apple ? { glassTintColor: t().dark ? "#161d2e88" : "#ffffff88" } : {}),
               borderRadius: 22,
               paddingHorizontal: 14,
               paddingVertical: 12,
@@ -306,7 +306,11 @@ export function CallBar() {
           role="button"
           focusable
           accessibilityLabel="返回通话"
-          onPress={() => collapsed.set(false)}
+          onPress={() => {
+            collapsed.set(false);
+            accountMenu.set(false);
+            tab.set("按键");
+          }}
           style={{ ...row, backgroundColor: "#087749", padding: 14, borderRadius: t().radius }}
         >
           <Text style={{ flex: 1, color: "white" }}>{peer(c()) + " · " + callStatus(c())}</Text>

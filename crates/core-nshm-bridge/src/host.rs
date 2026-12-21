@@ -242,6 +242,15 @@ impl SoftphoneEngine {
                     peer_names,
                 },
             );
+            if self.refresh_external_contacts() {
+                self.emit(
+                    None,
+                    EngineEvent::ContactsChanged {
+                        contacts: self.contact_list(),
+                        groups: self.contact_groups.clone(),
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -265,15 +274,67 @@ impl SoftphoneEngine {
         guid: Option<String>,
         history: HistoryStore,
     ) -> Outcome<()> {
+        let id = state.account_id.clone();
+        self.restore_desktop_accounts(vec![(state, guid)], Some(id), history)
+    }
+    /// Native transport needs the extension GUID even for a switched-in account.
+    pub fn active_ext_guid(&self) -> Option<String> {
+        self.accounts.active_ext_guid()
+    }
+    pub fn restore_desktop_accounts(
+        &mut self,
+        accounts: Vec<(AccountState, Option<String>)>,
+        active: Option<AccountId>,
+        history: HistoryStore,
+    ) -> Outcome<()> {
         if self.revision != 0 || self.source.is_some() {
             return Err(invalid());
         }
         self.accounts
-            .restore_active(state, guid)
+            .restore_roster(accounts, active)
             .map_err(import_error)?;
         self.history = history;
         self.health = offline();
         Ok(())
+    }
+    /// Restore a switched-in account's encrypted history cache only when it is
+    /// not already present in this process.
+    pub fn restore_history_if_missing(
+        &mut self,
+        id: &AccountId,
+        snapshot: core_history::AccountSnapshot,
+    ) -> Outcome<bool> {
+        if !self
+            .accounts
+            .list_accounts()
+            .any(|account| &account.account_id == id)
+        {
+            return Err(import_error(ImportError::AccountNotFound));
+        }
+        if self.history.export_account(id).is_some() {
+            return Ok(false);
+        }
+        self.history
+            .import_account(id, snapshot)
+            .map_err(|_| error("history_restore", true, "Refresh call history"))?;
+        if self.active().ok() == Some(id) {
+            if self.refresh_external_contacts() {
+                self.emit(
+                    None,
+                    EngineEvent::ContactsChanged {
+                        contacts: self.contact_list(),
+                        groups: self.contact_groups.clone(),
+                    },
+                );
+            }
+            self.emit(
+                None,
+                EngineEvent::HistoryChanged {
+                    missed_count: self.missed(),
+                },
+            );
+        }
+        Ok(true)
     }
     pub fn export_history(&self, id: &AccountId) -> Outcome<core_history::AccountSnapshot> {
         self.check(id)?;
@@ -316,6 +377,15 @@ impl SoftphoneEngine {
             let account = self.account_view();
             self.emit(None, EngineEvent::AccountChanged { account });
         }
+        if self.refresh_external_contacts() {
+            self.emit(
+                None,
+                EngineEvent::ContactsChanged {
+                    contacts: self.contact_list(),
+                    groups: self.contact_groups.clone(),
+                },
+            );
+        }
         if changed {
             self.emit(
                 None,
@@ -347,6 +417,15 @@ impl SoftphoneEngine {
         if !was_verified {
             let account = self.account_view();
             self.emit(None, EngineEvent::AccountChanged { account });
+        }
+        if self.refresh_external_contacts() {
+            self.emit(
+                None,
+                EngineEvent::ContactsChanged {
+                    contacts: self.contact_list(),
+                    groups: self.contact_groups.clone(),
+                },
+            );
         }
         self.emit(
             None,

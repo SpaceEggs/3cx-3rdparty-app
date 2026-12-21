@@ -9,6 +9,10 @@ const svgIcon = (body: string) =>
   )}`;
 
 export const CALL_ICONS = {
+  refresh: svgIcon('<path d="M21 5v6h-6M3 19v-6h6M4 8a9 9 0 0 1 16-1l1 4M20 16a9 9 0 0 1-16 1l-1-4"/>'),
+  erase: svgIcon('<path d="M22 5H9l-7 7 7 7h13zM12 9l6 6M18 9l-6 6"/>'),
+  clear: svgIcon('<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6m0-6-6 6"/>'),
+  handset: svgIcon('<path fill="#000000" d="M5 2q-4 2-2 7 3 8 12 12 5 2 7-3l-5-4-3 2q-4-2-6-6l2-3z"/>'),
   mic: svgIcon(
     '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>',
   ),
@@ -40,6 +44,31 @@ export const CALL_ICONS = {
   ),
 } as const;
 
+export const NAV_ICONS = {
+  team: svgIcon(
+    '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  ),
+  phone: CALL_ICONS.grid,
+  recent: svgIcon(
+    '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+  ),
+  voicemail: svgIcon(
+    '<circle cx="6" cy="12" r="4"/><circle cx="18" cy="12" r="4"/><line x1="6" y1="16" x2="18" y2="16"/>',
+  ),
+  recordings: svgIcon(
+    '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/>',
+  ),
+  settings: svgIcon(
+    '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.09a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  ),
+  external: svgIcon(
+    '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
+  ),
+  doc: svgIcon(
+    '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/>',
+  ),
+} as const;
+
 export function CallPrimaryPill(p: {
   icon: keyof typeof CALL_ICONS;
   label: string;
@@ -66,7 +95,7 @@ export function CallPrimaryPill(p: {
         height: 50,
         borderRadius: 25,
         backgroundColor:
-          p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#09864b" : "#1668d8",
+          p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#22b953" : t().accent,
         opacity: p.disabled ? 0.46 : 1,
       }}
       activeStyle={{ opacity: 0.72 }}
@@ -82,6 +111,7 @@ export function Avatar(p: {
   fallback: string;
   size: number;
   tint?: boolean;
+  neutral?: boolean;
 }) {
   const failed = signal<string | null>(null);
   const src = () => {
@@ -97,13 +127,13 @@ export function Avatar(p: {
         overflow: "hidden",
         justifyContent: "center",
         alignItems: "center",
-        backgroundColor: p.tint ? t().tint : t().selected,
+        backgroundColor: p.neutral ? "#929dac" : p.tint ? t().tint : t().selected,
       }}
     >
       <If
         when={src()}
         else={
-          <Text style={{ color: t().accent, fontSize: Math.round(p.size * 0.45), fontWeight: "600" }}>
+          <Text style={{ color: p.neutral ? "#ffffff" : t().accent, fontSize: Math.round(p.size * (p.neutral ? 0.32 : 0.45)), fontWeight: "600" }}>
             {p.fallback}
           </Text>
         }
@@ -165,12 +195,11 @@ export function Button(p: {
         opacity: p.disabled ? 0.46 : 1,
         ...(p.tone
           ? {
-              glassEffect: "none",
               backgroundColor:
-                p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#09864b" : "#1668d8",
+                p.tone === "danger" ? "#ca3044" : p.tone === "positive" ? "#22b953" : t().accent,
             }
           : p.selected
-            ? { glassEffect: "none", backgroundColor: t().selected }
+            ? { backgroundColor: t().selected }
             : {}),
       }}
       activeStyle={{ opacity: 0.68 }}
@@ -219,12 +248,12 @@ export function Field(p: {
       onChange={(e) => p.change(e.value)}
       onSubmit={() => p.submit?.()}
       style={{
-        backgroundColor: t().tint,
+        backgroundColor: p.dial ? t().surface : t().tint,
         color: t().ink,
         height: p.dial ? 58 : 44,
         borderRadius: t().radius,
         paddingHorizontal: 14,
-        fontSize: p.dial ? 25 : 16,
+        fontSize: p.dial ? 30 : 15,
         textAlign: p.dial ? "center" : "left",
       }}
     />

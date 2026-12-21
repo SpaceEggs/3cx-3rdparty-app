@@ -26,6 +26,7 @@ export interface ImportPreview {
 export interface ImportOptions {
   confirm_extension_identity: boolean;
   replace: AccountId | null;
+  add_account?: boolean;
 }
 export interface AccountState {
   account_id: AccountId;
@@ -78,6 +79,62 @@ export interface CallHistoryItem {
   source: "Local" | "Server";
   sync_status: "Pending" | "Synced" | "NeedsReview" | "Unavailable";
 }
+export interface AccountSummary {
+  account_id: AccountId;
+  preview: AccountPreview;
+  active: boolean;
+}
+export interface ContactGroup {
+  id: string;
+  name: string;
+}
+export interface ContactEntry {
+  id: string;
+  external: boolean;
+  display_name: string;
+  extension?: string | null;
+  number?: string | null;
+  group_ids?: string[];
+  presence?: {
+    registered: boolean | null;
+    busy: boolean;
+    ringing: boolean;
+    dnd: boolean;
+    profile: string;
+    name: string;
+    status: string;
+  } | null;
+  avatar?: string | null;
+}
+export interface VoicemailItem {
+  id: string;
+  from_name?: string | null;
+  from_number: string;
+  received_at_utc: number;
+  duration_sec: number;
+  unread: boolean;
+  transcript?: string | null;
+}
+export interface RecordingItem {
+  id: string;
+  peer_name?: string | null;
+  peer_number: string;
+  direction: CallDirection;
+  started_at_utc: number;
+  duration_sec: number;
+  summary?: string | null;
+  has_transcription?: boolean;
+  transcript?: string | null;
+}
+export interface QualityReport {
+  call_key: string;
+  grade?: string | null;
+  mos?: number | null;
+  jitter_ms?: number | null;
+  packet_loss_pct?: number | null;
+  latency_ms?: number | null;
+  codec?: string | null;
+}
 export interface EngineError {
   code: string;
   retryable: boolean;
@@ -98,6 +155,14 @@ export interface UiSnapshot {
   route: AudioRoute;
   missed_count: number;
   preview: ImportPreview | null;
+  accounts?: AccountSummary[];
+  contacts?: ContactEntry[];
+  contact_groups?: ContactGroup[];
+  voicemails?: VoicemailItem[];
+  recordings?: RecordingItem[];
+  recordings_permitted?: boolean;
+  recordings_hint?: boolean;
+  quality_reports?: Record<string, QualityReport>;
 }
 export interface DiagnosticScopePreview {
   included: string[];
@@ -109,6 +174,9 @@ type Write = { request_id: string } & (
   | { type: "cancelPreview"; preview_id: PreviewId }
   | { type: "commitImport"; preview_id: PreviewId; options: ImportOptions }
   | { type: "removeAccount"; account_id: AccountId }
+  | { type: "switchAccount"; account_id: AccountId }
+  | { type: "markVoicemailRead"; voicemail_id: string }
+  | { type: "getRecordingTranscript"; recording_id: string }
   | { type: "setPresence"; profile: PresenceProfile }
   | { type: "dial"; account_id: AccountId; target: string }
   | { type: "answer"; call_id: CallId }
@@ -142,6 +210,11 @@ export type UiResponse =
 
 export type EngineEvent =
   | { type: "accountChanged"; account: AccountState | null }
+  | { type: "accountsChanged"; accounts: AccountSummary[] }
+  | { type: "contactsChanged"; contacts: ContactEntry[]; groups: ContactGroup[] }
+  | { type: "voicemailsChanged"; items: VoicemailItem[] }
+  | { type: "recordingsChanged"; items: RecordingItem[]; permitted: boolean }
+  | { type: "qualityReportsChanged"; reports: Record<string, QualityReport> }
   | { type: "previewChanged"; preview: ImportPreview | null }
   | { type: "reachabilityChanged"; health: ConnectionHealth; profile: PresenceProfile; profile_labels?: ProfileLabels; status: PrimaryStatus }
   | { type: "callChanged"; call: LiveCall }

@@ -16,6 +16,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// An optional, independently authenticated UI cache. Reuse the key already
+// fetched for history so startup needs no extra Keychain subprocess.
+const SIDEBAR: &[u8] = b"softphone/sidebar/v1/";
+pub type SidebarCache = (Option<String>, bool);
+
 pub trait KeyRing {
     fn get_key(&self, account: &AccountId) -> Result<Option<DataKey>>;
     fn get_or_create_key(&mut self, account: &AccountId) -> Result<DataKey>;
@@ -135,6 +140,14 @@ impl<K: KeyRing> EncryptedHistoryStore<K> {
         }
     }
     pub fn save(&mut self, id: &AccountId, snapshot: &AccountSnapshot) -> Result<()> {
+        self.save_with_sidebar(id, snapshot, None)
+    }
+    pub(crate) fn save_with_sidebar(
+        &mut self,
+        id: &AccountId,
+        snapshot: &AccountSnapshot,
+        sidebar: Option<&SidebarCache>,
+    ) -> Result<()> {
         let path = self.path(id)?;
         snapshot.validate(id).map_err(|_| Error::InvalidSnapshot)?;
         let tmp = self.temp(id)?;
@@ -157,20 +170,45 @@ impl<K: KeyRing> EncryptedHistoryStore<K> {
         if created && result.is_err() {
             self.keys.purge_key(id)?;
         }
-        result
+        result?;
+        if let Some(sidebar) = sidebar {
+            let path = path.with_extension("sidebar.enc");
+            if sidebar.0.is_none() && !sidebar.1 {
+                let _ = fs::remove_file(path);
+            } else if let Ok(plain) = serde_json::to_vec(sidebar) {
+                if let Ok(wire) = crate::crypto::seal(&key, id, &Zeroizing::new(plain), SIDEBAR) {
+                    let _ = crate::write_private_atomic(&path, &wire);
+                }
+            }
+        }
+        Ok(())
     }
     pub fn load(&self, id: &AccountId) -> Result<Option<AccountSnapshot>> {
+        Ok(self.load_with_sidebar(id)?.map(|(snapshot, _)| snapshot))
+    }
+    pub(crate) fn load_with_sidebar(
+        &self,
+        id: &AccountId,
+    ) -> Result<Option<(AccountSnapshot, SidebarCache)>> {
         let path = self.path(id)?;
         if !Self::exists(&path)? {
             return Ok(None);
         }
         let key = self.keys.get_key(id)?.ok_or(Error::MissingKey)?;
-        let wire = fs::read(path)?;
+        let wire = fs::read(&path)?;
         let plaintext = decrypt(&key, id, &wire)?;
         let snapshot: AccountSnapshot =
             serde_json::from_slice(plaintext.as_slice()).map_err(|_| Error::Corrupt)?;
         snapshot.validate(id).map_err(|_| Error::InvalidSnapshot)?;
-        Ok(Some(snapshot))
+        let side = path.with_extension("sidebar.enc");
+        let sidebar = fs::symlink_metadata(&side)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= 360_000)
+            .and_then(|_| fs::read(side).ok())
+            .and_then(|bytes| crate::crypto::open(&key, id, &bytes, SIDEBAR).ok())
+            .and_then(|plain| serde_json::from_slice(plain.as_slice()).ok())
+            .unwrap_or_default();
+        Ok(Some((snapshot, sidebar)))
     }
     pub fn restore(&self, id: &AccountId, store: &mut HistoryStore) -> Result<bool> {
         let Some(snapshot) = self.load(id)? else {
@@ -184,7 +222,9 @@ impl<K: KeyRing> EncryptedHistoryStore<K> {
     pub fn purge(&mut self, id: &AccountId) -> Result<()> {
         let path = self.path(id)?;
         if !Self::exists(&path)? {
-            return self.keys.purge_key(id);
+            self.keys.purge_key(id)?;
+            let _ = fs::remove_file(path.with_extension("sidebar.enc"));
+            return Ok(());
         }
         // Keep a reversible file move until the vault confirms deletion.
         let staged = self.temp(id)?;
@@ -193,6 +233,7 @@ impl<K: KeyRing> EncryptedHistoryStore<K> {
             fs::rename(staged, path)?;
             return Err(e);
         }
+        let _ = fs::remove_file(path.with_extension("sidebar.enc"));
         fs::remove_file(staged)?;
         Ok(())
     }
@@ -276,6 +317,40 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn sidebar_cache_is_private_optional_and_account_scoped() {
+        let dir = Directory::new();
+        let mut store = EncryptedHistoryStore::new(&dir.0, MemoryKeyRing::default()).unwrap();
+        let a = id();
+        let b = AccountId("c".repeat(32));
+        let cache = (
+            Some("data:image/png;base64,private-avatar".to_owned()),
+            true,
+        );
+        store
+            .save_with_sidebar(&a, &snapshot("a"), Some(&cache))
+            .unwrap();
+        store.save(&b, &snapshot("b")).unwrap();
+        let side = store.path(&a).unwrap().with_extension("sidebar.enc");
+        let bytes = fs::read(&side).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-avatar"));
+        assert_eq!(store.load_with_sidebar(&a).unwrap().unwrap().1, cache);
+        assert!(decrypt(&store.keys.get_key(&a).unwrap().unwrap(), &a, &bytes).is_err());
+        fs::copy(&side, store.path(&b).unwrap().with_extension("sidebar.enc")).unwrap();
+        assert_eq!(
+            store.load_with_sidebar(&b).unwrap().unwrap().1,
+            (None, false)
+        );
+        fs::write(&side, b"broken").unwrap();
+        assert_eq!(
+            store.load_with_sidebar(&a).unwrap().unwrap(),
+            (snapshot("a"), (None, false))
+        );
+        store.purge(&a).unwrap();
+        store.purge(&b).unwrap();
+        assert_eq!(dir.count(), 0);
+    }
+
     #[test]
     fn persist_overwrite_permissions_and_purge() {
         let dir = Directory::new();

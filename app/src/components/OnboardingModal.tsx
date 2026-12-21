@@ -1,6 +1,7 @@
 import { cleanup, signal, View } from "nsh";
 import {
   attempt,
+  configureLogin,
   host,
   phone,
   state,
@@ -37,7 +38,7 @@ export function Welcome() {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 18, padding: 24 }}>
       <Label title>添加分机</Label>
-      <Label small>登录 3CX 或导入分机配置，确认信息后注册。</Label>
+      <Label small>使用服务器地址、用户名和密码登录，或导入分机配置。</Label>
       <Button
         tone="primary"
         label={state()?.preview ? "查看分机预览" : "添加分机"}
@@ -58,6 +59,7 @@ export function OnboardingModal() {
     busy = signal(false);
   const login = host().login;
   const signingIn = signal(false);
+  const configuring = signal(false);
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   function stopLogin() {
@@ -85,11 +87,16 @@ export function OnboardingModal() {
         timer = setTimeout(() => void authenticate("poll"), 400);
         return;
       }
+      if (typeof result === "string") {
+        configuring.set(true);
+        await configureLogin(result, () => !disposed && signingIn());
+        configuring.set(false);
+      }
       signingIn.set(false);
-      if (typeof result === "string") await send({type: "previewImport", source_handle: result});
     } catch (error) {
       if (disposed || !signingIn()) return;
       stopLogin();
+      configuring.set(false);
       notice.set(hostErrorText(error));
     }
     busy.set(false);
@@ -112,6 +119,7 @@ export function OnboardingModal() {
     busy.set(false);
   }
   async function cancel() {
+    if (configuring()) return;
     stopLogin();
     const preview = state()?.preview;
     if (preview) await send({ type: "cancelPreview", preview_id: preview.preview_id });
@@ -154,17 +162,17 @@ export function OnboardingModal() {
   return (
     <Sheet title="添加分机" close={cancel}>
       <If
-        when={state()?.preview}
+        when={!signingIn() ? state()?.preview : null}
         else={
           <View style={{ gap: 12 }}>
             <If when={!!login}>
               <Button
-                label={signingIn() ? "正在等待 3CX 登录…" : "用户名和密码登录"}
+                label={configuring() ? "正在自动配置并注册分机…" : signingIn() ? "正在等待登录…" : "用户名和密码登录"}
                 tone="primary"
                 disabled={busy() || !!current()}
                 action={() => authenticate("start")}
               />
-              <Label small>在 3CX 登录窗口输入邮箱或分机号和密码。启用两步验证时，请按提示输入验证码。登录后从应用页导入分机二维码。</Label>
+              <Label small>{state()?.account && !addAccount() ? "登录成功后将替换当前分机。" : "登录后自动配置分机。启用两步验证的账号会提示输入验证码。"}</Label>
               <Label small>其他导入方式</Label>
             </If>
             <Button label="选择配置文件" tone={login ? undefined : "primary"} disabled={busy()} action={() => pick("file")} />

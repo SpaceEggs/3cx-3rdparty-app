@@ -259,6 +259,41 @@ export async function send(command: Command) {
   else if (r.type === "ok") await sync();
   return r;
 }
+// Only the password flow returns a source bound to the authenticated MyUser.
+// Keep manual file/link imports on their existing interactive preview path.
+export async function configureLogin(handle: string, stillOpen: () => boolean) {
+  const adding = addAccount();
+  const previous = state()?.account?.account_id ?? null;
+  const staged = await send({ type: "previewImport", source_handle: handle });
+  if (staged?.type !== "accountPreview") return;
+  const id = staged.import.preview_id;
+  if (state()?.preview?.preview_id !== id) return;
+  if (!stillOpen() || current() || (state()?.account?.account_id ?? null) !== previous) {
+    await send({ type: "cancelPreview", preview_id: id });
+    return;
+  }
+  const result = await send({
+    type: "commitImport",
+    preview_id: id,
+    options: {
+      // The signed-in user requested their own device configuration, not a third-party file.
+      confirm_extension_identity: true,
+      replace: adding ? null : previous,
+      add_account: adding,
+    },
+  });
+  if (result?.type === "accountState") {
+    modal.set(null);
+    addAccount.set(false);
+    tab.set("按键");
+    notice.set("分机 " + result.account.preview.extension + " 已登录。");
+  } else {
+    const reason = notice() || "分机注册失败，请检查网络或联系管理员。";
+    if (state()?.preview?.preview_id === id) await send({ type: "cancelPreview", preview_id: id });
+    notice.set(reason);
+  }
+}
+
 // The call-ended envelope only carries an ID. Only the matching history row can supply the outcome.
 async function showOutcome(id: string) {
   const account = state()?.account?.account_id;

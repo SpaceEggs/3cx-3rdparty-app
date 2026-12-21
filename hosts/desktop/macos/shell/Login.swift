@@ -1,10 +1,9 @@
 import AppKit
-import WebKit
-import CoreImage
+import Foundation
 
-// A fresh, single-origin WebKit session owns the password and any 2FA challenge.
-// Only a user-approved device provisioning URL may leave this process.
-struct Server {
+// Passwords, second factors and session cookies stay inside this short-lived
+// native process. The only output is the signed-in user's provisioning URL.
+struct Server: Sendable {
     let origin: URL
 
     init?(_ input: String) {
@@ -12,221 +11,342 @@ struct Server {
         guard !text.isEmpty, text.count < 512,
               text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               !text.contains("\\"), !text.contains("@"), !text.contains("%"),
-              let parts = URLComponents(string: text.contains("://") ? text : "https://" + text),
+              var parts = URLComponents(string: text.contains("://") ? text : "https://" + text),
               parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
               parts.path.isEmpty || parts.path == "/", parts.query == nil,
               parts.fragment == nil || parts.fragment?.hasPrefix("/") == true,
-              (1...65535).contains(parts.port ?? 443),
-              var base = parts.url else { return nil }
-        base = base.absoluteURL
-        guard var clean = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
-        clean.fragment = nil
-        clean.path = "/"
-        guard let url = clean.url else { return nil }
+              (1...65535).contains(parts.port ?? 443) else { return nil }
+        parts.scheme = "https"
+        parts.fragment = nil
+        parts.path = "/"
+        guard let url = parts.url else { return nil }
         origin = url
     }
 
-    func matches(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "https" && url.host?.lowercased() == origin.host?.lowercased()
-            && (url.port ?? 443) == (origin.port ?? 443) && url.user == nil && url.password == nil
-    }
-
-    func provisioningURL(_ payload: String) -> String? {
-        let value = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        var raw = value
-        if value.hasPrefix("{") {
-            guard let json = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
-                  let link = json["url"] as? String else { return nil }
-            raw = link
-        }
-        guard raw.utf8.count <= 4096, !raw.contains("\\"), !raw.contains("#"),
+    func provisioningURL(_ raw: String) -> URL? {
+        guard raw.utf8.count <= 4000, !raw.contains("\\"), !raw.contains("#"),
               raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              let url = URL(string: raw), matches(url),
+              raw.hasPrefix("/") || raw.lowercased().hasPrefix("https://"),
+              !raw.hasPrefix("//"),
+              let url = URL(string: raw, relativeTo: origin)?.absoluteURL,
+              url.absoluteString.utf8.count <= 4096,
+              url.scheme?.lowercased() == "https", url.host?.lowercased() == origin.host?.lowercased(),
+              (url.port ?? 443) == (origin.port ?? 443), url.user == nil, url.password == nil,
               !url.pathComponents.contains("..") else { return nil }
         let path = url.path.lowercased()
         guard path.hasPrefix("/provisioning/") || path.hasPrefix("/p/") ||
               path.hasPrefix("/p1/") || path.hasSuffix(".3cxconfig") else { return nil }
-        return url.absoluteString
+        return url
     }
 }
 
+enum LoginFailure: Error {
+    case credentials, code, limited, unsupported, configuration, forbidden
+    var message: String {
+        switch self {
+        case .credentials: return "登录失败，请检查用户名和密码。"
+        case .code: return "验证码无效或已过期，请输入最新验证码。"
+        case .limited: return "服务器限制了登录频率，请稍后再试。"
+        case .unsupported: return "服务器没有返回有效的登录结果，请检查 3CX 地址和版本。"
+        case .configuration: return "未能获取分机配置，请检查服务器版本和分机配置权限。"
+        case .forbidden: return "此账号没有获取分机配置的权限，请联系管理员。"
+        }
+    }
+}
+
+enum LoginResult: Equatable, Sendable {
+    case challenge
+    case configured(URL)
+}
+
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+@MainActor struct PBXLogin {
+    typealias Transport = @MainActor (URLRequest) async throws -> (Data, Int)
+    let send: Transport
+
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 35
+        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    }
+
+    func signIn(server: Server, username: String, password: String, code: String) async throws -> LoginResult {
+        var login = URLRequest(url: server.origin.appendingPathComponent("webclient/api/Login/GetAccessToken"))
+        login.httpMethod = "POST"
+        login.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        login.setValue("application/json", forHTTPHeaderField: "Accept")
+        login.httpBody = try JSONSerialization.data(withJSONObject: [
+            "Username": username, "Password": password, "SecurityCode": code
+        ])
+        let (data, status) = try await send(login)
+        if status == 429 { throw LoginFailure.limited }
+        guard [200, 400, 401, 403].contains(status) else { throw LoginFailure.unsupported }
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let result = (object?["Status"] as? String ?? "").lowercased()
+        let requiresCode = ["twofactor", "2fa", "securitycode", "totp", "otp", "mfa"].contains { result.contains($0) }
+        if requiresCode || (result != "authsuccess" && object?["TwoFactorAuth"] is [String: Any]) {
+            if !code.isEmpty { throw LoginFailure.code }
+            return .challenge
+        }
+        guard status == 200, result == "authsuccess" else {
+            if status == 200 && result.isEmpty { throw LoginFailure.unsupported }
+            throw code.isEmpty ? LoginFailure.credentials : LoginFailure.code
+        }
+        guard let token = (object?["Token"] as? [String: Any])?["access_token"] as? String,
+              !token.isEmpty, token.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw LoginFailure.unsupported
+        }
+        try Task.checkCancellation()
+        var request = URLRequest(url: server.origin.appendingPathComponent("xapi/v1/MyUser/Pbx.GenerateProvLink()"))
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (payload, response) = try await send(request)
+        if response == 403 { throw LoginFailure.forbidden }
+        guard response == 200,
+              let value = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+              let path = value["value"] as? String,
+              let url = server.provisioningURL(path) else { throw LoginFailure.configuration }
+        return .configured(url)
+    }
+}
+
+#if LOGIN_TEST
+@main struct Tests {
+    static func main() async throws {
+        let server = Server("pbx.example:5001")!
+        precondition(Server("http://pbx.example") == nil)
+        precondition(Server("https://someone@pbx.example") == nil)
+        precondition(Server("https://pbx.example:99999") == nil)
+        precondition(server.provisioningURL("https://pbx.example/p/token") == nil)
+        precondition(server.provisioningURL("//other.example:5001/p/token") == nil)
+        precondition(server.provisioningURL("https://other.example:5001/p/token") == nil)
+        precondition(server.provisioningURL("/user") == nil)
+        for challenge in [false, true] {
+            var steps = 0
+            let api = PBXLogin { request in
+                steps += 1
+                if request.httpMethod == "POST" {
+                    precondition(request.url?.path == "/webclient/api/Login/GetAccessToken")
+                    let form = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: String]
+                    precondition(form["Password"] == " test " && form["Username"] == "100")
+                    if challenge && steps == 1 {
+                        precondition(form["SecurityCode"] == "")
+                        return (Data(#"{"Status":"TwoFactorAuthRequired"}"#.utf8), 200)
+                    }
+                    precondition(form["SecurityCode"] == (challenge ? "012345" : ""))
+                    return (Data(#"{"Status":"AuthSuccess","Token":{"access_token":"test"}}"#.utf8), 200)
+                }
+                precondition(request.url?.path == "/xapi/v1/MyUser/Pbx.GenerateProvLink()")
+                precondition(request.value(forHTTPHeaderField:"Authorization") == "Bearer test")
+                return (Data(#"{"value":"/p1/DeviceTest"}"#.utf8), 200)
+            }
+            var result = try await api.signIn(server: server, username: "100", password: " test ", code: "")
+            if challenge {
+                precondition(result == .challenge && steps == 1)
+                result = try await api.signIn(server: server, username: "100", password: " test ", code: "012345")
+            }
+            precondition(result == .configured(URL(string: "https://pbx.example:5001/p1/DeviceTest")!))
+            precondition(steps == (challenge ? 3 : 2))
+        }
+        for (status, body, code, expected) in [
+            (401, "AuthFailed", "", LoginFailure.credentials),
+            (200, "TwoFactorAuthRequired", "000000", .code),
+            (429, "AuthFailed", "", .limited),
+            (200, "AuthSuccess", "", .unsupported)
+        ] {
+            let api = PBXLogin { _ in (try JSONSerialization.data(withJSONObject:["Status":body]), status) }
+            do {
+                _ = try await api.signIn(server: server, username: "100", password: "test", code: code)
+                fatalError("Expected rejection")
+            } catch let error as LoginFailure { precondition(error == expected) }
+        }
+        print("Password, 2FA, provisioning and error cases passed")
+    }
+}
+#else
 @MainActor
-final class LoginWindow: NSObject, NSWindowDelegate, WKNavigationDelegate {
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
-                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+final class LoginWindow: NSObject, NSWindowDelegate {
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 388),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
     private let address = NSTextField()
+    private let username = NSTextField()
+    private let password = NSSecureTextField()
+    private let code = NSTextField()
     private let message = NSTextField(wrappingLabelWithString: "")
-    private let connect = NSButton(title: "继续", target: nil, action: nil)
-    private let apps = NSButton(title: "打开应用页", target: nil, action: nil)
-    private let finish = NSButton(title: "导入分机", target: nil, action: nil)
-    private var server: Server?
-    private let browser: WKWebView = {
-        let settings = WKWebViewConfiguration()
-        settings.websiteDataStore = .nonPersistent()
-        settings.preferences.javaScriptCanOpenWindowsAutomatically = false
-        return WKWebView(frame: .zero, configuration: settings)
-    }()
+    private let submit = NSButton(title: "登录", target: nil, action: nil)
+    private let back = NSButton(title: "返回", target: nil, action: nil)
+    private let stack = NSStackView()
+    private var session = PBXLogin.session()
+    private var challenge = false
+    private var task: Task<Void, Never>?
 
     func open() {
-        window.title = "登录 3CX"
-        window.minSize = NSSize(width: 780, height: 600)
+        window.title = "Softphone 登录"
         window.isReleasedWhenClosed = false
         window.delegate = self
-        browser.navigationDelegate = self
-        address.placeholderString = "3CX 服务器地址，例如 pbx.example.com"
-        address.cell?.usesSingleLineMode = true
-        address.target = self
-        address.action = #selector(start)
-        address.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        connect.target = self
-        connect.action = #selector(start)
-        apps.target = self
-        apps.action = #selector(openApps)
-        finish.target = self
-        finish.action = #selector(scan)
-        apps.isEnabled = false
-        finish.isEnabled = false
-        let bar = NSStackView(views: [address, connect, apps, finish])
-        bar.spacing = 10
         let content = window.contentView!
-        for view in [bar, message, browser] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
-        }
-        message.textColor = .secondaryLabelColor
-        message.stringValue = "输入公司 3CX 服务器地址。请仅在确认地址后，在下方 3CX 页面输入邮箱或分机号、密码和验证码。"
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            bar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            bar.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            bar.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
-            message.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
-            message.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
-            message.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 10),
-            browser.topAnchor.constraint(equalTo: message.bottomAnchor, constant: 12),
-            browser.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            browser.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            browser.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 30),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -30),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 26)
         ])
+        for (field, title) in [(address, "服务器地址"), (username, "用户名"), (password, "密码"), (code, "验证码")] {
+            field.setAccessibilityLabel(title)
+            field.controlSize = .large
+            field.bezelStyle = .roundedBezel
+            field.cell?.usesSingleLineMode = true
+            field.target = self
+            field.action = #selector(advance)
+        }
+        address.placeholderString = "服务器地址，例如 pbx.example.com"
+        username.placeholderString = "用户名（分机号或邮箱）"
+        password.placeholderString = "密码"
+        code.placeholderString = "输入验证码"
+        message.font = .systemFont(ofSize: 13)
+        message.preferredMaxLayoutWidth = 360
+        submit.target = self
+        submit.action = #selector(login)
+        submit.keyEquivalent = "\r"
+        submit.controlSize = .large
+        back.target = self
+        back.action = #selector(reset)
+        showStep(false)
         window.center()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(address)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc private func start() {
-        guard let target = Server(address.stringValue) else {
-            message.stringValue = "请输入有效的 HTTPS 服务器地址，可包含端口。"
-            return
+    private func showStep(_ verify: Bool) {
+        challenge = verify
+        for view in stack.arrangedSubviews { stack.removeArrangedSubview(view); view.removeFromSuperview() }
+        let title = NSTextField(labelWithString: verify ? "两步验证" : "登录 3CX")
+        title.font = .boldSystemFont(ofSize: 23)
+        stack.addArrangedSubview(title)
+        let fields: [NSTextField] = verify ? [code] : [address, username, password]
+        for field in fields {
+            stack.addArrangedSubview(field)
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            field.heightAnchor.constraint(equalToConstant: 38).isActive = true
         }
-        server = target
-        address.stringValue = target.origin.absoluteString
-        address.isEditable = false
-        connect.title = "重新加载"
-        window.title = "登录 3CX · " + target.origin.absoluteString
-        message.stringValue = "使用邮箱或分机号和密码登录，按提示完成两步验证。登录后打开应用页，显示手机应用的配置二维码，再点「导入分机」。"
-        browser.load(URLRequest(url: target.origin))
+        stack.addArrangedSubview(message)
+        message.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        message.textColor = .secondaryLabelColor
+        message.stringValue = verify ? "请输入此账号的两步验证代码。" : "登录成功后将自动配置并注册分机。"
+        submit.title = verify ? "验证并登录" : "登录"
+        stack.addArrangedSubview(submit)
+        submit.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        if verify { stack.addArrangedSubview(back) }
+        window.makeFirstResponder(verify ? code : address)
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-        guard let url = action.request.url, server?.matches(url) == true else {
-            if action.targetFrame?.isMainFrame == true {
-                message.stringValue = "已阻止跳转到其他服务器，请使用本机 3CX 账号登录。"
-            }
-            decisionHandler(.cancel)
-            return
-        }
-        decisionHandler(.allow)
+    @objc private func advance(_ sender: NSTextField) {
+        if sender === address { window.makeFirstResponder(username) }
+        else if sender === username { window.makeFirstResponder(password) }
+        else { login() }
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        apps.isEnabled = true
-        finish.isEnabled = true
-    }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard (error as NSError).code != NSURLErrorCancelled else { return }
-        message.stringValue = "无法打开登录页。请检查服务器地址、网络和证书，或关闭窗口后重试。"
-    }
-    @objc private func openApps() {
-        guard let base = server?.origin, let url = URL(string: "#/apps", relativeTo: base) else { return }
-        browser.load(URLRequest(url: url.absoluteURL))
-        message.stringValue = "选择手机应用并显示分机配置二维码。请勿使用双重验证绑定二维码。"
+    @objc private func reset() {
+        guard task == nil else { return }
+        session.invalidateAndCancel()
+        session = PBXLogin.session()
+        password.stringValue = ""
+        code.stringValue = ""
+        showStep(false)
     }
 
-    @objc private func scan() {
-        guard let server, let current = browser.url, server.matches(current),
-              current.fragment?.split(separator: "/").first == "apps" else {
-            message.stringValue = "请先完成登录，再点「打开应用页」显示手机应用的分机二维码。"
-            return
+    private func error(_ text: String) {
+        message.textColor = .systemRed
+        message.stringValue = text
+    }
+
+    @objc private func login() {
+        guard task == nil else { return }
+        guard let server = Server(address.stringValue) else { return error("请填写有效的 HTTPS 服务器地址。") }
+        let user = username.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !user.isEmpty && !password.stringValue.isEmpty else { return error("请填写用户名和密码。") }
+        let pin = code.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !challenge || !pin.isEmpty else { return error("请输入验证码。") }
+        let session = self.session
+        let api = PBXLogin { request in
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, data.count <= 262144 else {
+                throw LoginFailure.unsupported
+            }
+            return (data, http.statusCode)
         }
-        finish.isEnabled = false
-        // Snapshot only this app's device setup view. Never capture the desktop or login form.
-        browser.takeSnapshot(with: nil) { [weak self] image, _ in
-            guard let self else { return }
-            defer { self.finish.isEnabled = true }
-            guard self.browser.url == current, let data = image?.tiffRepresentation,
-                  let input = CIImage(data: data),
-                  let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
-                                            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else {
-                self.message.stringValue = "页面已变化，请重新显示分机二维码后再试。"
-                return
+        message.stringValue = "正在验证账号并获取分机配置…"
+        message.textColor = .secondaryLabelColor
+        for view in [address, username, password, code, submit, back] { view.isEnabled = false }
+        task = Task {
+            defer {
+                task = nil
+                for view in [address, username, password, code, submit, back] { view.isEnabled = true }
+                if challenge { window.makeFirstResponder(code) }
             }
-            let links = Set(detector.features(in: input).compactMap { feature -> String? in
-                guard let text = (feature as? CIQRCodeFeature)?.messageString else { return nil }
-                return server.provisioningURL(text)
-            })
-            guard links.count == 1, let url = links.first else {
-                self.message.stringValue = "未找到唯一且同源的分机二维码。请打开手机应用的配置页，确保二维码完整可见。"
-                return
+            do {
+                let result = try await api.signIn(server: server, username: user, password: password.stringValue, code: pin)
+                try Task.checkCancellation()
+                switch result {
+                case .challenge:
+                    showStep(true)
+                case .configured(let url):
+                    password.stringValue = ""
+                    code.stringValue = ""
+                    FileHandle.standardOutput.write(Data(url.absoluteString.utf8))
+                    NSApp.terminate(nil)
+                }
+            } catch let failure as LoginFailure {
+                code.stringValue = ""
+                self.error(failure.message)
+            } catch {
+                self.error("无法连接服务器。请检查服务器地址、网络和证书。")
             }
-            FileHandle.standardOutput.write(Data(url.utf8))
-            NSApp.terminate(nil)
         }
     }
-    func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
+
+    func windowWillClose(_ notification: Notification) {
+        task?.cancel()
+        session.invalidateAndCancel()
+        password.stringValue = ""
+        code.stringValue = ""
+        NSApp.terminate(nil)
+    }
 }
 
-#if LOGIN_TEST
-let example = Server("pbx.example:5001")!
-precondition(Server("http://pbx.example") == nil)
-precondition(Server("https://someone@pbx.example") == nil)
-precondition(Server("https://pbx.example:99999") == nil)
-precondition(example.provisioningURL("otpauth://totp/Example") == nil)
-precondition(example.provisioningURL("https://pbx.example/p/token") == nil)
-precondition(example.provisioningURL("https://other.example:5001/p/token") == nil)
-precondition(example.provisioningURL("https://pbx.example:5001/user") == nil)
-precondition(example.provisioningURL("https://pbx.example:5001/p/token") != nil)
-precondition(example.provisioningURL(#"{"url":"https://pbx.example:5001/p1/demo"}"#) != nil)
-// Exercise the same Core Image path as a WebKit snapshot using a synthetic QR.
-let generator = CIFilter(name: "CIQRCodeGenerator")!
-let fixture = "https://pbx.example:5001/p1/device"
-generator.setValue(Data(fixture.utf8), forKey: "inputMessage")
-let code = generator.outputImage!.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
-let canvas = CIImage(color: .white).cropped(to: code.extent.insetBy(dx: -48, dy: -48))
-let raster = CIContext().createCGImage(code.composited(over: canvas), from: canvas.extent)!
-let tiff = NSBitmapImageRep(cgImage: raster).tiffRepresentation!
-let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
-                          options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])!
-let results = detector.features(in: CIImage(data: tiff)!).compactMap { feature -> String? in
-    guard let text = (feature as? CIQRCodeFeature)?.messageString else { return nil }
-    return example.provisioningURL(text)
+@main struct LoginApp {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let edit = NSMenu(title: "Edit")
+        for (title, selector, key) in [("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
+            edit.addItem(withTitle: title, action: NSSelectorFromString(selector), keyEquivalent: key)
+        }
+        let menu = NSMenu()
+        let appItem = menu.addItem(withTitle: "Softphone", action: nil, keyEquivalent: "")
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关闭登录", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "w")
+        appItem.submenu = appMenu
+        menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        app.mainMenu = menu
+        let controller = LoginWindow()
+        controller.open()
+        withExtendedLifetime(controller) { app.run() }
+    }
 }
-precondition(results == [fixture])
-#else
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let edit = NSMenu(title: "Edit")
-for (title, selector, key) in [("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
-    edit.addItem(withTitle: title, action: NSSelectorFromString(selector), keyEquivalent: key)
-}
-let menu = NSMenu()
-let appItem = menu.addItem(withTitle: "Softphone", action: nil, keyEquivalent: "")
-let appMenu = NSMenu()
-appMenu.addItem(withTitle: "关闭登录", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "w")
-appItem.submenu = appMenu
-menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
-app.mainMenu = menu
-let controller = LoginWindow()
-controller.open()
-app.run()
 #endif

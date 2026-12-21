@@ -1,4 +1,4 @@
-//! Keep WebKit authentication outside the UI bridge. Poll the helper so a
+//! Keep native credential entry outside the UI bridge. Poll the helper so a
 //! password or 2FA prompt never blocks incoming calls or application quit.
 use super::SoftphoneDesktopRuntime;
 use serde_json::{json, Value};

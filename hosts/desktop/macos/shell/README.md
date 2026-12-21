@@ -23,22 +23,23 @@ Closing the window keeps the call and registration alive. Use the menu bar to sh
 
 ## Sign in with a 3CX account
 
-The GUI bundle includes the signed SoftphoneLogin helper. From the account
-switcher, choose Add account and then username/password login. Enter the
-HTTPS origin of the PBX, including the port if needed. Complete password
-and any two-factor challenge on the PBX's own page in a nonpersistent
-WebKit session. Cross-origin sign-in providers are outside this flow.
+Choose Add Account → Username and Password. Enter the HTTPS server address
+(with port when needed), email or extension, and password. The signed
+SoftphoneLogin helper uses native AppKit fields and an ephemeral session.
+It submits a code only after a two-factor challenge and user input.
+It does not retry rejected credentials automatically.
 
-Open Apps, display the mobile device provisioning QR, and choose Import.
-Only the WebKit view of the Apps page is scanned, in memory. The helper
-accepts a single same-origin provisioning URL and passes it to the Rust
-service over a private pipe. The existing preview and explicit confirmation
-still apply. PBXs that disable QR provisioning need another import method.
-The helper is not required for existing registered accounts.
+The helper uses the PBX Web Client login contract at
+`/webclient/api/Login/GetAccessToken` and the authenticated user's own
+`GET /xapi/v1/MyUser/Pbx.GenerateProvLink()`. The server must support both.
+No browser or QR is involved. The helper rejects HTTP redirects and passes
+only a same-origin device URL through a private pipe. The service verifies
+the downloaded configuration and registers the extension before committing
+it. Manual imports still require confirmation.
 
-Test origin checks, OTP rejection, and a synthetic device QR locally with
+Run the offline native contract tests from the repository root with
 
 ```sh
-xcrun swiftc -swift-version 6 -warnings-as-errors -D LOGIN_TEST hosts/desktop/macos/shell/Login.swift -o /tmp/softphone-login-check
+xcrun swiftc -swift-version 6 -parse-as-library -warnings-as-errors -D LOGIN_TEST hosts/desktop/macos/shell/Login.swift -o /tmp/softphone-login-check
 /tmp/softphone-login-check
 ```

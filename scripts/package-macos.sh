@@ -66,7 +66,7 @@ else
     install -m755 "$RELEASE/Softphone" "$MAC/Softphone"
     cp "$RELEASE/gui/Contents/Resources/app.bundle.js" "$RES/"
     if [[ $MODE == gui ]]; then
-        xcrun swiftc -swift-version 6 -O -module-name SoftphoneLogin "$SHELL_DIR/Login.swift" -o "$MAC/SoftphoneLogin"
+        xcrun swiftc -swift-version 6 -parse-as-library -O -module-name SoftphoneLogin "$SHELL_DIR/Login.swift" -o "$MAC/SoftphoneLogin"
         xcrun swiftc -O -module-name SoftphoneMedia "$SHELL_DIR/MediaPlayer.swift" -o "$MAC/SoftphoneMedia"
         install -m755 "$RELEASE/gui/Contents/MacOS/SoftphoneAppKit" "$MAC/SoftphoneAppKit"
         mkdir -p "$RES/nsh"

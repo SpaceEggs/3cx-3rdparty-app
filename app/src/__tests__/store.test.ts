@@ -227,3 +227,57 @@ test("push coalesces bursts, drains in-flight changes and stops listening on tea
   }
   expect(notify).toBeUndefined();
 });
+
+test("password login stages and registers the authenticated extension without a manual import", async () => {
+  const original = transport.dispatch_ui_json;
+  const previous = snap.account;
+  const preview = { preview_id: "login-preview", preview: account.preview };
+  const next = { ...account, account_id: "logged-in" };
+  const steps: UiCommand[] = [];
+  transport.dispatch_ui_json = (json) => {
+    const cmd = JSON.parse(json) as UiCommand;
+    if (cmd.type === "previewImport") {
+      steps.push(cmd);
+      snap.revision++;
+      snap.preview = preview;
+      return JSON.stringify({ type: "accountPreview", import: preview });
+    }
+    if (cmd.type === "commitImport") {
+      steps.push(cmd);
+      snap.revision++;
+      snap.account = next;
+      snap.preview = null;
+      return JSON.stringify({ type: "accountState", account: next });
+    }
+    if (cmd.type === "cancelPreview") {
+      steps.push(cmd);
+      snap.revision++;
+      snap.preview = null;
+      return JSON.stringify({ type: "ok" });
+    }
+    return original(json);
+  };
+  try {
+    await store.refresh();
+    store.addAccount.set(true);
+    store.modal.set("导入");
+    await store.configureLogin("opaque-handle", () => true);
+    expect(steps.map(x => x.type)).toEqual(["previewImport", "commitImport"]);
+    expect(steps[1]).toMatchObject({
+      preview_id: preview.preview_id,
+      options: { replace: null, add_account: true },
+    });
+    expect(store.state()?.account?.account_id).toBe(next.account_id);
+    expect(store.modal()).toBeNull();
+    expect(store.tab()).toBe("按键");
+    steps.length = 0;
+    await store.configureLogin("cancelled-handle", () => false);
+    expect(steps.map(x => x.type)).toEqual(["previewImport", "cancelPreview"]);
+  } finally {
+    transport.dispatch_ui_json = original;
+    snap.preview = null;
+    snap.account = previous;
+    snap.revision++;
+    await store.refresh();
+  }
+});

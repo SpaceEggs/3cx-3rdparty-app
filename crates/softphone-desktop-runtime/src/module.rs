@@ -385,32 +385,31 @@ impl SoftphoneDesktopRuntime {
             .stage(generation, PreparedSource::from_staged(staged))
             .map_err(Into::into)
     }
-    fn verify(&self, c: &mut Control, id: &PreviewId) -> Result<Option<Connection>> {
-        // Already committed requests must still reach the bridge's replay table.
-        if !c
-            .host
-            .snapshot()
-            .preview
-            .is_some_and(|p| &p.preview_id == id)
-        {
-            return Ok(None);
+    // Never hold the existing call's control lock while registering a candidate.
+    // Revalidate the preview and account generation after the network round trip.
+    fn verify<'a>(&'a self, c: MutexGuard<'a, Control>, id: &PreviewId)
+        -> Result<(MutexGuard<'a, Control>, Option<Connection>)> {
+        let snapshot = c.host.snapshot();
+        if !snapshot.preview.is_some_and(|p| &p.preview_id == id) {
+            return Ok((c, None)); // replay of a previously completed request
         }
+        if !snapshot.calls.is_empty() { return Err(Verification); }
         let generation = c.host.generation();
+        let account = c.host.verification_job(id, StagedImport::transport_copy)?;
+        drop(c);
         let mut pending = None;
         let verified = if let Some(config) = &self.config {
-            let account = c.host.verification_job(id, StagedImport::transport_copy)?;
             let conn = Connection::start(config, account)?;
             conn.wait_registered()?;
             pending = Some(conn);
             true
         } else {
-            c.host
-                .verification_job(id, |account| self.services.verify(account))?
+            self.services.verify(&account)
         };
-        c.host
-            .verified(generation, id, verified)
-            .map_err(|_| Verification)?;
-        Ok(pending)
+        let c = self.lock()?;
+        if !c.host.snapshot().calls.is_empty() { return Err(Verification); }
+        c.host.verified(generation, id, verified).map_err(|_| Verification)?;
+        Ok((c, pending))
     }
     pub fn verify_preview_and_commit(&self, command: UiCommand) -> Result<UiResponse> {
         if !matches!(command, UiCommand::CommitImport { .. }) {
@@ -419,7 +418,7 @@ impl SoftphoneDesktopRuntime {
         self.dispatch(command)
     }
     fn dispatch(&self, command: UiCommand) -> Result<UiResponse> {
-        let mut c = self.lock()?;
+        let c = self.lock()?;
         if let UiCommand::GetRecordingTranscript { recording_id, .. } = &command {
             let numeric = recording_id
                 .trim()
@@ -432,10 +431,10 @@ impl SoftphoneDesktopRuntime {
             }
             return Ok(UiResponse::Ok {});
         }
-        let pending = if let UiCommand::CommitImport { preview_id, .. } = &command {
-            self.verify(&mut c, preview_id)?
+        let (mut c, pending) = if let UiCommand::CommitImport { preview_id, .. } = &command {
+            self.verify(c, preview_id)?
         } else {
-            None
+            (c, None)
         };
         let presence_cmd = match &command {
             UiCommand::SetPresence { profile, .. } => Some(*profile),
@@ -830,6 +829,54 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn pending_registration_allows_control_and_honors_cancellation() {
+        let _guard = TEST_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        struct Delayed(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+        impl NativeServices for Delayed {
+            fn verify(&self, _: &StagedImport) -> bool {
+                self.0.send(()).unwrap();
+                self.1.lock().unwrap().recv_timeout(Duration::from_secs(5)).is_ok()
+            }
+        }
+        let (started, waiting) = mpsc::channel();
+        let (resume, pause) = mpsc::channel();
+        let dir = temp_dir("cancel-registration");
+        let rt = Arc::new(SoftphoneDesktopRuntime::new(
+            &dir,
+            Desktop::MacOs,
+            MemorySystemVault::default(),
+            adapter(),
+            Arc::new(Delayed(started, Mutex::new(pause))),
+        ).unwrap());
+        let xml = b"<tconfig><ConfigVersion>2</ConfigVersion><PbxVersion>20</PbxVersion><CryptoVersion>0</CryptoVersion><Extension>333</Extension><EXTGUID>guid-333</EXTGUID><AuthID>fixture-id</AuthID><AuthPass>fixture-pass</AuthPass><PBXPublicAddr>pbx.invalid</PBXPublicAddr><PBXSipPort>5060</PBXSipPort><UseTunnel>0</UseTunnel></tconfig>";
+        let handle = rt.import_file_handle(xml.to_vec()).unwrap();
+        let preview = rt.dispatch_ui_json(&serde_json::json!({
+            "type":"previewImport","request_id":"preview","source_handle":handle
+        }).to_string());
+        let UiResponse::AccountPreview { import } = serde_json::from_str(&preview).unwrap() else {
+            panic!("missing preview");
+        };
+        let commit = serde_json::json!({
+            "type":"commitImport","request_id":"commit","preview_id":import.preview_id,
+            "options":{"confirm_extension_identity":false,"replace":null}
+        }).to_string();
+        let worker = rt.clone();
+        let job = std::thread::spawn(move || worker.dispatch_ui_json(&commit));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(rt.control.try_lock().is_ok(), "call-control lock held during verification");
+        rt.dispatch_ui_json(&serde_json::json!({
+            "type":"cancelPreview","request_id":"cancel","preview_id":import.preview_id
+        }).to_string());
+        resume.send(()).unwrap();
+        let result: UiResponse = serde_json::from_str(&job.join().unwrap()).unwrap();
+        assert!(matches!(result, UiResponse::Error { .. }));
+        let snapshot = rt.lock().unwrap().host.snapshot();
+        assert!(snapshot.preview.is_none() && snapshot.account.is_none());
+        rt.quit(false).unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -18,7 +18,11 @@ export interface MediaStatus {
   duration?: number;
 }
 export interface Host extends Transport {
-  login?(action: "start" | "poll" | "cancel"): Promise<{pending: true} | string | null>;
+  loginCredentials?(request:
+    | { action: "start"; server: string; username: string; password: string }
+    | { action: "verify"; code: string }
+    | { action: "cancel" }
+  ): Promise<string | { challenge: true; invalid: boolean } | null>;
   media?(request: {
     session: number;
     action: "start" | "status" | "pause" | "resume" | "stop";
@@ -46,7 +50,7 @@ export const state = signal<UiSnapshot | null>(null),
   notice = signal(""),
   tab = signal<Tab>("按键"),
   accountMenu = signal(false),
-  addAccount = signal(false),
+  accountPage = signal<"add" | "replace" | null>(null),
   teamQuery = signal(""),
   teamGroup = signal("all"),
   voicemailOpen = signal(""),
@@ -54,7 +58,7 @@ export const state = signal<UiSnapshot | null>(null),
   recordingQuery = signal(""),
   recordingOnlyTranscribed = signal(false),
   recordingTranscriptLoading = signal("");
-export const modal = signal<"驻留" | "状态" | "导入" | "诊断" | "移除" | "转接" | "音频" | null>(null);
+export const modal = signal<"驻留" | "状态" | "诊断" | "移除" | "转接" | "音频" | null>(null);
 export const scope = signal<DiagnosticScopePreview | null>(null);
 export const transferTarget = signal<{ id: string; target: string } | null>(null);
 export const number = signal(""),
@@ -98,6 +102,7 @@ export const current = computed(
     calls().find((c) => c.summary.hold === "Active") ??
     calls()[0],
 );
+export const onboarding = computed(() => !current() && (!state()?.account || accountPage() !== null));
 export const ready = computed(
   () => !!state()?.account && state()?.status.readiness === "ReadyToCall" && !current(),
 );
@@ -133,7 +138,7 @@ const client = new SoftphoneBridgeClient(
       modal.set(null);
       tab.set("按键");
       accountMenu.set(false);
-      addAccount.set(false);
+      accountPage.set(null);
       teamQuery.set("");
       teamGroup.set("all");
       voicemailOpen.set("");
@@ -176,7 +181,7 @@ const client = new SoftphoneBridgeClient(
       modal.set(null);
       if (!calls().some((c) => c.summary.call_id === selectedCall())) selectedCall.set("");
     }
-    if (!s.preview && before?.preview && modal() === "导入") modal.set(null);
+    if (current()) accountPage.set(null);
     if (e?.type === "actionFailed") notice.set(e.error.user_action);
     if (e?.type === "mediaChanged" && e.fallback_notice) notice.set("音频设备已断开，已切换音频路线");
     if (e?.type === "transferChanged" && e.state === "Failed") notice.set("转接失败，请检查原通话状态");
@@ -262,7 +267,8 @@ export async function send(command: Command) {
 // Only the password flow returns a source bound to the authenticated MyUser.
 // Keep manual file/link imports on their existing interactive preview path.
 export async function configureLogin(handle: string, stillOpen: () => boolean) {
-  const adding = addAccount();
+  if (!stillOpen() || current()) return;
+  const adding = accountPage() === "add";
   const previous = state()?.account?.account_id ?? null;
   const staged = await send({ type: "previewImport", source_handle: handle });
   if (staged?.type !== "accountPreview") return;
@@ -284,7 +290,7 @@ export async function configureLogin(handle: string, stillOpen: () => boolean) {
   });
   if (result?.type === "accountState") {
     modal.set(null);
-    addAccount.set(false);
+    accountPage.set(null);
     tab.set("按键");
     notice.set("分机 " + result.account.preview.extension + " 已登录。");
   } else {

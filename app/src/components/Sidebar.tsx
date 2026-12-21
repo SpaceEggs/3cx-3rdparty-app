@@ -3,9 +3,10 @@ import {
   theme as t,
   state,
   tab,
-  modal,
+  onboarding,
+  notice,
   accountMenu,
-  addAccount,
+  accountPage,
   accounts,
   unreadVoicemails,
   recordingsPermitted,
@@ -27,7 +28,7 @@ function NavButton(p: {
   badge?: number;
   pending?: boolean;
 }) {
-  const selected = () => tab() === p.name;
+  const selected = () => !onboarding() && tab() === p.name;
   const fg = () => (selected() ? t().accent : t().secondary);
   return (
     <View
@@ -39,6 +40,8 @@ function NavButton(p: {
       accessibilityState={{ selected: selected(), disabled: p.pending }}
       onPress={() => {
         accountMenu.set(false);
+        if (onboarding()) notice.set("");
+        accountPage.set(null);
         tab.set(p.name);
       }}
       style={{
@@ -107,7 +110,12 @@ function AccountRow(p: { item: () => AccountSummary }) {
       accessibilityState={{ selected: active() }}
       disabled={!!current()}
       onPress={async () => {
-        if (active() || switching() || current()) return;
+        if (switching() || current()) return;
+        if (active()) {
+          accountMenu.set(false);
+          accountPage.set(null);
+          return;
+        }
         switching.set(a().account_id);
         const result = await send({ type: "switchAccount", account_id: a().account_id });
         switching.set("");
@@ -171,8 +179,8 @@ export function AccountDialog() {
         label="＋ 添加账号"
         action={() => {
           accountMenu.set(false);
-          addAccount.set(true);
-          modal.set("导入");
+          notice.set("");
+          accountPage.set("add");
         }}
       />
     </Sheet>

@@ -42,6 +42,7 @@ import {
   incoming,
   recordingsPermitted,
   accountMenu,
+  onboarding,
 } from "./state/store";
 import type { PresenceProfile } from "./bridge/contracts";
 import { row, Sheet, dismiss, CALL_ICONS, Button, Label } from "./components/Common";
@@ -51,7 +52,7 @@ import { HistoryPanel, RecentCalls } from "./components/HistoryPanel";
 import { DialpadPanel } from "./components/DialpadPanel";
 import { CallPanel, CallBar, IncomingBanner } from "./components/CallPanel";
 import { SettingsPanel, Removal } from "./components/SettingsPanel";
-import { Welcome, OnboardingModal } from "./components/OnboardingModal";
+import { Onboarding } from "./components/Onboarding";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { AccountDialog, Sidebar } from "./components/Sidebar";
 import { TeamPanel } from "./components/TeamPanel";
@@ -178,7 +179,7 @@ function App() {
           }}
         />
       </If>
-      <If when={notice()}>
+      <If when={notice() && !onboarding()}>
         <View style={row}>
           <View style={{ flex: 1 }} accessibilityLiveRegion="polite">
             <Label small>{notice()}</Label>
@@ -189,7 +190,7 @@ function App() {
       <View style={{ flex: 1, flexDirection: "row" }}>
         <Sidebar />
         <View style={{ flex: 1 }}>
-          <If when={state()?.account || current()} else={<Welcome />}>
+          <If when={!onboarding()} else={<Onboarding />}>
             <If when={!(phone && expanded() && activeTab() === "按键")}>
               <TopBar />
             </If>
@@ -215,9 +216,6 @@ function App() {
             }}
           />
         </Sheet>
-      </If>
-      <If when={modal() === "导入"}>
-        <OnboardingModal />
       </If>
       <If when={modal() === "诊断"}>
         <DiagnosticsModal />

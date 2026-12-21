@@ -1,4 +1,4 @@
-//! Adapter for the NSH 0.9 precompiled release runner. Never expose a
+//! Adapter for the NSH precompiled release runner. Never expose a
 //! general command runner or arbitrary file access to the child protocol.
 use super::{import, runtime, Result, SoftphoneDesktopRuntime};
 use serde_json::{json, Value};
@@ -196,6 +196,7 @@ fn call(
     }
 }
 fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
+    let rt = std::sync::Arc::new(rt);
     let mut login = super::login::Login::default();
     let mut playback = super::playback::Playback::default();
     let mut input = io::stdin().lock();
@@ -229,12 +230,37 @@ fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
         if n > 1_048_576 {
             return Err(());
         }
-        let request: Value = serde_json::from_slice(&line).map_err(|_| ())?;
+        let mut request: Value = serde_json::from_slice(&line).map_err(|_| ())?;
         let id = request["id"].as_u64().ok_or(())?;
         let method = request["method"].as_str().ok_or(())?;
-        let result = if method == "login" {
-            login.handle(&rt, request["args"].as_str().unwrap_or_default())
-        } else if method == "media" {
+        // A login may take multiple round trips. Replies are correlated by id,
+        // so the service can keep handling call events and cancellation.
+        if method == "loginCredentials" {
+            drop(line);
+            let args = request["args"].take();
+            if args["action"] == "cancel" {
+                login.cancel();
+                reply(id, Ok(Value::Null))?;
+            } else if let Err(error) = login.submit(rt.clone(), id, args) {
+                reply(id, Err(error))?;
+            }
+            continue;
+        }
+        let commit = method == "dispatch_ui_json" && request["args"].as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| v["type"] == "commitImport");
+        let picking = method == "pickSource";
+        if commit || picking {
+            let runtime = rt.clone();
+            let work = if commit { "dispatch_ui_json" } else { "pickSource" };
+            if std::thread::Builder::new().name("softphone-import".into()).spawn(move || {
+                let _ = reply(id, call(&runtime, work, &request["args"]));
+            }).is_err() {
+                reply(id, Err(host_error()))?;
+            }
+            continue;
+        }
+        let result = if method == "media" {
             playback.handle(&rt, &request["args"]).map_err(|_| host_error())
         } else {
             call(&rt, method, &request["args"])
@@ -243,22 +269,19 @@ fn serve(rt: SoftphoneDesktopRuntime) -> Result<()> {
             && result
                 .as_ref()
                 .map_or(false, |value| value == &Value::Bool(true));
-        let reply = match result {
-            Ok(value) => json!({"id":id,"ok":true,"value":value}),
-            Err(error) => json!({"id":id,"ok":false,"value":Value::Null,"error":error}),
-        };
-        // Serialize the entire line with notifications, never block them on stdin.
-        let mut output = io::stdout().lock();
-        serde_json::to_writer(&mut output, &reply).map_err(|_| ())?;
-        output
-            .write_all(
-                b"
-",
-            )
-            .and_then(|_| output.flush())
-            .map_err(|_| ())?;
+        reply(id, result)?;
         if stopped {
             return Ok(());
         }
     }
+}
+
+pub(super) fn reply(id: u64, result: std::result::Result<Value, String>) -> Result<()> {
+    let message = match result {
+        Ok(value) => json!({"id":id,"ok":true,"value":value}),
+        Err(error) => json!({"id":id,"ok":false,"value":Value::Null,"error":error}),
+    };
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, &message).map_err(|_| ())?;
+    output.write_all(b"\n").and_then(|_| output.flush()).map_err(|_| ())
 }

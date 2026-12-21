@@ -25,8 +25,8 @@ fn tool() -> PathBuf {
         .unwrap();
     assert!(
         sum.stdout
-            .starts_with(b"88c035e7c9a46fcd14d6c3bf03f4fda2e872c0ac51b5929893f3c3de9ee2f835 "),
-        "Set NSH_BIN to nsh 0.9.0"
+            .starts_with(b"2406d4542e5e24c85fbe5408f419ff25e030a8fce3db6503e8e310a4469feac7 "),
+        "Set NSH_BIN to nsh 0.10.1"
     );
     let runner = path
         .parent()
@@ -41,7 +41,7 @@ fn tool() -> PathBuf {
         .unwrap();
     assert!(
         sum.stdout
-            .starts_with(b"9f6df7c3c8fe9eb68643a88ae3859336e4536869d4a86183f20265b32cb29430 "),
+            .starts_with(b"282bf6861bcde7b6634b7adee96d78f76365f2a2045999725c34b0901728fbd1 "),
         "Unexpected prototype runtime"
     );
     path
@@ -82,7 +82,7 @@ fn main() {
         "src/components/DiagnosticsModal.tsx",
         "src/components/DialpadPanel.tsx",
         "src/components/HistoryPanel.tsx",
-        "src/components/OnboardingModal.tsx",
+        "src/components/Onboarding.tsx",
         "src/components/PresenceControl.tsx",
         "src/components/MediaPlayer.tsx",
         "src/components/RecordingsPanel.tsx",

@@ -12,7 +12,7 @@ import {
   routeName,
   phone,
   notice,
-  addAccount,
+  accountPage,
 } from "../state/store";
 import { Button, Label, row, Sheet, dismiss } from "./Common";
 const capability = { Verified: "已验证", Pending: "待验证", Unsupported: "不支持", Failed: "验证失败" };
@@ -89,8 +89,8 @@ export function SettingsPanel() {
                   label="更换分机"
                   disabled={!!current()}
                   action={() => {
-                    addAccount.set(false);
-                    modal.set("导入");
+                    notice.set("");
+                    accountPage.set("replace");
                   }}
                 />
               </View>

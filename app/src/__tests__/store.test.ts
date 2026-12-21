@@ -259,8 +259,9 @@ test("password login stages and registers the authenticated extension without a 
   };
   try {
     await store.refresh();
-    store.addAccount.set(true);
-    store.modal.set("导入");
+    store.accountPage.set("add");
+    expect(store.onboarding()).toBe(true);
+    expect(store.modal()).toBeNull();
     await store.configureLogin("opaque-handle", () => true);
     expect(steps.map(x => x.type)).toEqual(["previewImport", "commitImport"]);
     expect(steps[1]).toMatchObject({
@@ -270,8 +271,10 @@ test("password login stages and registers the authenticated extension without a 
     expect(store.state()?.account?.account_id).toBe(next.account_id);
     expect(store.modal()).toBeNull();
     expect(store.tab()).toBe("按键");
+    expect(store.onboarding()).toBe(false);
     steps.length = 0;
-    await store.configureLogin("cancelled-handle", () => false);
+    let open = true;
+    await store.configureLogin("cancelled-handle", () => { const wasOpen = open; open = false; return wasOpen; });
     expect(steps.map(x => x.type)).toEqual(["previewImport", "cancelPreview"]);
   } finally {
     transport.dispatch_ui_json = original;

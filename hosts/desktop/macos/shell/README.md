@@ -1,6 +1,6 @@
 # Softphone for macOS
 
-This package has its own Cargo workspace. Build from the repository root with an NSH 0.9.0 distribution on PATH, or set NSH_BIN to its executable. The build also recognizes the local prototype distribution by SHA-256. Keep the matching AppKit runtime installed beside the CLI.
+This package has its own Cargo workspace. Build from the repository root with an NSH 0.10.1 distribution on PATH, or set NSH_BIN to its executable. The build also recognizes the local prototype distribution by SHA-256. Keep the matching AppKit runtime installed beside the CLI.
 
 ```sh
 cargo build --release --manifest-path hosts/desktop/macos/shell/Cargo.toml
@@ -23,11 +23,14 @@ Closing the window keeps the call and registration alive. Use the menu bar to sh
 
 ## Sign in with a 3CX account
 
-Choose Add Account → Username and Password. Enter the HTTPS server address
-(with port when needed), email or extension, and password. The signed
-SoftphoneLogin helper uses native AppKit fields and an ephemeral session.
-It submits a code only after a two-factor challenge and user input.
-It does not retry rejected credentials automatically.
+Choose Add Account in the account switcher. The centered form replaces
+the workspace, leaving the sidebar available. Enter the HTTPS server address
+(with port when needed), email or extension, and password. The masked field
+belongs to the main window. A signed headless helper receives credentials
+over private pipes and keeps a single ephemeral session for the challenge
+and code retries. Changing the credentials, leaving the page, an incoming
+call or three minutes of inactivity while waiting for a code ends the session.
+No rejected credential is retried automatically.
 
 The helper uses the PBX Web Client login contract at
 `/webclient/api/Login/GetAccessToken` and the authenticated user's own

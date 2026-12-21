@@ -35,7 +35,7 @@ Application.on("quitRequest",async()=>{
  if(stopped||await rpc<boolean>("quit",true).catch(()=>true))Application.quit();
 });
 export const service:Host={
- login:action=>rpc("login",action),
+ loginCredentials:request=>rpc("loginCredentials",request),
  media:request=>rpc("media",request),
  onEvents(listener){wake=listener;return ()=>{if(wake===listener)wake=undefined}},
  dispatch_ui_json:json=>rpc<string>("dispatch_ui_json",json),

@@ -2,7 +2,9 @@
 
 一次运行只尝试一个 IPv4 连接。只传分机文件时进行离线检查，返回码 0 时仍需检查 `configured`。提供四份 TLS 材料后默认使用 App Tunnel。追加 `--sbc` 可用独立 SBC 配置测试注册或外呼。失败时不会切换模式。
 
-[完整联调指南](../../3CX-Integration-Guide.md) · [App Tunnel](../../3CX-App-Tunnel-Spec.md) · [SBC Tunnel](../../3CX-SBC-Interop-Spec.md) · [历史实验与离线测试](../../examples/3cxsbc/mvp/README.md)
+[隧道联调与报文判读](../../3CX-Integration-Guide.md) · [App Tunnel](../../3CX-App-Tunnel-Spec.md) · [SBC Tunnel](../../3CX-SBC-Interop-Spec.md) · [历史实验](../../examples/3cxsbc/mvp/README.md)
+
+[离线测试摘录](../../examples/3cxsbc/mvp/logs/rust-offline.txt)
 
 从仓库根目录执行。第一个命令只显示帮助，第二个不连接 PBX。
 

@@ -21,22 +21,10 @@
 - [probe_link.py.txt](probe_link.py.txt) 的 `parse_conf` 读取 Bridge 和 ProvLink，`main` 组织激活、分机认证及注销参数。
 - [minimal_3cx_tunnel_client.py.txt](minimal_3cx_tunnel_client.py.txt) 的 `build_ysma_packet` 生成 SBC 首包，`maybe_send_udp_activation` 处理挑战，`build_register` 和 `maybe_send_digest_register` 构造两次 REGISTER。对照 04 和 05 查看有效期差异。
 
-两份源码按文本归档，替换了部署默认值、本机路径及固定设备标识，并在文件开头阻止直接执行。保留历史逻辑用于审阅。旧版使用 `CERT_NONE`，可能通过命令行暴露凭据并输出完整帧。**请勿用它处理真实凭据。** 联调使用[当前 Rust 探针](../../../3CX-Integration-Guide.md)。
+两份源码按文本归档，替换了部署默认值、本机路径及固定设备标识，并在文件开头阻止直接执行。保留历史逻辑用于审阅。旧版使用 `CERT_NONE`，可能通过命令行暴露凭据并输出完整帧。**请勿用它处理真实凭据。** 联调步骤见[隧道联调与报文判读](../../../3CX-Integration-Guide.md)。
 
-## 当前实现的证据范围
+## 证据范围
 
-| 证据 | 可核实的范围 |
-|---|---|
-| `946ae65` | 提交说明记录 App Tunnel、v1 证书及 SIP 互通。此目录没有该次实机原始日志 |
-| `c3f8d07`、`18b04ae`、`2352b13` | 实现呼叫、TLS RTP0、设备音频、呼入与保持等功能 |
-| [本轮离线测试摘录](logs/rust-offline.txt) | Rust 基线 `12e74e0`，共 95 项通过，含 2 项编译失败预期测试。没有连接真实 PBX 或调用麦克风 |
-
-以上证据不能确认两台真机双向人声已验收。新增实测请按[指南第 6 节](../../../3CX-Integration-Guide.md)记录独立结果。
-
-```sh
-# 从仓库根目录复跑
-cargo test --offline --locked -p core-account -p core-transport -p core-sip -p core-media -p audio-engine -p net-runtime -p probe-cli
-cargo check --offline --locked -p probe-cli --features device-audio
-```
+以上五份记录覆盖 SBC 前导、TLS 协商、控制消息、UDP 回显及分机注册与注销。未包含 App Tunnel 实机注册、服务端证书信任验证或双方人声验收记录。离线环回测试针对模拟对端，不能替代真实 PBX 的通信记录。
 
 [App Tunnel 规范](../../../3CX-App-Tunnel-Spec.md) · [SBC 规范](../../../3CX-SBC-Interop-Spec.md)

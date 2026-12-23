@@ -1,12 +1,10 @@
-# 3CX SBC 隧道接口规范（对接实现版）
+# 3CX SBC 隧道协议规范
 
-本文对应 Rust 参考客户端 `12e74e0`。历史实验使用 SBC 20.0.176 和 PBX 20.0.10.1785。文中的固定值描述这个仓库支持的组合，其他版本需要单独验证。
+本文描述 SBC 20.0.176 与 PBX 20.0.10.1785 互通实验中的配置、帧格式和信令流程。构建字、端口及定时器取值需按目标版本复核。
 
-**先选入口。** 有独立 SBC 配置和分机凭据时按本文操作。只有分机二维码或 `.3cxconfig` 时请读 [App Tunnel 规范](3CX-App-Tunnel-Spec.md)。两者共用帧头、TLS 和 SIP 状态机，首包身份和 UDP 挑战不能混用。操作命令、证书准备和验收表见[联调指南](3CX-Integration-Guide.md)。
+有独立 Bridge 配置和分机凭据时使用 SBC Tunnel。仅有分机配置时参阅 [App Tunnel 规范](3CX-App-Tunnel-Spec.md)。两者共用帧头、TLS 和 SIP 状态机，首包身份和 UDP 挑战不能混用。
 
-[历史 MVP 与日志](examples/3cxsbc/mvp/README.md)记录了 SBC 注册、认证失败和注销。历史脚本未验证服务端证书。当前探针要求可信 CA、独立核验的叶证书指纹和客户端身份。仅在获授权管理的部署中测试。
-
-**代码索引** · [配置和会话](crates/core-transport/src/sbc.rs) · [帧编解码](crates/core-transport/src/framing.rs) · [网络事件循环](crates/net-runtime/src/lib.rs) · [注册状态机](crates/core-sip/src/registration.rs)
+[历史实验记录](examples/3cxsbc/mvp/README.md)包含 SBC 注册、认证失败和注销。早期实验未验证服务端证书。可信指纹的来源和逐阶段判读见[联调指南](3CX-Integration-Guide.md)。
 
 ## 1. 系统组成与端点
 
@@ -24,7 +22,7 @@
 | 项 | 取值 |
 |---|---|
 | 控制通道 | TCP，按 TunnelPort，常见 `5090` |
-| 媒体/认证通道 | UDP，同一 IPv4 和 TunnelPort，用于 APDU。当前探针的通话媒体走 TLS |
+| 媒体/认证通道 | UDP，同一 IPv4 和 TunnelPort，用于 APDU。本节所述通话媒体走 TLS |
 | 配置下发 | `ProvLink`（HTTPS，PBX 的 provisioning 端口，示例 `5001`） |
 | 隧道内 SIP | `Sip0` 载荷（标准 SIP 文本） |
 | TLS | 1.3，双向证书 |
@@ -34,7 +32,7 @@
 
 ## 2. 输入参数
 
-实现需要以下输入（密钥类数据不要写进代码仓库）：
+隧道身份、证书材料和分机身份分别使用以下输入。
 
 ```text
 PROV_URL         例: https://<pbx-host>:5001/sbc/<token>
@@ -61,9 +59,9 @@ EXT_PASSWORD     分机“身份验证密码”
 | `LocalSipPort` | 本地 Contact 使用的端口，必须提供 |
 | `ProvLink` | 其路径末段即 `provisioning token` |
 
-### 2.1 Rust 探针读取的配置
+### 2.1 Bridge 配置约束
 
-`--sbc` 接受已经通过可信渠道下载的 UTF-8 文件。探针不访问 `ProvLink`。文件最多 1 MiB，不能有 NUL。下面是仅供检查字段的合成示例。
+通过可信渠道取得 UTF-8 配置。以下解析约束限定文件最多 1 MiB，不能有 NUL。下面是仅供检查字段的合成示例。
 
 ```ini
 LocalSipPort=5060
@@ -79,10 +77,10 @@ PbxSipPort=5060
 # End of 3CX SBC config file
 ```
 
-- 仅允许一个 `[Bridge/<u32>]`，`ID` 必须与段名一致。仅 `LocalSipPort` 和 `ProvLink` 可以从段外读取。已收集字段不能重名。
+- 仅允许一个 `[Bridge/<无符号32位整数>]`，`ID` 必须与段名一致。仅 `LocalSipPort` 和 `ProvLink` 可以从段外读取。已收集字段不能重名。
 - 端口取 1–65535，`SecurityMode` 只接受 `1`。解析器去除值中 `#` 起的注释并去首尾空白，不负责去引号。末行标记必须完整且唯一。
 - `ProvLink` 必须是无用户信息的 HTTPS URL，最后一个路径段不能为空。计算 token 摘要时不包含查询串。不要在日志中记录 URL 或 token 摘要。
-- `PbxSipIP` 提供注册域，出站 IPv4 和 `LocalSipPort` 组成 Contact。`PbxSipPort` 虽然必填，当前 `run_with_action` 的 SBC 分支没有把它用作本地端口。分机认证信息另从账户文件读取。
+- `PbxSipIP` 提供注册域，出站 IPv4 和 `LocalSipPort` 组成 Contact。`PbxSipPort` 标识 PBX 的 SIP 端口，不能替代 `LocalSipPort`。分机认证信息另从账户文件读取。
 
 ---
 
@@ -97,20 +95,9 @@ offset  size  meaning
 0x04    N     payload
 ```
 
-```python
-def encode_frame(payload: bytes) -> bytes:
-    n = len(payload)
-    return struct.pack("<HH", n, (~n) & 0xFFFF) + payload
+接收时先读足 4 字节，将低两字节解为长度 N，高两字节解为反码 M。要求 `N XOR M = 0xffff` 且 N 至少为 4。通过后精确读取 N 字节，剩余数据留给下一帧或后续 TLS 握手。
 
-def recv_frame(sock) -> bytes:
-    hdr = recv_exact(sock, 4)
-    n, inv = struct.unpack("<HH", hdr)
-    if ((~n) & 0xFFFF) != inv:
-        raise ProtocolError("bad frame header")
-    return recv_exact(sock, n)
-```
-
-`payload` 的前 4 字节是消息类型（ASCII 标签），其后是消息体。TCP 读操作可能只返回半帧，也可能返回多帧。先验证长度及反码，再读足载荷。Rust 前导读取限制为 4–512 字节，TLS 流解码器允许的最大载荷为 65535 字节。
+`payload` 的前 4 字节是消息类型（ASCII 标签），其后是消息体。TCP 读操作可能只返回半帧，也可能返回多帧。先验证长度及反码，再读足载荷。本互通方案将前导载荷限制为 4–512 字节，TLS 流解码器允许的最大载荷为 65535 字节。
 
 ---
 
@@ -138,16 +125,9 @@ def recv_frame(sock) -> bytes:
 
 隧道密码先经固定表派生为 32 位值，参与随机字段构造：
 
-```python
-def compute_ysma_arg(password: str) -> int:
-    state = [0xB8, 0x2E, 0x09, 0x2C]
-    for b in password.encode("utf-8"):
-        state[3] = T[state[3] ^ b]
-        state[2] = T[state[2] ^ b]
-        state[1] = T[state[1] ^ b]
-        state[0] = T[state[0] ^ b]
-    return state[0] | state[1] << 8 | state[2] << 16 | state[3] << 24
-```
+1. 初始化四个状态字节，依次为 `b8 2e 09 2c`。
+2. 按 UTF-8 顺序取密码的每个字节 b。对四个状态字节分别执行 `s[i] ← T[s[i] XOR b]`，索引从 0 开始。
+3. 处理完全部字节后，将四个状态字节按小端组合成无符号 32 位整数，首字节为最低有效字节。
 
 `T` 为 256 字节常量表（附录 A）。测试向量见第 15 节。
 
@@ -155,56 +135,27 @@ def compute_ysma_arg(password: str) -> int:
 
 输入两个 32 位随机数 `rand1`、`rand2`（每次连接新生成）与 `ysma_arg`：
 
-```python
-def build_random_field(rand1: int, rand2: int, ysma_arg: int) -> bytes:
-    words = list(struct.unpack("<II", bytes.fromhex("0110000040800000")))
-    low = (rand1 >> 2) & 0xFFFFFFFF
-    popmix = ((ysma_arg.bit_count()) << 3) & 0xFF if ysma_arg else 0
-    low &= 0xFF
-    if low:
-        popmix |= low.bit_count() & 0x7
-    mixed = (((~low) & 0xFFFFFFFF) << 24) & 0xFFFFFFFF
-    mixed |= low
-    mixed |= (popmix << 8) & 0xFFFFFFFF
-    mixed |= ((((~popmix) & 0xFFFFFFFF) << 16) & 0x00FF0000)
-    mixed ^= ysma_arg & 0xFFFFFFFF
-    selector = (rand2 >> 4) & 0xFFFFFFFF
+以下位号从 0 开始，最低有效位为第 0 位。popcount 表示二进制中值为 1 的位数。所有字节运算保留低 8 位。
 
-    def set_bit(pos: int) -> None:
-        words[pos >> 5] |= 1 << (pos & 31)
+1. 取 `low = (rand1 >> 2) AND 0xff`，`selector = (rand2 >> 4) AND 7`。
+2. 取 `mix = ((popcount(ysma_arg) << 3) OR (popcount(low) AND 7)) AND 0xff`。
+3. 将 `low、mix、NOT mix、NOT low` 四个字节按小端组合，再与 `ysma_arg` 异或得到 32 位 `mixed`。
+4. 将 64 位输出初始化为 `0x0000804000001001`。按下表将三个输入逐位写入。对于宽度 W 的输入，从最高位向最低位枚举 i=0 到 W−1。若第 W−1−i 位为 1，则将输出的第 `表[selector × W + i]` 位置 1。零位不清除已写入的位。
 
-    off = (selector & 7) * 32
-    bit = 0x80000000
-    for i in range(32):
-        if mixed & bit:
-            set_bit(BIG[off + i])
-        bit >>= 1
+| 输入 | W | 表 |
+|---|---:|---|
+| mixed | 32 | BIG |
+| mix | 8 | SMALL_B |
+| low | 8 | SMALL_A |
 
-    off = (selector & 7) * 8
-    bit = 0x80
-    for i in range(8):
-        if popmix & bit:
-            set_bit(SMALL_B[off + i])
-        if low & bit:
-            set_bit(SMALL_A[off + i])
-        bit >>= 1
+5. 根据 selector 的第 0、1、2 位分别选择下表中的输出位并置 1。若 selector 中 1 的个数为奇数，再将输出第 63 位置 1。
+6. 将最终 64 位值按小端写为 8 个字节。
 
-    w0, w1 = words
-    parity = 0
-    if selector & 1:
-        w0 |= 0x00100000; parity = 1
-    else:
-        w1 |= 0x00000080
-    out_w1 = w1 | 0x00100000
-    if selector & 2:
-        out_w1 = w1 | 0x00002000; parity += 1
-    out_w0 = w0 | 0x00010000
-    if selector & 4:
-        out_w0 = w0 | 0x00000400; parity += 1
-    if parity & 1:
-        out_w1 |= 0x80000000
-    return struct.pack("<II", out_w0 & 0xFFFFFFFF, out_w1 & 0xFFFFFFFF)
-```
+| selector 位号 | 值为 0 时置位 | 值为 1 时置位 |
+|---|---:|---:|
+| 0 | 39 | 20 |
+| 1 | 52 | 45 |
+| 2 | 16 | 10 |
 
 `SMALL_A`/`SMALL_B`/`BIG` 见附录 A。
 
@@ -220,25 +171,11 @@ def build_random_field(rand1: int, rand2: int, ysma_arg: int) -> bytes:
 | `64 00 00 94 00 00 00 00` | 已在 PBX 20.0.10.1785 上验证通过 |
 | `B0 00 00 94 00 00 00 00` | SBC 20.0.176 使用；同一 PBX 会拒绝（`LAPK` 后断开） |
 
-当前探针固定使用 `DEFAULT_BUILD`（上表第一行），没有覆盖构建字的命令行选项。表中现象只适用于历史实验。
+表中现象仅适用于历史实验。首包使用第一行的构建字，SIP User-Agent 中的版本字符串与该字段独立。
 
-### 4.5 组包示例
+### 4.5 首包长度校验
 
-```python
-def build_ysma(bridge_id, password, device_id, local_ip, prov_token, rand1, rand2):
-    arg = compute_ysma_arg(password)
-    p = bytearray(b"YSMA")
-    p += struct.pack("<I", bridge_id)
-    p += build_random_field(rand1, rand2, arg)
-    p += struct.pack("<I", device_id)
-    p += socket.inet_aton(local_ip)
-    p += BUILD_WORD            # 8 字节，见 4.4
-    p += b"\x20"
-    p += hashlib.md5(prov_token.encode()).hexdigest().encode()
-    p += b"\x00"
-    assert len(p) == 66
-    return encode_frame(bytes(p))
-```
+固定字段共 32 字节，后接 1 字节摘要长度、32 字节 ASCII 摘要和 1 字节 NUL。载荷长度为 66，反码为 `0xffbd`，线上前八字节为 `42 00 bd ff 59 53 4d 41`。总帧长 70 字节。不要将 16 字节二进制摘要直接写入 ASCII 字段。
 
 ---
 
@@ -265,14 +202,14 @@ def build_ysma(bridge_id, password, device_id, local_ip, prov_token, rand1, rand
 
 ### 6.1 从前导升级到 mTLS
 
-在同一 TCP 连接上进入 TLS 1.3。历史协商套件为 `TLS_AES_256_GCM_SHA384`。直接向 5090 发送普通 TLS ClientHello 会跳过第 5 节。Rust 用 `TunnelAddr` 构建 `ServerName`，采用 rustls 默认 SNI 行为，不手工设置 ALPN。会话最多轮询 5 次，每次约 1 秒。错误后关闭连接。
+在同一 TCP 连接上进入 TLS 1.3。历史协商套件为 `TLS_AES_256_GCM_SHA384`。直接向 5090 发送普通 TLS ClientHello 会跳过第 5 节。以 `TunnelAddr` 为目标身份。使用 DNS 名称时可发送 SNI，此路径未指定 ALPN。握手超时后关闭连接，不能降级到明文。
 
-[Identity::from_pem 和 PinnedServerVerifier](crates/net-runtime/src/tls.rs) 区分以下输入。
+下表给出证书材料的常用文件名。文件名本身不在线上传输。
 
 | 文件 | 读取与校验 |
 |---|---|
-| `ca.pem` | 至少一个服务端信任锚，必须可加载进 RootCertStore |
-| `chain.pem` | 客户端叶证书在前，随后是签发链。代码要求至少两张证书 |
+| `ca.pem` | 至少一个独立核验的服务端信任锚 |
+| `chain.pem` | 客户端叶证书在前，随后是签发链。该互通组合使用至少两张证书 |
 | `key.pem` | 与客户端叶证书配对、可被密钥提供方加载的 PEM 私钥 |
 | `pin.sha256` | 完整服务端叶证书 DER 的 SHA-256，去首尾空白后恰好 64 个十六进制字符 |
 
@@ -282,10 +219,10 @@ def build_ysma(bridge_id, password, device_id, local_ip, prov_token, rand1, rand
 
 1. 对服务端发送的第一张证书的原始 DER 求 SHA-256，按 32 字节比较 pin。不匹配立即失败。PEM 文本、公钥 SPKI、客户端叶证书及 CA 都不是这里的摘要输入。
 2. pin 匹配后调用标准 WebPKI 验证器检查证书链、时间和服务器名称。普通证书名称错误不能仅凭 pin 放行。
-3. 标准证书验证失败时，兼容路径只接受严格解析的 X.509 v1 叶证书，无扩展和唯一 ID，并校验签名算法标识。要求部署的信任锚直接签发该叶证书，签发者名称相符，双方均在有效期内，CA 资格和密钥用途符合代码条件，并验证证书签名。该分支依赖预先核验的 pin 绑定身份，不依赖 DNS SAN。
+3. 标准证书验证失败时，兼容路径只接受严格解析的 X.509 v1 叶证书，无扩展和唯一 ID，并校验签名算法标识。要求部署的信任锚直接签发该叶证书，签发者名称相符，双方均在有效期内，非 v1 签发证书须具备 CA 资格，存在 KeyUsage 时须允许签发证书，并验证证书签名。该分支依赖预先核验的 pin 绑定身份，不依赖 DNS SAN。
 4. TLS 1.3 的握手签名仍须验证。旧证书适配不允许未知根、过期证书或错误的握手签名。
 
-[首次部署与轮换](3CX-Integration-Guide.md#trust)说明如何取得和复核指纹。早期 Python 日志中的 `TLS OK` 仅表示协商成功，不能用作本节的验证证据。
+[首次部署与轮换](3CX-Integration-Guide.md#trust)说明如何取得和复核指纹。早期实验日志中的 `TLS OK` 仅表示协商成功，不能用作本节的验证证据。
 
 ---
 
@@ -298,7 +235,7 @@ C→S  "LAPK"                                  （保活）
 C→S  "AUTH" + uint64 LE flags                 （flags & 1 = 支持 SRTP）
 ```
 
-当前 Rust 客户端发送 flags=0，完整帧为 `0c 00 f3 ff 41 55 54 48 00 00 00 00 00 00 00 00`。历史 Python 客户端发送 flags=1。收到 12 字节 `AUTH` 后保存对端能力位并转入 `Ready`。`peer_srtp()` 只读取 bit 0，不代表本地实现了对应媒体模式。
+TLS 内复用 RTP0 的会话发送 flags=0，完整帧为 `0c 00 f3 ff 41 55 54 48 00 00 00 00 00 00 00 00`。历史实验客户端发送 flags=1。收到 12 字节 `AUTH` 后保存对端能力位并转入 `Ready`。对端 bit 0 仅表示其声明的能力，实际媒体承载方式需要从媒体帧确认。
 
 ### 7.2 APDU 与 UDP 通道
 
@@ -310,7 +247,7 @@ payload = "APDU" + "sbc.<device_id 的 8 位小写hex>$<n>" + 0x00
 
 `n` 必须是非空 ASCII 十进制数字串。检查本次 device_id、分隔符和末尾 NUL，保留原始字节。客户端动作：
 
-1. 创建 UDP socket，`connect()` 到TCP 选中的同一 IPv4 和 TunnelPort；
+1. UDP 对端使用 TCP 已选中的 IPv4 和 TunnelPort。
 2. 把收到的 **整个 payload 原样** 作为 UDP 数据报发出；
 3. 等待回显：必须与发出的 payload 逐字节相同；
 4. 收到正确回显记 `UdpActive`。进入 Ready 后激活等待窗口为 3 秒，超时记 `UdpBlocked`，仍尝试注册。错误回显不能作为激活成功。
@@ -319,8 +256,8 @@ payload = "APDU" + "sbc.<device_id 的 8 位小写hex>$<n>" + 0x00
 
 ### 7.3 保活
 
-- 当前实现空闲 4500 ms 后发送 LAPK。TLS 或 UDP 收到 `PING` 时在对应通道返回四字节 `PONG`。
-- 服务端约 15 s 无数据会断开；客户端应在此前保活。
+- 空闲 4500 ms 后发送 LAPK。TLS 或 UDP 收到 `PING` 时在对应通道返回四字节 `PONG`。
+- 历史样本中服务端空闲约 15 秒后断开，客户端应在此前保活。
 
 ---
 
@@ -345,9 +282,9 @@ payload = "APDU" + "sbc.<device_id 的 8 位小写hex>$<n>" + 0x00
 
 ## 9. 媒体与控制通道
 
-当前 `probe_call_sbc` 和 `probe_call_app_tunnel` 共用 [call.rs](crates/net-runtime/src/call.rs) 的呼叫逻辑。`RTP0` 作为应用帧在 TLS 内复用，标签与 RTP 包之间还有 8 字节地址头。具体长度、字节序和示例见 [App Tunnel 媒体格式](3CX-App-Tunnel-Spec.md#media)。
+两种隧道都可以使用下述媒体格式。`RTP0` 作为应用帧在 TLS 内复用，标签与 RTP 包之间还有 8 字节地址头。具体长度、字节序和示例见 [App Tunnel 媒体格式](3CX-App-Tunnel-Spec.md#media)。
 
-历史资料中的 UDP 加密媒体、TLS exporter 和 `SALT` 属于另一条路径。当前客户端不靠它们完成探针通话。不要将 UDP 回显、对端 AUTH 能力位或 SIP 注册成功当作双向通话证据。
+历史资料中的 UDP 加密媒体、TLS exporter 和 `SALT` 属于另一条路径。此处仅讨论 TLS 内的 RTP0。不要将 UDP 回显、对端 AUTH 能力位或 SIP 注册成功当作双向通话证据。
 
 ---
 
@@ -381,11 +318,16 @@ Content-Length: 0
 2. 收到 `407 Proxy Authentication Required`，读取 `Proxy-Authenticate` 中的 `realm`、`nonce`（算法 MD5）。
 3. 用 **`EXT_AUTH_ID`**（不是分机号）计算 Digest：
 
-```python
-ha1 = md5(f"{EXT_AUTH_ID}:{realm}:{EXT_PASSWORD}")
-ha2 = md5(f"REGISTER:sip:{domain}")
-response = md5(f"{ha1}:{nonce}:{ha2}")
+以下 H 表示 MD5 输出的小写十六进制文本，冒号为实际分隔符。URI 必须与本次请求行一致。
+
+```text
+HA1 = H(EXT_AUTH_ID ":" realm ":" EXT_PASSWORD)
+HA2 = H("REGISTER:" URI)
+无 qop        response = H(HA1 ":" nonce ":" HA2)
+qop 为 auth   response = H(HA1 ":" nonce ":" nc ":" cnonce ":auth:" HA2)
 ```
+
+选择 `qop=auth` 时，认证头还要携带 qop、八位十六进制 nonce 计数 nc 和客户端随机值 cnonce。以下头部示例使用无 qop 的挑战。
 
 4. 发送第二个 REGISTER：`CSeq: 2`、新 branch、增加
 
@@ -406,9 +348,9 @@ Proxy-Authorization: Digest username="<EXT_AUTH_ID>", realm="<realm>", nonce="<n
 
 #### 10.4.1 续订和异常响应
 
-- 探针首次请求 `RegistrationTime` 指定的秒数，缺省 120。以响应中本机 Contact 的 expires 为准，缺少该参数或整份响应没有 Contact 时读取 Expires。存在 Contact 却没有匹配项时返回错误。有效期为 0 视为过期。
+- 首次注册请求使用 `RegistrationTime` 指定的秒数，缺省 120。以响应中本机 Contact 的 expires 为准，缺少该参数或整份响应没有 Contact 时读取 Expires。存在 Contact 却没有匹配项时返回错误。有效期为 0 视为过期。
 - 续订点为确认时间加有效期的 80%。423 只有在 Min-Expires 大于当前请求值时才允许调整一次。
-- 第一次 401 或 407 分别按相应挑战生成认证头。第 10.2 节例子仅适用于无 qop 的 407。带 qop 时见 [Digest 实现](crates/core-sip/src/digest.rs) 的 auth 分支。认证后再次挑战或 403 进入 Reconfigure。
+- 第一次 401 或 407 分别按相应挑战生成认证头。第 10.2 节例子仅适用于无 qop 的 407。带 qop 时按第 10.2 节的 auth 公式计算。认证后再次挑战或收到 403 时停止重复请求并核对凭据。
 
 ### 10.5 身份区分（关键）
 
@@ -426,7 +368,7 @@ INIT -> TCP_CONNECTED -> PRELUDE_OK -> TLS_OK -> TUNNEL_READY
 任意状态失败 -> CLOSE -> 退避重连
 ```
 
-探针一次进程仅尝试一个连接。以下退避时间属于上层建议。
+以下时间是互通测试使用的退避建议，不属于线上字段。
 
 1. 每次连接生成新的 `rand1/rand2` 与**新的 `device_id`**。
 2. prelude 失败（尤其 `LAPK` 后 EOF）后，至少间隔 **60 s** 再试。
@@ -459,20 +401,17 @@ INIT -> TCP_CONNECTED -> PRELUDE_OK -> TLS_OK -> TUNNEL_READY
 
 ---
 
-## 14. 参考实现入口
+## 14. 注册事务的报文关联
 
-按以下顺序跟踪 Rust 的一次注册。每步失败时停止当前尝试，不回退到明文或其他模式。
-
-| 步骤 | 实现 | 核对点 |
+| 阶段 | 应保持一致 | 应变化或重新核对 |
 |---|---|---|
-| 1 | [CLI run](crates/probe-cli/src/main.rs) | 解析账户、SBC 配置、指纹与 PEM |
-| 2 | [run_with_action / connect](crates/net-runtime/src/lib.rs) | 选择 SBC 适配器，解析 IPv4，取得出站本地地址 |
-| 3 | [Session::start / prelude](crates/core-transport/src/sbc.rs) | 构造新首包，接收 LAPK、可选 APDU 和 SSA0 |
-| 4 | [Identity::connect](crates/net-runtime/src/tls.rs) | 验证 mTLS，处理已缓存的挑战，发 LAPK 和 AUTH |
-| 5 | [Tunnel::run](crates/net-runtime/src/lib.rs) | 分别跟踪 Ready、UDP 状态和注册事务 |
-| 6 | [RegistrationMachine](crates/core-sip/src/registration.rs) | 挑战、续订、注销，检查 Offline |
+| 首次 REGISTER → 407 | Call-ID、CSeq、Via branch | 从挑战中读取 realm、nonce 及可选 qop |
+| 407 → 带认证的 REGISTER | Call-ID、From tag、分机身份、请求 URI | 生成新 branch，CSeq 加一，填入 Proxy-Authorization |
+| 带认证的 REGISTER → 200 | 匹配当前事务 | 从本机 Contact 确认有效期 |
+| 续订 | 本机绑定地址 | 更新 CSeq、branch 和确认后的到期时间 |
+| 注销 | 指定本机 Contact | 请求期限为 0，核对最终响应和绑定状态 |
 
-端到端本地回归可运行 `cargo test --locked -p net-runtime mutual_tls_udp_digest_two_renewals_and_local_logout`。历史对照见[成功注册摘录](examples/3cxsbc/mvp/logs/04-register-200ok.log.txt)。
+[成功注册](examples/3cxsbc/mvp/logs/04-register-200ok.log.txt)与[注销](examples/3cxsbc/mvp/logs/05-unregister-200ok.log.txt)来自两次独立运行。不同运行之间不能靠 CSeq 串联事务。
 
 ---
 
@@ -500,50 +439,42 @@ rand1=0xdeadbeef rand2=0x0badf00d ysma_arg=0x9e6b75af  ->  13dae798d3975e45
 
 `T`（256 字节，用于 `ysma_arg`）：
 
-```python
-T = bytes.fromhex(
-    "2c092eb8151e5ce74f07a6edad485b7bd4b71063552dbe82766ba97764b3fbb1"
-    "177d0c6579f63d269c729f39b591c6b63ad7aee152b296a13f6720cb44978b37"
-    "8f02246ed19acc593e11bbe21f69c3d03138eeac2503eace86e9139440040ae0"
-    "90585dbf14838ac7f3f42732d6570654b970ab4bc0c1ef456a2bc2014e4374c8"
-    "5346d5193b89340d992ae80085d24c21ffec7c6841c9359b8cfe36c47892d81d"
-    "1c56f55a621a5173b4426688a7336d844daf0ecade30dfbc28f29d0580e5477f"
-    "a4cff70850955ea02f7587b0818ebd610bfaddda60dc23c5987edb4aaafca329"
-    "5f1b2216cde6f1baa8e4fdf9716c6fd3ebd9a57a0f8d9e93f018a2123c49e3f8"
-)
+```text
+2c092eb8151e5ce74f07a6edad485b7bd4b71063552dbe82766ba97764b3fbb1
+177d0c6579f63d269c729f39b591c6b63ad7aee152b296a13f6720cb44978b37
+8f02246ed19acc593e11bbe21f69c3d03138eeac2503eace86e9139440040ae0
+90585dbf14838ac7f3f42732d6570654b970ab4bc0c1ef456a2bc2014e4374c8
+5346d5193b89340d992ae80085d24c21ffec7c6841c9359b8cfe36c47892d81d
+1c56f55a621a5173b4426688a7336d844daf0ecade30dfbc28f29d0580e5477f
+a4cff70850955ea02f7587b0818ebd610bfaddda60dc23c5987edb4aaafca329
+5f1b2216cde6f1baa8e4fdf9716c6fd3ebd9a57a0f8d9e93f018a2123c49e3f8
 ```
 
 `SMALL_A`（64 字节）：
 
-```python
-SMALL_A = bytes.fromhex(
-    "2a22320b0f1d11200b063112333b3e0219362b1f2309240f3d162437332a1808"
-    "0109152b212a23291238032520290233052906220d1a2a111b111f222a280e39"
-)
+```text
+2a22320b0f1d11200b063112333b3e0219362b1f2309240f3d162437332a1808
+0109152b212a23291238032520290233052906220d1a2a111b111f222a280e39
 ```
 
 `SMALL_B`（64 字节）：
 
-```python
-SMALL_B = bytes.fromhex(
-    "1c0824370409150216193a1d3d390838062c1b0e29322e02253b09212c1c1d05"
-    "03111b2c3a1c200e361f0d081c3009372c3937211c1f172320213d301d150304"
-)
+```text
+1c0824370409150216193a1d3d390838062c1b0e29322e02253b09212c1c1d05
+03111b2c3a1c200e361f0d081c3009372c3937211c1f172320213d301d150304
 ```
 
 `BIG`（256 字节，8 组 × 32 项）：
 
-```python
-BIG = bytes.fromhex(
-    "282c2e383606123d1a031721313b0e1816010d291b23333e192b251f303a0539"
-    "2521203718220d2a0e24031a0f0915301c1b17013204231f2b2c05292e362811"
-    "17031c31301d080b3e012a110d04223d3921203a251516183b3738330512281a"
-    "1911060b360f223a30011f382b04201223173e2e0d393229021b311a0e280315"
-    "363e122439193208330d1a020625043705180f221d173b38301f2e0b1628313d"
-    "39242c3a2305183d28061932150e2a171d043e2e161a220b2b0f3b011131211b"
-    "0f1638252408333d1532302002030b040e2b09193e3a3b18121d1b362e280131"
-    "33240d0636322c081918380f1a3b3a1601123e2b3705293117250b021c092e23"
-)
+```text
+282c2e383606123d1a031721313b0e1816010d291b23333e192b251f303a0539
+2521203718220d2a0e24031a0f0915301c1b17013204231f2b2c05292e362811
+17031c31301d080b3e012a110d04223d3921203a251516183b3738330512281a
+1911060b360f223a30011f382b04201223173e2e0d393229021b311a0e280315
+363e122439193208330d1a020625043705180f221d173b38301f2e0b1628313d
+39242c3a2305183d28061932150e2a171d043e2e161a220b2b0f3b011131211b
+0f1638252408333d1532302002030b040e2b09193e3a3b18121d1b362e280131
+33240d0636322c081918380f1a3b3a1601123e2b3705293117250b021c092e23
 ```
 
 ---

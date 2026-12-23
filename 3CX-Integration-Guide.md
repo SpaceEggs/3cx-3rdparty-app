@@ -1,201 +1,134 @@
-# macOS 3CX 客户端联调指南
+# 3CX 隧道联调与报文判读
 
-**先用离线探针确认账户，再核实目标 Tunnel 证书，最后在测试分机上注册。** 本文按仓库 `12e74e0` 的 [CLI](crates/probe-cli/src/main.rs) 编写。第 1 节不访问 PBX。第 3 节起会改变 PBX 注册状态，第 4 节会发起或接听真实呼叫。请使用获授权的测试分机及内部测试号码。
+按连接阶段定位问题。每个阶段只证明对应的协议状态。收到 `SSA0 01` 表示允许切换到 TLS，收到 `AUTH` 表示隧道控制通道就绪，匹配本机 REGISTER 的有效 `200 OK` 才表示分机已注册。
 
-| 已有材料 | 应走的路径 |
-|---|---|
-| 分机配置或开通二维码 | [App Tunnel](3CX-App-Tunnel-Spec.md)，无需 SBC 配置 |
-| 另有独立下发的 Bridge 配置 | [SBC Tunnel](3CX-SBC-Interop-Spec.md)，显式指定 `--sbc` |
-| 只有客户端证书、私钥、CA 和分机配置 | 可以完成离线解析，联网前还要核实服务端叶证书或可信指纹 |
-| 想核对历史注册和注销 | [MVP 与测试记录](examples/3cxsbc/mvp/README.md) |
+本文描述 IPv4、TLS 1.3 和 TLS 内复用 RTP0 的互通路径。端口、超时及证书兼容条件以本文所述组合为准。请在获授权的测试环境核验。
 
-## 1. 离线准备
+## 1. 先确定身份和端点
 
-使用已安装 Rust/Cargo、Python 3、OpenSSL 和 macOS 编译工具的开发机。在仓库根目录的同一个 zsh 或 bash 会话执行。首次编译可能需要下载依赖，已有缓存时可给 Cargo 增加 `--offline`。
+| 检查项 | [App Tunnel](3CX-App-Tunnel-Spec.md) | [SBC Tunnel](3CX-SBC-Interop-Spec.md) |
+|---|---|---|
+| 隧道凭据 | 分机配置中的 TunnelPass、EXTGUID | 独立 Bridge 配置中的 ID、Password、ProvLink |
+| TCP 目标 | PBXPublicAddr 或 PBXLocalAddr，TunnelPort | TunnelAddr、TunnelPort |
+| 首包尾部 | `localhost` 和动态 client_id | 32 字节小写十六进制 token 摘要及 NUL |
+| APDU 标识 | `clnt.<client_id>` | `sbc.<device_id>` |
+| SIP 域 | 选定的 PBX 地址 | PbxSipIP |
+| SIP 认证 | AuthID、AuthPass | 同左 |
 
-```sh
-umask 077
-lab="$HOME/.3cx-lab"
-mkdir -p "$lab"
-chmod 700 "$lab"
-cargo run --locked -p probe-cli -- --help
-cargo test --locked -p core-account -p core-transport -p core-sip -p core-media -p audio-engine -p net-runtime -p probe-cli
-```
+同一 PBX 的开通服务、隧道端点、SIP 注册域和 SDP 媒体端点可以不同。分机号用于地址，AuthID 用于 Digest，TunnelPass 或 Bridge Password 用于首包。应分别核对字段来源。
 
-将本人获授权的分机配置放到 `$lab/account.3cxconfig`。二维码请通过可信的开通入口获取文件，CLI 不会下载链接。配置、二维码、开通链接和原始日志均可能包含凭据。保持在仓库外，每个输入文件最多 1 MiB。
-
-```sh
-cargo run --locked -p probe-cli -- "$lab/account.3cxconfig"
-```
-
-以下是合成账户的**离线预期输出**。
-
-```text
-mode=app_tunnel extra_sbc=false independent=verified configured=true network=false
-```
-
-- `configured=true` 说明能构造 AppTunnelConfig。`independent=verified` 是程序固定标签。本次是否联网看 `network=false`。
-- `configured=false` 也可能返回退出码 0。先核对 EXTGUID、UseTunnel 和 TunnelPass。`error=account` 则先核对 XML、CryptoVersion、必填字段和端口。
-- 没有真实账户时运行 `cargo test --locked -p probe-cli --test redaction`。它使用合成配置覆盖两个 configured 分支以及非法端口，不读取本机账户。
+分机二维码可指向 HTTPS 开通链接。在已核对的分机配置中未发现可信 Tunnel 叶证书指纹字段。HTTPS 连接验证的是开通服务身份，无法据此推断官方客户端如何建立 Tunnel 信任。
 
 <a id="trust"></a>
-## 2. 建立 Tunnel 服务端信任
+## 2. 服务端证书与客户端身份
 
-### 2.1 先确认来源
+### 2.1 首次信任
 
-从 PBX 管理员或已认证的部署渠道取得**目标隧道实际使用的服务端叶证书**，或由管理员独立确认的完整叶证书 SHA-256。核对环境、主机、TunnelPort 和当前证书有效期。请勿索取服务端私钥。Web 管理站的 HTTPS 证书不一定与 Tunnel 相同。
+通过已认证的管理渠道取得目标 Tunnel 实际使用的服务端叶证书或其 SHA-256 指纹，核对所属部署、端点和有效期。握手中观察到的证书只能作为候选值，需与独立来源核对。若没有可信来源，无法仅凭客户端证书、私钥、CA 或分机配置推导出可信 pin。
 
-如果只拿到网络握手中展示的证书，可把它当作候选值交由管理员通过独立渠道核对。仅靠同一次连接不能确认首次信任。没有可信来源时停在离线阶段。端口 5090 需要先完成协议前导，直接用普通 TLS 工具连接该端口不能代替前导。
+| 材料 | 在握手中的作用 |
+|---|---|
+| 服务端信任锚 | 验证服务端证书的签发关系 |
+| 服务端叶证书指纹 | 将当前连接绑定到已核实的完整叶证书 |
+| 客户端证书链 | 向服务端发送客户端叶证书和签发链，叶证书在前 |
+| 客户端私钥 | 对握手上下文签名，私钥本身不发送 |
 
-历史 Python 脚本没有验证服务端。未找到当年首次生成部署 pin 的完整操作记录。下面给出可复核的部署流程。当前项目没有从二维码取得可信 pin 的步骤，也没有可以跨 PBX 默认复用的指纹。
+### 2.2 指纹计算与比较
 
-### 2.2 文件清单
+1. 取目标 Tunnel 服务端证书链第一张证书。若来源是 PEM，仅解码对应证书块的 Base64，得到完整 DER。若来源是 TLS Certificate 消息，只取第一项的证书字节，排除长度字段和每项扩展。
+2. 计算 `SHA-256(leaf_certificate_DER)`，得到 32 字节。输入包含证书签名。仅取公钥 SPKI、待签名部分、整条证书链或 PEM 文本都会得到不同结果。
+3. `pin.sha256` 表示摘要的文本形式。每字节两位十六进制，保留前导零，共 64 个字符。读取时可去除首尾空白，拒绝内部空格、冒号和算法前缀。
+4. 将可信 pin 解码成 32 字节，与握手叶证书的摘要做恒定时间比较。匹配后继续检查证书链、身份及握手签名。任一必需检查失败均终止连接。
 
-| 放在 `$lab` 下的文件 | 内容 | CLI 参数 |
+### 2.3 验证与轮换
+
+普通证书检查签发链、证书有效期及目标名称。对缺少 SAN 的旧版 X.509 v1 证书，仅在预先固定指纹、受信 CA 直接签发及其他限定条件均满足时使用兼容路径，详见 [SBC 规范第 6 节](3CX-SBC-Interop-Spec.md)。服务端还需请求客户端认证。
+
+即使公钥未变，续签也可能改变证书序列号、有效期和签名，导致整证书摘要变化。轮换前独立核验新叶证书及信任锚，按目标端点切换预期值，重新验证握手、注册和注销。不要遇到不匹配就自动覆盖已有 pin。
+
+## 3. TCP 前导和 TLS 边界
+
+```text
+方向      承载       载荷或事件
+C → S     TCP        YSMA
+C → S     TCP        CSR0 01
+S → C     TCP        LAPK
+S → C     TCP        [可选 APDU]
+S → C     TCP        SSA0 01
+C ↔ S     同一连接   TLS 1.3 双向认证
+C → S     TLS        LAPK、AUTH（分为两帧）
+S → C     TLS        AUTH，可伴随 APDU
+```
+
+- 前导头为两个小端 16 位整数，长度与反码异或应为 `0xffff`。长度包含标签，不含四字节帧头。
+- `05 00 fa ff 53 53 41 30 01` 是完整的 SSA0 确认帧。精确消费 9 字节，在同一连接上切换协议。不得把后续 TLS 字节继续交给前导解码器。
+- 若在 LAPK 后收到 APDU，先校验本次会话标识并缓存，继续等待 SSA0。TLS 认证成功后处理缓存的挑战。收到 APDU 本身不允许提前切换 TLS。
+- 直接向通常使用的 5090 端口发 TLS ClientHello 会缺少前导。若此时对端断开，应先检查前导顺序。
+
+## 4. 分离隧道认证与 UDP 激活
+
+`AUTH` 的载荷长度为 12，包含四字节标签和小端 64 位能力值。收到有效 AUTH 后控制通道就绪。UDP 激活另行判断，两个事件的先后顺序可以变化。
+
+UDP 目标与 TCP 对端使用相同 IPv4 和端口。回送完整 APDU 载荷，包括标签、标识、计数和结尾 NUL，去掉 TCP 帧头。收到的数据报须与发出内容逐字节相同。新挑战使旧回显失效。
+
+| AUTH | UDP 回显 | 判读 |
 |---|---|---|
-| `ca.pem` | 可验证 Tunnel 服务端的信任锚，至少一张 | `--ca` |
-| `chain.pem` | 客户端叶证书在前，随后是签发链，至少两张 | `--chain` |
-| `key.pem` | 匹配客户端叶证书的未加密 PEM 私钥，限制当前用户读取 | `--key` |
-| `pin.sha256` | 服务端叶证书完整 DER 的 SHA-256，64 个十六进制字符，无冒号、前缀或内部空格 | `--pin-file` |
-| `sbc.conf` | 仅 SBC 使用的完整配置，含结束标记 | `--sbc` |
+| 未收到 | 正确 | UDP 已连通，继续等 AUTH |
+| 已收到 | 正确 | 可进入注册阶段 |
+| 已收到 | 错误或超时 | 记录 UDP 未激活。参考等待窗口为 3 秒，随后仍可通过 TLS 注册 |
+| 未收到 | 未收到 | 检查 TLS 后首批帧、挑战身份和连接是否关闭 |
 
-`ca.pem` 和 `chain.pem` 的用途不同。即使客户端链中包含 CA，也需核实该 CA 是否被授权验证目标 Tunnel。客户端证书、私钥、CA 和分机密码不能推导出服务端叶证书摘要。
+UDP 回显验证的是数据报往返能力。TLS 内的 RTP0 还需单独验证地址头、SDP 端点及双向媒体。
 
-### 2.3 从已核验的单张 PEM 生成 pin
+## 5. SIP 注册、续订和注销
 
-如果管理员已通过可信渠道给出符合格式的 pin，可直接保存到上述文件并跳过生成。否则将已核验的单张服务端叶证书保存为 `$lab/tunnel-server-leaf.pem`，执行以下命令。
-
-```sh
-openssl x509 -in "$lab/tunnel-server-leaf.pem" -noout -subject -issuer -dates
-python3 scripts/pin_from_leaf.py "$lab/tunnel-server-leaf.pem" -o "$lab/pin.sha256"
-openssl x509 -in "$lab/tunnel-server-leaf.pem" -noout -fingerprint -sha256
-cat "$lab/pin.sha256"
-chmod 600 "$lab"/{account.3cxconfig,ca.pem,chain.pem,key.pem,pin.sha256}
-```
-
-对照最后两项输出时去掉 OpenSSL 的算法前缀和冒号，忽略大小写。[生成工具](scripts/pin_from_leaf.py)只转换、计算和写入摘要，不能确认来源、名称、签发关系或证书角色。它拒绝覆盖现有文件。不要对 PEM 文件文本直接运行 shasum。
-
-**轮换。** 先确认 PBX 的换证计划和新证书来源，用 `-o "$lab/next.sha256"` 单独生成新值。到切换窗口后用新值作为 `--pin-file` 单独测试，确认 `TlsVerified`、`Registered` 和 `Offline` 后再更新部署文件并重启客户端。如果 CA 同时变更，独立核验新信任锚。当前每个 Identity 只接受一个 pin，指纹不匹配时不要自动学习或覆盖。
-
-### 2.4 macOS 桌面端
-
-[桌面壳](hosts/desktop/macos/shell/src/main.rs)从以下目录一次读取四份身份材料，CLI 的 `$lab` 与桌面目录相互独立。
+以下是从 [04 注册记录](examples/3cxsbc/mvp/logs/04-register-200ok.log.txt)提取的事务顺序。每条 SIP 消息均由 `Sip0` 承载。
 
 ```text
-`/Library/Application Support/com.thirdparty.softphone/tunnel-identity/
-    ca.pem
-    chain.pem
-    key.pem
-    pin.sha256
+C → S  REGISTER       CSeq 1
+S → C  407            Proxy Authentication Required
+C → S  REGISTER       CSeq 2，携带 Digest
+S → C  200 OK         CSeq 2 REGISTER，Contact expires=3600
+S → C  NOTIFY         Event: message-summary
 ```
 
-目录不存在时桌面端可以离线运行。目录存在但缺文件、使用符号链接或 pin 格式错误时，身份读取会失败。先在私有目录准备完整文件，再部署到上述位置。建议目录权限 700、文件 600。当前桌面配置共用一个 server_pin，切换到其他 PBX 前需核对其证书身份。账户配置通过桌面导入流程加载。
+先核对 Call-ID、CSeq 方法与序号、Via branch，再解释状态码。不要把响应其他事务的 200 当成注册成功。
 
-## 3. 注册、续订和注销
-
-以下函数定义只准备参数，调用时才联网。首次编译设备版使用 `device-audio`，普通注册探针不要求音频设备。
-
-```sh
-probe_3cx_lab() {
-  cargo run --locked -p probe-cli -- "$lab/account.3cxconfig" \
-    --ca "$lab/ca.pem" --chain "$lab/chain.pem" \
-    --key "$lab/key.pem" --pin-file "$lab/pin.sha256" "$@"
-}
-```
-
-按实际模式**选一条**。`--renewals 0` 在首次注册确认后即发起注销，适合先查证书与认证。
-
-```sh
-# App Tunnel
-probe_3cx_lab --renewals 0
-```
-
-```sh
-# SBC Tunnel
-probe_3cx_lab --sbc "$lab/sbc.conf" --renewals 0
-```
-
-典型成功顺序如下，属于判读示例。UDP 激活与 Ready 的先后次序可变。
-
-```text
-Connected → PreludeAccepted → TlsVerified → Ready → UdpActive
-→ Registering → Registered → Deregistering → Offline
-```
-
-实际输出每行带 `event=`。`UdpBlocked` 允许继续尝试注册。核对 PBX 上本机 Contact 已移除，其他终端不受影响。若要测试续订，将同一条命令的 0 改为 2，确认两次 `Renewed`。默认也为 2。若 PBX 授予 3600 秒有效期，第一次续订约在 48 分钟后，避免误判为卡住。
-
-正常完成返回 0。一般错误返回 1。中断后若正常收尾且停止标志已置位则返回 130。强制退出或网络中断后须单独核对残留绑定。
-
-## 4. 呼叫和双向媒体
-
-先确认测试目的地。设置 `peer` 为另一台受控测试终端的内部分机号，避免外呼。以下示例使用 App Tunnel。外呼也可追加 `--sbc "$lab/sbc.conf"`。当前来电分支固定调用 `probe_incoming_app_tunnel`，不要将 `--sbc` 和 `--wait-incoming` 混用。
-
-```sh
-# 设置为已确认的内部测试号码后再运行
-probe_3cx_lab --dial "${peer:?请先设置测试分机 peer}" --duration 12 --hold-after 5
-```
-
-默认使用测试音频输入，不读麦克风。第一次先验证 `Calling`、`Answered`、`Held`、`Resumed`、`CallEnded` 和 `Offline`，再启用真实设备。需要验证电话菜单时可另对获授权的测试 IVR 使用 `--dtmf '12#'`。
-
-```sh
-cargo run --locked -p probe-cli --features device-audio -- --list-audio-devices
-probe_3cx_audio() {
-  cargo run --locked -p probe-cli --features device-audio -- "$lab/account.3cxconfig" \
-    --ca "$lab/ca.pem" --chain "$lab/chain.pem" --key "$lab/key.pem" \
-    --pin-file "$lab/pin.sha256" --live-audio "$@"
-}
-probe_3cx_audio --dial "${peer:?请先设置测试分机 peer}" --duration 30
-```
-
-macOS 需允许运行探针的应用使用麦克风。核对默认输入与输出设备，双方使用耳机分别读出不同短句，再请对方复述。下一轮换方向，从另一分机发起呼叫。
-
-```sh
-# 出现 WaitingIncoming 后拨入，探针会自动接听
-probe_3cx_audio --wait-incoming 60 --duration 30
-```
-
-```sh
-# 单独验证拒接
-probe_3cx_lab --wait-incoming 60 --reject 486
-```
-
-| 参数 | 范围与含义 |
+| 响应 | 处理 |
 |---|---|
-| `--dial` | 1–64 个 ASCII 字母、数字或 `*#+.-_`，与等待来电互斥 |
-| `--duration` | 1–60 秒，外呼默认 3，来电接听默认 5 |
-| `--hold-after` | 外呼接通后第几秒保持，至少 1 且小于通话时长，保持 1 秒 |
-| `--wait-incoming` | 1–120 秒，等待一次 INVITE |
-| `--reject` | 486 或 603，拒接不产生通话媒体摘要 |
-| `--live-audio` | 需编译 device-audio，使用默认硬件。单独编译功能不会开启麦克风输入 |
+| 401 | 从 WWW-Authenticate 读取挑战，下一次请求带 Authorization |
+| 407 | 从 Proxy-Authenticate 读取挑战，下一次请求带 Proxy-Authorization |
+| 再次挑战或 403 | 停止重复认证，核对 AuthID、AuthPass、realm 和请求 URI。见 [03 失败对照](examples/3cxsbc/mvp/logs/03-register-403.log.txt) |
+| 423 | Min-Expires 大于请求值时，按新下限调整一次 |
+| 注册 200 | 匹配本机 Contact，优先取其 expires。缺少该参数时读 Expires。若存在其他 Contact 却没有本机项，不能据其他终端的期限确认注册 |
+| 注销 200 | 确认对应有效期为 0 的请求，再核对本机绑定已移除，其他终端的绑定应保留 |
 
-呼叫分支不使用注册探测的续订次数。检查 `call_summary` 的 codec、tx_packets、rx_packets、rx_lost、rx_jitter_ms、rx_audible_frames、rx_status、dtmf_sent 和 hold_cycles。两端有包却无声时检查静音、设备路由、SDP 方向和解码。只有对端实际听见并复述，才能确认该方向的人声通过。
+以确认时间为起点，按有效期的 80% 发起续订。授予 3600 秒时约在第 2880 秒续订。未收到新确认前仍受原期限约束。注销针对本机 Contact，见[独立注销记录](examples/3cxsbc/mvp/logs/05-unregister-200ok.log.txt)。
 
-## 5. 按最后一个成功事件定位
+## 6. 呼叫与双向媒体验收
 
-| 停止位置或报错 | 下一步 |
+| 阶段 | 观察内容 | 通过条件 |
+|---|---|---|
+| 建立对话 | INVITE、临时响应、最终 2xx、ACK | 双方对话标识一致，最终响应与 INVITE 匹配 |
+| 协商媒体 | SDP 的连接地址、音频端口、方向、载荷类型和编码映射 | 两端对发送与接收方向、编码及采样时钟的理解一致 |
+| 传送媒体 | TLS 内 RTP0 地址头、RTP 序号、时间戳和 SSRC | 地址与协商目标一致，按流统计收发、乱序、丢包和抖动 |
+| 验证人声 | A、B 分别说出不同短句，对方复述 | 两个方向都能辨认，分别记录结果 |
+| 保持和恢复 | re-INVITE 的 SDP 方向与恢复后的流量 | 保持期间行为符合协商，恢复后双向有声 |
+| DTMF | 协商的事件载荷类型、接收侧动作 | 每次按键只触发一次预期动作 |
+| 结束对话 | BYE 与匹配的 200 | 对话和媒体资源释放，长期注册仍可续订 |
+
+媒体帧字段及长度算例见 [App Tunnel 第 6 节](3CX-App-Tunnel-Spec.md#media)。每个方向分别检查采集、编码、发送、接收、解码和播放。接收有包但没有可辨认人声时，继续检查载荷映射、静音、媒体方向与输出路由。
+
+## 7. 按最后成功阶段定位
+
+| 最后确认的状态 | 下一项检查 |
 |---|---|
-| `file_read`、`file_size`、`pin`、`identity` | 检查路径、1 MiB 上限、pin 格式、客户端链顺序和私钥格式。输入错误可能发生在联网前 |
-| `Endpoint`、`Connect` | 确认第一个 IPv4 解析结果、路由、TCP 端口和防火墙 |
-| Connected 后 `Prelude` | 检查模式、首包长度、设备 ID、密码字段和可选早期 APDU。此时还没完成 TLS |
-| PreludeAccepted 后 `Certificate` | 核对 Tunnel 叶证书与 pin、服务端 CA、系统时间、名称和服务端是否请求客户端证书。v1 直接签发条件见 SBC 规范第 6 节 |
-| `Tls` | 检查是否在正确边界升级、TLS 版本、握手超时、客户端密钥与证书是否匹配 |
-| TlsVerified 后未 Ready | 检查 AUTH 长度、APDU 标识和对端是否已关闭。禁止回退明文 |
-| `UdpBlocked` | 检查同一 IPv4 和端口、NAT、回显字节及尾 NUL。另看是否 Registered |
-| Registering 后 `Reconfigure` | 对照 PBX 的认证结果。407 是挑战，认证后 403 时核对分机 AuthID 和 AuthPass。不要反复重试错误凭据 |
-| Registered 后无声 | 确认已实际接通，区分测试音与硬件输入，比较两端计数和人声听感 |
-| `Control` 或 `Timeout` | 记录最后事件，检查对端断开、设备打开错误和响应期限。单一错误名不足以定位根因 |
+| TCP 已连接，未收到 LAPK | 首包类型、长度反码、端点及模式 |
+| 收到 LAPK，未收到 SSA0 | 早期 APDU、设备标识复用、构建字及对端关闭 |
+| 收到 SSA0，TLS 未完成 | 前导边界、TLS 版本、pin、信任链、时间、名称、客户端证书请求和握手签名 |
+| TLS 已完成，未收到 AUTH | TLS 内 LAPK 与 AUTH 是否分别成帧、能力值长度、挑战标识 |
+| 隧道就绪，注册未确认 | Sip0 封装、事务匹配、Digest 身份及本机 Contact |
+| 注册成功，呼叫未接通 | INVITE 的目标 URI、最终响应及 ACK |
+| 已接通，仅单向有声 | 沿缺失方向对比两端 SDP、RTP0 目标、收发计数和播放结果 |
 
-## 6. 可共享的验收记录
-
-使用下表为每次测试单独留档。只保存事件、计数和匿名代号。不要上传原始帧、开通链接、域名、真实号码、认证头、密钥、令牌或带账户信息的截图。
-
-| 项目 | 填写内容 |
-|---|---|
-| 环境 | UTC 时间、Git 提交、客户端构建、macOS 和 PBX 精确版本、内网或外网 |
-| 配置 | App 或 SBC、文件或扫码、证书核验来源类别、是否发生轮换 |
-| 注册 | 事件顺序、授予时长、续订次数、注销结果、其他 Contact 是否保留 |
-| 通话 | A→B 或 B→A、应答及挂断方、编解码、设备或测试音、保持及 DTMF 结果 |
-| 媒体 | 两端分别记录收发、丢包、抖动、有声帧，分别确认 A 听见 B 和 B 听见 A |
-| 结论 | 已验证范围、未验证项、最后事件、错误类别、退出码和清理结果 |
-
-[已有证据](examples/3cxsbc/mvp/README.md)区分了历史 PBX 实验、Git 提交说明和本地环回测试。请为新的实机结果创建独立记录，保留原始证据的归属。
+实测记录应注明 PBX 精确版本、隧道模式、网络环境、时间、最后确认的报文、有效期、两端媒体统计及清理结果。共享记录只保留必要字段，移除真实地址、账号、配置链接、认证头、设备标识及原始载荷。

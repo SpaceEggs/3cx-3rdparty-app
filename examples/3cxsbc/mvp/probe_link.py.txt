@@ -1,0 +1,150 @@
+# Historical SBC source, sanitized. See README.md. No server verification in this experiment.
+if __name__ == "__main__":
+    raise SystemExit("Archive only. Use the Rust probe with verified TLS instead.")
+"""Fetch a 3CX SBC provisioning link and drive the minimal tunnel MVP.
+
+Usage:
+  python3 probe_link.py --link 'https://host/sbc/<key>' --parse-only
+  python3 probe_link.py --link '...' [--register] [--device-id 0x...]
+
+The fetched config is stored next to this script with mode 0600; the tunnel
+password is never printed. Without --register the probe stops after the
+APDU/UDP activation, so no SIP registration state is created on the PBX.
+"""
+import argparse
+import hashlib
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MVP = HERE / "minimal_3cx_tunnel_client.py"
+CERT_DIR = HERE / "identity"
+CONF = HERE / "provisioned.conf"
+KNOWN_LIVE_DEVICE_ID = 0
+
+
+def fetch(link: str) -> str:
+    req = urllib.request.Request(link, headers={"User-Agent": "3CXSBC/20.0.176"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        body = resp.read()
+        print(f"GET {link.split('?')[0][:80]}... -> HTTP {resp.status}, {len(body)} bytes, "
+              f"ctype={resp.headers.get('content-type')}")
+    return body.decode("utf-8", "replace")
+
+
+def parse_conf(text: str) -> dict:
+    if "# End of 3CX SBC config file" not in text:
+        raise SystemExit("not an SBC config: end marker missing")
+    bridge = re.search(r"^\[Bridge/([^\]]+)\]", text, re.M)
+    if not bridge:
+        raise SystemExit("no [Bridge/...] section")
+
+    def key(name: str, default=None):
+        m = re.search(rf"^{name}\s*=\s*([^#\r\n]+)", text, re.M)
+        if not m:
+            return default
+        return m.group(1).strip().strip('"')
+
+    prov = key("ProvLink")
+    return {
+        "bridge_id": int(bridge.group(1)),
+        "password": key("Password", ""),
+        "tunnel_addr": key("TunnelAddr", ""),
+        "tunnel_port": int(key("TunnelPort", "5090")),
+        "security_mode": int(key("SecurityMode", "1")),
+        "pbx_sip": key("PbxSipIP", "") or key("TunnelAddr", ""),
+        "prov_link": prov,
+        "prov_token": prov.rsplit("/", 1)[-1] if prov else "",
+    }
+
+
+def local_ip_for(host: str, port: int) -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((host, port))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--link")
+    src.add_argument("--config-file")
+    ap.add_argument("--parse-only", action="store_true")
+    ap.add_argument("--register", action="store_true", help="also send REGISTER and handle 407")
+    ap.add_argument("--device-id", type=lambda s: int(s, 0))
+    ap.add_argument("--sip-user")
+    ap.add_argument("--sip-auth-id")
+    ap.add_argument("--sip-auth-pass")
+    ap.add_argument("--user-agent", default="3CXSBC/20.0.176")
+    ap.add_argument("--ysma-tail-hex", default="6400009400000000")
+    ap.add_argument("--register-expires", type=int)
+    ap.add_argument("--local-ip")
+    ap.add_argument("--timeout", type=float, default=6.0)
+    args = ap.parse_args()
+
+    text = Path(args.config_file).read_text(encoding="utf-8") if args.config_file else fetch(args.link)
+    cfg = parse_conf(text)
+    print("bridge_id=%d tunnel=%s:%d security_mode=%d prov_token=%s... (%d chars)" % (
+        cfg["bridge_id"], cfg["tunnel_addr"], cfg["tunnel_port"],
+        cfg["security_mode"], cfg["prov_token"][:4], len(cfg["prov_token"])))
+    print("password_len=%d pbx_sip=%s" % (len(cfg["password"]), cfg["pbx_sip"]))
+    if cfg["security_mode"] != 1:
+        print("WARN security_mode != 1: MVP only implements TLS")
+    if args.parse_only:
+        return 0
+
+    device_id = args.device_id
+    if device_id is None:
+        while True:
+            device_id = random.getrandbits(32)
+            if device_id != KNOWN_LIVE_DEVICE_ID:
+                break
+    host = cfg["tunnel_addr"]
+    port = cfg["tunnel_port"]
+    lip = args.local_ip or local_ip_for(host, port)
+    print("device_id=0x%08x local_ip=%s" % (device_id, lip))
+
+    cmd = [
+        sys.executable, str(MVP),
+        "--host", host, "--port", str(port),
+        "--cert", str(CERT_DIR / "client-cert.pem"),
+        "--key", str(CERT_DIR / "client-key.pem"),
+        "--chain-cert", str(CERT_DIR / "client-ca.pem"),
+        "--prov-token", cfg["prov_token"],
+        "--password", cfg["password"],
+        "--bridge-id", str(cfg["bridge_id"]),
+        "--device-id", hex(device_id),
+        "--local-ip", lip,
+        "--enable-udp-activation",
+        "--batch-post-tls",
+        "--wait-udp-before-sip",
+        "--timeout", str(args.timeout),
+        "--ysma-tail-hex", args.ysma_tail_hex,
+        "--user-agent", args.user_agent,
+    ]
+    if args.register:
+        cmd += [
+            "--send-test-register",
+            "--sip-domain", cfg["pbx_sip"],
+            "--sip-user", args.sip_user or str(cfg["bridge_id"]),
+            "--digest-auth-id", args.sip_auth_id or str(cfg["bridge_id"]),
+            "--digest-auth-pass", args.sip_auth_pass or cfg["password"],
+        ]
+        if args.register_expires is not None:
+            cmd += ["--register-expires", str(args.register_expires)]
+
+    print("RUN", " ".join(cmd[:2] + cmd[2:6] + ["..."]))
+    return subprocess.call(cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

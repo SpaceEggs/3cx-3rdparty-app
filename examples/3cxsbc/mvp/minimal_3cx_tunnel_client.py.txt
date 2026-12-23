@@ -1,0 +1,736 @@
+# Historical SBC source, sanitized. See README.md. No server verification in this experiment.
+if __name__ == "__main__":
+    raise SystemExit("Archive only. Use the Rust probe with verified TLS instead.")
+import argparse
+import hashlib
+import ipaddress
+import secrets
+import socket
+import ssl
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+
+DEFAULT_HOST = "pbx.invalid"
+DEFAULT_PORT = 5090
+DEFAULT_CSR0_HEX = "0500faff4353523001"
+DEFAULT_POST_TLS_HEX = [
+    "0400fbff4c41504b",
+    "0c00f3ff415554480100000000000000",
+]
+DEFAULT_PROV_TOKEN = ""
+DEFAULT_BRIDGE_ID = 0
+DEFAULT_DEVICE_ID = 0
+DEFAULT_LOCAL_IP = "192.0.2.1"
+DEFAULT_YSMA_ARG = 0
+DEFAULT_PASSWORD = ""
+
+YSMA_CONST = bytes.fromhex("0110000040800000")
+YSMA_SMALL_A = bytes.fromhex(
+    "2a22320b0f1d11200b063112333b3e0219362b1f2309240f3d162437332a1808"
+    "0109152b212a23291238032520290233052906220d1a2a111b111f222a280e39"
+)
+YSMA_SMALL_B = bytes.fromhex(
+    "1c0824370409150216193a1d3d390838062c1b0e29322e02253b09212c1c1d05"
+    "03111b2c3a1c200e361f0d081c3009372c3937211c1f172320213d301d150304"
+)
+YSMA_BIG = bytes.fromhex(
+    "282c2e383606123d1a031721313b0e1816010d291b23333e192b251f303a0539"
+    "2521203718220d2a0e24031a0f0915301c1b17013204231f2b2c05292e362811"
+    "17031c31301d080b3e012a110d04223d3921203a251516183b3738330512281a"
+    "1911060b360f223a30011f382b04201223173e2e0d393229021b311a0e280315"
+    "363e122439193208330d1a020625043705180f221d173b38301f2e0b1628313d"
+    "39242c3a2305183d28061932150e2a171d043e2e161a220b2b0f3b011131211b"
+    "0f1638252408333d1532302002030b040e2b09193e3a3b18121d1b362e280131"
+    "33240d0636322c081918380f1a3b3a1601123e2b3705293117250b021c092e23"
+)
+YSMA_ARG_TABLE = bytes.fromhex(
+    "2c092eb8151e5ce74f07a6edad485b7bd4b71063552dbe82766ba97764b3fbb1"
+    "177d0c6579f63d269c729f39b591c6b63ad7aee152b296a13f6720cb44978b37"
+    "8f02246ed19acc593e11bbe21f69c3d03138eeac2503eace86e9139440040ae0"
+    "90585dbf14838ac7f3f42732d6570654b970ab4bc0c1ef456a2bc2014e4374c8"
+    "5346d5193b89340d992ae80085d24c21ffec7c6841c9359b8cfe36c47892d81d"
+    "1c56f55a621a5173b4426688a7336d844daf0ecade30dfbc28f29d0580e5477f"
+    "a4cff70850955ea02f7587b0818ebd610bfaddda60dc23c5987edb4aaafca329"
+    "5f1b2216cde6f1baa8e4fdf9716c6fd3ebd9a57a0f8d9e93f018a2123c49e3f8"
+)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Minimal 3CX tunnel client probe")
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--cert", required=True, help="Client certificate PEM path")
+    parser.add_argument("--key", required=True, help="Client private key PEM path")
+    parser.add_argument(
+        "--chain-cert",
+        action="append",
+        default=[],
+        help="Additional PEM certificate to append after the leaf cert when sending TLS client auth",
+    )
+    parser.add_argument("--ysma-hex", help="Use a fully prebuilt YSMA frame")
+    parser.add_argument(
+        "--ysma-random-hex",
+        help="Override the 12-byte YSMA dynamic field (8 random bytes + 4-byte device id)",
+    )
+    parser.add_argument("--prov-token", default=DEFAULT_PROV_TOKEN)
+    parser.add_argument("--password", default=DEFAULT_PASSWORD)
+    parser.add_argument("--bridge-id", type=int, default=DEFAULT_BRIDGE_ID)
+    parser.add_argument("--device-id", type=lambda s: int(s, 0), default=DEFAULT_DEVICE_ID)
+    parser.add_argument("--local-ip", default=DEFAULT_LOCAL_IP)
+    parser.add_argument("--ysma-tail-hex", default="6400009400000000")
+    parser.add_argument("--user-agent", default="CodexProbe")
+    parser.add_argument(
+        "--ysma-arg",
+        type=lambda s: int(s, 0),
+        help="Override the config-derived 32-bit YSMA argument",
+    )
+    parser.add_argument("--rand1", type=lambda s: int(s, 0), help="First libc rand() output")
+    parser.add_argument("--rand2", type=lambda s: int(s, 0), help="Second libc rand() output")
+    parser.add_argument("--csr0-hex", default=DEFAULT_CSR0_HEX)
+    parser.add_argument(
+        "--post-tls-hex",
+        action="append",
+        default=[],
+        help="Frame to send after TLS as raw packet hex, including 4-byte 3CX header",
+    )
+    parser.add_argument(
+        "--batch-post-tls",
+        action="store_true",
+        help="Send all post-TLS packets first, then read responses",
+    )
+    parser.add_argument(
+        "--sip-message-file",
+        help="Optional raw SIP message file to wrap in a Sip0 tunnel frame after AUTH/APDU",
+    )
+    parser.add_argument(
+        "--send-test-register",
+        action="store_true",
+        help="Send a generated test REGISTER request inside a Sip0 frame after AUTH/APDU",
+    )
+    parser.add_argument("--sip-domain", help="Domain for generated test REGISTER (defaults to --host)")
+    parser.add_argument("--sip-user", default="100", help="User for generated test REGISTER")
+    parser.add_argument("--register-expires", type=int, help="Expires value for generated REGISTER")
+    parser.add_argument("--digest-auth-id", help="Digest username/AuthID for responding to a 407")
+    parser.add_argument("--digest-auth-pass", help="Digest password/AuthPass for responding to a 407")
+    parser.add_argument(
+        "--enable-udp-activation",
+        action="store_true",
+        help="When an APDU activation token is received over TCP/TLS, open UDP and send the raw APDU payload",
+    )
+    parser.add_argument(
+        "--udp-bind-ip",
+        help="Local IP to bind the UDP activation socket (defaults to --local-ip)",
+    )
+    parser.add_argument(
+        "--udp-bind-port",
+        type=int,
+        default=0,
+        help="Local UDP port for APDU activation and SIP-facing diagnostics (defaults to ephemeral port)",
+    )
+    parser.add_argument(
+        "--udp-receive-window",
+        type=float,
+        default=1.0,
+        help="How long to wait for UDP replies after sending the APDU activation token",
+    )
+    parser.add_argument(
+        "--wait-udp-before-sip",
+        action="store_true",
+        help="After APDU activation, wait through the UDP receive window before sending Sip0",
+    )
+    parser.add_argument(
+        "--local-sip-port",
+        type=int,
+        help="Local SIP port to place in generated Via/Contact headers (defaults to --udp-bind-port when set, else 5060)",
+    )
+    parser.add_argument("--timeout", type=float, default=5.0)
+    return parser.parse_args()
+
+
+def build_3cx_frame(payload):
+    header = struct.pack("<HH", len(payload), (~len(payload)) & 0xFFFF)
+    return header + payload
+
+
+def compute_ysma_arg(password):
+    state0 = 0xB8
+    state1 = 0x2E
+    state2 = 0x09
+    state3 = 0x2C
+    for byte in password.encode("utf-8"):
+        state3 = YSMA_ARG_TABLE[state3 ^ byte]
+        state2 = YSMA_ARG_TABLE[state2 ^ byte]
+        state1 = YSMA_ARG_TABLE[state1 ^ byte]
+        state0 = YSMA_ARG_TABLE[state0 ^ byte]
+    return state0 | (state1 << 8) | (state2 << 16) | (state3 << 24)
+
+
+def set_ysma_bit(words, position):
+    words[position >> 5] |= 1 << (position & 31)
+
+
+def build_ysma_random_field(rand1, rand2, ysma_arg):
+    words = list(struct.unpack("<II", YSMA_CONST))
+    low = (rand1 >> 2) & 0xFFFFFFFF
+    popmix = 0
+    if ysma_arg:
+        popmix = ((ysma_arg.bit_count()) << 3) & 0xFF
+    low &= 0xFF
+    if low:
+        popmix |= low.bit_count() & 0x7
+
+    mixed = (((~low) & 0xFFFFFFFF) << 24) & 0xFFFFFFFF
+    mixed |= low
+    mixed |= (popmix << 8) & 0xFFFFFFFF
+    mixed |= ((((~popmix) & 0xFFFFFFFF) << 16) & 0x00FF0000)
+    mixed ^= ysma_arg & 0xFFFFFFFF
+
+    selector = (rand2 >> 4) & 0xFFFFFFFF
+    offset = (selector & 0x7) * 32
+    bit = 0x80000000
+    for index in range(32):
+        if mixed & bit:
+            set_ysma_bit(words, YSMA_BIG[offset + index])
+        bit >>= 1
+
+    offset = (selector & 0x7) * 8
+    bit = 0x80
+    for index in range(8):
+        if popmix & bit:
+            set_ysma_bit(words, YSMA_SMALL_B[offset + index])
+        if low & bit:
+            set_ysma_bit(words, YSMA_SMALL_A[offset + index])
+        bit >>= 1
+
+    word0, word1 = words
+    parity = 0
+    if selector & 0x1:
+        word0 |= 0x00100000
+        parity = 1
+    else:
+        word1 |= 0x00000080
+    out_word1 = word1 | 0x00100000
+    if selector & 0x2:
+        out_word1 = word1 | 0x00002000
+        parity += 1
+    out_word0 = word0 | 0x00010000
+    if selector & 0x4:
+        out_word0 = word0 | 0x00000400
+        parity += 1
+    if parity & 0x1:
+        out_word1 |= 0x80000000
+
+    return struct.pack("<II", out_word0 & 0xFFFFFFFF, out_word1 & 0xFFFFFFFF)
+
+
+def build_ysma_packet(args):
+    if args.ysma_hex:
+        packet = bytes.fromhex(args.ysma_hex)
+        return patch_ysma_random(packet, args.ysma_random_hex), None
+
+    if args.ysma_random_hex:
+        random_field = bytes.fromhex(args.ysma_random_hex)
+        if len(random_field) != 12:
+            raise ValueError("YSMA random field must be exactly 12 bytes")
+        chosen = None
+    else:
+        rand1 = args.rand1 if args.rand1 is not None else secrets.randbelow(0x80000000)
+        rand2 = args.rand2 if args.rand2 is not None else secrets.randbelow(0x80000000)
+        ysma_arg = args.ysma_arg if args.ysma_arg is not None else compute_ysma_arg(args.password)
+        random_field = build_ysma_random_field(rand1, rand2, ysma_arg)
+        random_field += struct.pack("<I", args.device_id & 0xFFFFFFFF)
+        chosen = (rand1, rand2, ysma_arg)
+
+    payload = bytearray()
+    payload.extend(b"YSMA")
+    payload.extend(struct.pack("<I", args.bridge_id & 0xFFFFFFFF))
+    payload.extend(random_field)
+    payload.extend(ipaddress.ip_address(args.local_ip).packed)
+    payload.extend(bytes.fromhex(args.ysma_tail_hex))
+    token_md5 = hashlib.md5(args.prov_token.encode("ascii")).hexdigest().encode("ascii")
+    payload.append(len(token_md5))
+    payload.extend(token_md5)
+    payload.append(0)
+    return build_3cx_frame(bytes(payload)), chosen
+
+
+def patch_ysma_random(packet, random_hex=None):
+    if not random_hex:
+        return packet
+    random_bytes = bytes.fromhex(random_hex)
+    if len(random_bytes) != 12:
+        raise ValueError("YSMA random field must be exactly 12 bytes")
+    if len(packet) != 70:
+        raise ValueError(f"expected 70-byte YSMA packet, got {len(packet)}")
+    if packet[4:8] != b"YSMA":
+        raise ValueError("packet does not contain a YSMA payload")
+    return packet[:12] + random_bytes + packet[24:]
+
+
+def recv_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError(f"expected {size} bytes, got {len(data)} before EOF")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def read_3cx_frame(sock):
+    header = recv_exact(sock, 4)
+    length, inv_length = struct.unpack("<HH", header)
+    payload = recv_exact(sock, length)
+    return header, payload, inv_length
+
+
+def print_frame(prefix, header, payload, inv_length):
+    extra = decode_tunnel_payload(payload)
+    print(
+        f"{prefix} len={len(payload)} inv=0x{inv_length:04x} "
+        f"header={header.hex()} payload={payload.hex()} ascii={payload!r}{extra}"
+    )
+
+
+def write_pem_bundle(src_path):
+    src = Path(src_path)
+    if not src.is_file():
+        raise FileNotFoundError(src)
+    tmp = tempfile.NamedTemporaryFile("wb", delete=False)
+    tmp.write(src.read_bytes())
+    tmp.flush()
+    tmp.close()
+    return tmp.name
+
+
+def write_cert_chain_bundle(leaf_cert_path, chain_paths):
+    tmp = tempfile.NamedTemporaryFile("wb", delete=False)
+    tmp.write(Path(leaf_cert_path).read_bytes())
+    for chain_path in chain_paths:
+        chain_src = Path(chain_path)
+        if not chain_src.is_file():
+            raise FileNotFoundError(chain_src)
+        pem = chain_src.read_bytes()
+        if not pem.endswith(b"\n"):
+            pem += b"\n"
+        tmp.write(pem)
+    tmp.flush()
+    tmp.close()
+    return tmp.name
+
+
+def load_sip_message(path):
+    data = Path(path).read_bytes()
+    if b"\r\n" not in data and b"\n" in data:
+        data = data.replace(b"\n", b"\r\n")
+    if not data.endswith(b"\r\n\r\n"):
+        if data.endswith(b"\r\n"):
+            data += b"\r\n"
+        else:
+            data += b"\r\n\r\n"
+    return data
+
+
+def build_register(host, local_ip, local_port, user, cseq=1, call_id=None, branch=None, proxy_auth=None, user_agent="CodexProbe", expires=None):
+    domain = host
+    if call_id is None:
+        call_id = f"codex-{user}@{local_ip}"
+    if branch is None:
+        branch = f"z9hG4bK-codex-{cseq}"
+    msg = (
+        f"REGISTER sip:{domain} SIP/2.0\r\n"
+        f"Via: SIP/2.0/UDP {local_ip}:{local_port};branch={branch}\r\n"
+        "Max-Forwards: 70\r\n"
+        f"From: <sip:{user}@{domain}>;tag=codex\r\n"
+        f"To: <sip:{user}@{domain}>\r\n"
+        f"Call-ID: {call_id}\r\n"
+        f"CSeq: {cseq} REGISTER\r\n"
+        f"Contact: <sip:{user}@{local_ip}:{local_port}>\r\n"
+        f"User-Agent: {user_agent}\r\n"
+    )
+    if expires is not None:
+        msg += f"Expires: {expires}\r\n"
+    if proxy_auth:
+        msg += f"Proxy-Authorization: {proxy_auth}\r\n"
+    msg += "Content-Length: 0\r\n\r\n"
+    return msg.encode("ascii")
+
+
+def build_sip0_frame(sip_bytes):
+    return build_3cx_frame(b"Sip0" + sip_bytes)
+
+
+def decode_tunnel_payload(payload):
+    if len(payload) < 4:
+        return ""
+    tag = payload[:4]
+    body = payload[4:]
+    if tag == b"APDU":
+        body_text = body.rstrip(b"\0")
+        return f" decoded=APDU({body_text!r})"
+    if tag == b"AUTH":
+        if len(body) >= 8:
+            flags = struct.unpack("<Q", body[:8])[0]
+            return f" decoded=AUTH(flags=0x{flags:016x}, srtp={'on' if flags & 1 else 'off'})"
+        return " decoded=AUTH(<short>)"
+    if tag == b"Sip0":
+        preview = body[:160]
+        return f" decoded=Sip0({preview!r})"
+    if tag in {b"RTP0", b"SRTP", b"SALT"}:
+        return f" decoded={tag.decode('ascii')}(len={len(body)})"
+    return ""
+
+
+def parse_sip_message(sip_bytes):
+    text = sip_bytes.decode("utf-8", errors="replace")
+    lines = text.split("\r\n")
+    start_line = lines[0] if lines else ""
+    headers = {}
+    for line in lines[1:]:
+        if not line or ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        headers.setdefault(name.strip().lower(), []).append(value.strip())
+    return start_line, headers, text
+
+
+def parse_digest_challenge(header_value):
+    value = header_value.strip()
+    if value.lower().startswith("digest "):
+        value = value[7:]
+    parts = {}
+    for item in value.split(","):
+        if "=" not in item:
+            continue
+        key, raw = item.split("=", 1)
+        key = key.strip().lower()
+        raw = raw.strip()
+        if raw.startswith('"') and raw.endswith('"'):
+            raw = raw[1:-1]
+        parts[key] = raw
+    return parts
+
+
+def build_digest_proxy_authorization(auth_id, auth_pass, realm, nonce, method, uri):
+    ha1 = hashlib.md5(f"{auth_id}:{realm}:{auth_pass}".encode("utf-8")).hexdigest()
+    ha2 = hashlib.md5(f"{method}:{uri}".encode("utf-8")).hexdigest()
+    response = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+    return (
+        'Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s", algorithm=MD5'
+        % (
+            auth_id,
+            realm,
+            nonce,
+            uri,
+            response,
+        )
+    )
+
+
+def maybe_send_digest_register(tls_sock, payload, register_context, args, auth_register_sent):
+    if auth_register_sent:
+        return auth_register_sent
+    if register_context is None or not payload.startswith(b"Sip0"):
+        return auth_register_sent
+    if not args.digest_auth_id or not args.digest_auth_pass:
+        return auth_register_sent
+    start_line, headers, _ = parse_sip_message(payload[4:])
+    if not start_line.startswith("SIP/2.0 407"):
+        return auth_register_sent
+    challenges = headers.get("proxy-authenticate", [])
+    if not challenges:
+        return auth_register_sent
+    challenge = parse_digest_challenge(challenges[0])
+    realm = challenge.get("realm")
+    nonce = challenge.get("nonce")
+    if not realm or not nonce:
+        return auth_register_sent
+    uri = f"sip:{register_context['domain']}"
+    proxy_auth = build_digest_proxy_authorization(
+        args.digest_auth_id,
+        args.digest_auth_pass,
+        realm,
+        nonce,
+        "REGISTER",
+        uri,
+    )
+    second_register = build_register(
+        register_context["domain"],
+        args.local_ip,
+        register_context["local_port"],
+        register_context["user"],
+        cseq=2,
+        call_id=register_context["call_id"],
+        branch="z9hG4bK-codex-register-2",
+        proxy_auth=proxy_auth,
+        user_agent=args.user_agent,
+        expires=register_context.get("expires"),
+    )
+    second_packet = build_sip0_frame(second_register)
+    print(f"TX sip0-auth {second_packet.hex()}")
+    tls_sock.sendall(second_packet)
+    return True
+
+
+def maybe_send_udp_activation(payload, remote_ip, remote_port, bind_ip, bind_port, timeout):
+    if not payload.startswith(b"APDU"):
+        return None
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.settimeout(timeout)
+    udp.bind((bind_ip, bind_port))
+    local_addr = udp.getsockname()
+    udp.sendto(payload, (remote_ip, remote_port))
+    print(
+        "TX udp-apdu %s local=%s:%d remote=%s:%d"
+        % (
+            payload.hex(),
+            local_addr[0],
+            local_addr[1],
+            remote_ip,
+            remote_port,
+        )
+    )
+    return udp
+
+
+def try_decode_3cx_frame_blob(data):
+    if len(data) < 4:
+        return None
+    length, inv_length = struct.unpack("<HH", data[:4])
+    if ((~length) & 0xFFFF) != inv_length:
+        return None
+    if len(data) != 4 + length:
+        return None
+    payload = data[4:]
+    return length, inv_length, payload
+
+
+def poll_udp_replies(udp_sock, window_seconds):
+    if udp_sock is None or window_seconds <= 0:
+        return []
+    udp_sock.settimeout(window_seconds)
+    replies = []
+    while True:
+        try:
+            data, addr = udp_sock.recvfrom(4096)
+        except socket.timeout:
+            break
+        decoded = try_decode_3cx_frame_blob(data)
+        if decoded is None:
+            print(f"RX udp {addr[0]}:{addr[1]} raw={data.hex()} ascii={data!r}")
+            replies.append((addr, None, data))
+        else:
+            _, inv_length, payload = decoded
+            header = data[:4]
+            print_frame(f"RX udp {addr[0]}:{addr[1]}", header, payload, inv_length)
+            replies.append((addr, payload, data))
+        udp_sock.settimeout(0.05)
+    udp_sock.settimeout(window_seconds)
+    return replies
+
+
+def main():
+    args = parse_args()
+    cert_path = write_cert_chain_bundle(args.cert, args.chain_cert)
+    key_path = write_pem_bundle(args.key)
+
+    post_tls_hex = args.post_tls_hex or list(DEFAULT_POST_TLS_HEX)
+    ysma, chosen_rands = build_ysma_packet(args)
+    csr0 = bytes.fromhex(args.csr0_hex)
+    post_tls_packets = [bytes.fromhex(item) for item in post_tls_hex]
+    sip_message = None
+    register_context = None
+    if args.sip_message_file:
+        sip_message = load_sip_message(args.sip_message_file)
+    elif args.send_test_register:
+        sip_local_port = args.local_sip_port
+        if sip_local_port is None:
+            sip_local_port = args.udp_bind_port or 5060
+        register_context = {
+            "domain": args.sip_domain or args.host,
+            "user": args.sip_user,
+            "call_id": f"codex-{args.sip_user}@{args.local_ip}",
+            "local_port": sip_local_port,
+            "expires": args.register_expires,
+        }
+        sip_message = build_register(
+            register_context["domain"],
+            args.local_ip,
+            register_context["local_port"],
+            register_context["user"],
+            cseq=1,
+            call_id=register_context["call_id"],
+            branch="z9hG4bK-codex-register-1",
+            user_agent=args.user_agent,
+            expires=register_context["expires"],
+        )
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+
+    print(f"CONNECT {args.host}:{args.port}")
+    raw_sock = socket.create_connection((args.host, args.port), timeout=args.timeout)
+    raw_sock.settimeout(args.timeout)
+    remote_ip = raw_sock.getpeername()[0]
+    udp_sock = None
+
+    try:
+        if chosen_rands:
+            print(
+                "YSMA rand1=0x%08x rand2=0x%08x ysma_arg=0x%08x device_id=0x%08x md5=%s"
+                % (
+                    chosen_rands[0],
+                    chosen_rands[1],
+                    chosen_rands[2],
+                    args.device_id & 0xFFFFFFFF,
+                    hashlib.md5(args.prov_token.encode("ascii")).hexdigest(),
+                )
+            )
+        print(f"TX prelude YSMA {ysma.hex()}")
+        raw_sock.sendall(ysma)
+        print(f"TX prelude CSR0 {csr0.hex()}")
+        raw_sock.sendall(csr0)
+
+        for idx in range(2):
+            try:
+                header, payload, inv_length = read_3cx_frame(raw_sock)
+            except (socket.timeout, EOFError) as exc:
+                print(f"RX prelude[{idx}] {type(exc).__name__}: {exc}")
+                return
+            print_frame(f"RX prelude[{idx}]", header, payload, inv_length)
+
+        tls_sock = ctx.wrap_socket(
+            raw_sock,
+            server_hostname=args.host,
+            do_handshake_on_connect=False,
+        )
+        tls_sock.settimeout(args.timeout)
+        tls_sock.do_handshake()
+        print(f"TLS OK version={tls_sock.version()} cipher={tls_sock.cipher()}")
+
+        if args.batch_post_tls:
+            auth_register_sent = False
+            for idx, packet in enumerate(post_tls_packets):
+                print(f"TX tls[{idx}] {packet.hex()}")
+                tls_sock.sendall(packet)
+
+            sip0_packet = build_sip0_frame(sip_message) if sip_message is not None else None
+            sip0_sent = False
+            for idx in range(len(post_tls_packets) + 8):
+                try:
+                    header, payload, inv_length = read_3cx_frame(tls_sock)
+                    print_frame(f"RX tls[{idx}]", header, payload, inv_length)
+                    if args.enable_udp_activation and udp_sock is None and payload.startswith(b"APDU"):
+                        udp_sock = maybe_send_udp_activation(
+                            payload,
+                            remote_ip,
+                            args.port,
+                            args.udp_bind_ip or args.local_ip,
+                            args.udp_bind_port,
+                            args.timeout,
+                        )
+                        udp_replies = poll_udp_replies(udp_sock, args.udp_receive_window)
+                        if args.wait_udp_before_sip and sip0_packet is not None and not sip0_sent:
+                            print(f"UDP window complete replies={len(udp_replies)}")
+                    if sip0_packet is not None and not sip0_sent and payload[:4] in {b"APDU", b"AUTH"}:
+                        if args.wait_udp_before_sip and payload.startswith(b"APDU") and udp_sock is not None:
+                            continue
+                        print(f"TX sip0 {sip0_packet.hex()}")
+                        tls_sock.sendall(sip0_packet)
+                        sip0_sent = True
+                    auth_register_sent = maybe_send_digest_register(
+                        tls_sock,
+                        payload,
+                        register_context,
+                        args,
+                        auth_register_sent,
+                    )
+                except socket.timeout:
+                    print(f"RX tls[{idx}] timeout")
+                    break
+                except EOFError as exc:
+                    print(f"RX tls[{idx}] eof {exc}")
+                    break
+                except ssl.SSLError as exc:
+                    print(f"RX tls[{idx}] ssl-error {exc}")
+                    break
+
+            if sip0_packet is not None and not sip0_sent:
+                print(f"TX sip0 {sip0_packet.hex()}")
+                tls_sock.sendall(sip0_packet)
+                for idx in range(6):
+                    try:
+                        header, payload, inv_length = read_3cx_frame(tls_sock)
+                        print_frame(f"RX sip0[{idx}]", header, payload, inv_length)
+                        if args.enable_udp_activation and udp_sock is None and payload.startswith(b"APDU"):
+                            udp_sock = maybe_send_udp_activation(
+                                payload,
+                                remote_ip,
+                                args.port,
+                                args.udp_bind_ip or args.local_ip,
+                                args.udp_bind_port,
+                                args.timeout,
+                            )
+                            poll_udp_replies(udp_sock, args.udp_receive_window)
+                        auth_register_sent = maybe_send_digest_register(
+                            tls_sock,
+                            payload,
+                            register_context,
+                            args,
+                            auth_register_sent,
+                        )
+                    except socket.timeout:
+                        print(f"RX sip0[{idx}] timeout")
+                        break
+                    except EOFError as exc:
+                        print(f"RX sip0[{idx}] eof {exc}")
+                        break
+                    except ssl.SSLError as exc:
+                        print(f"RX sip0[{idx}] ssl-error {exc}")
+                        break
+                if udp_sock is not None:
+                    replies = poll_udp_replies(udp_sock, args.udp_receive_window)
+                    if not replies:
+                        print("RX udp timeout")
+        else:
+            for idx, packet in enumerate(post_tls_packets):
+                print(f"TX tls[{idx}] {packet.hex()}")
+                tls_sock.sendall(packet)
+                try:
+                    header, payload, inv_length = read_3cx_frame(tls_sock)
+                    print_frame(f"RX tls[{idx}]", header, payload, inv_length)
+                except socket.timeout:
+                    print(f"RX tls[{idx}] timeout")
+                except EOFError as exc:
+                    print(f"RX tls[{idx}] eof {exc}")
+                    break
+                except ssl.SSLError as exc:
+                    print(f"RX tls[{idx}] ssl-error {exc}")
+                    break
+
+        tls_sock.close()
+    finally:
+        if udp_sock is not None:
+            try:
+                udp_sock.close()
+            except OSError:
+                pass
+        try:
+            raw_sock.close()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"FATAL {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise

@@ -26,3 +26,10 @@ node_modules/
 *.log
 *.sqlite
 *.db
+
+# Local tunnel deployment material
+pin.sha256
+server.sha256
+tunnel-identity/
+provisioned.conf
+sbc.conf

@@ -1,0 +1,18 @@
+Rust 12e74e0 | macOS | offline | selected test output
+test loopback::prelude_stops_at_tls_and_rejects_bad_headers ... ok
+test loopback::rejects_certificate_errors_before_control ... ok
+test loopback::app_early_activation_and_logout ... ok
+test loopback::live_session_duplex_dialog_and_contact_logout ... ok
+test loopback::mutual_tls_udp_digest_two_renewals_and_local_logout ... ok
+test loopback::invalid_udp_echo_preserves_control_and_stop_logs_out ... ok
+test account_only_is_offline_and_never_echoes_inputs ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s

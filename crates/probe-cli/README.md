@@ -1,31 +1,23 @@
-# 3cx-probe · Block 9
+# 3cx-probe
 
-用于《3CX-App-Spec.zh-CN.md》§1 和 T01 的单次 IPv4 控制面实验。只在已授权的实验部署上运行。一次进程只尝试一个连接，不自动重连。配置、证书、私钥和指纹文件请放在仓库外的私有目录。不要将文件内容作为命令行参数。
+一次运行只尝试一个 IPv4 连接。只传分机文件时进行离线检查，返回码 0 时仍需检查 `configured`。提供四份 TLS 材料后默认使用 App Tunnel。追加 `--sbc` 可用独立 SBC 配置测试注册或外呼。失败时不会切换模式。
 
-## 仅分机配置
+[完整联调指南](../../3CX-Integration-Guide.md) · [App Tunnel](../../3CX-App-Tunnel-Spec.md) · [SBC Tunnel](../../3CX-SBC-Interop-Spec.md) · [历史实验与离线测试](../../examples/3cxsbc/mvp/README.md)
 
-```sh
-cargo run --locked -p probe-cli -- "$HOME/.3cx-lab/account.3cxconfig"
-```
-
-退出码 2 表示导入成功，但当前 APP 适配器没有经过验证的独立握手方式。此时不联网，不从分机号、EXTGUID、AuthID 或 APP 配置链接猜测 SBC 身份。这个结果也不能证明 PBX 拒绝独立接入。
-
-## 额外 SBC 配置
+从仓库根目录执行。第一个命令只显示帮助，第二个不连接 PBX。
 
 ```sh
 lab="$HOME/.3cx-lab"
-cargo run --locked -p probe-cli -- "$lab/account.3cxconfig" \
-  --sbc "$lab/sbc.conf" --ca "$lab/server-ca.pem" \
-  --chain "$lab/client-chain.pem" --key "$lab/client-key.pem" \
-  --pin-file "$lab/server.sha256" --renewals 2
+cargo run --locked -p probe-cli -- --help
+cargo run --locked -p probe-cli -- "$lab/account.3cxconfig"
 ```
 
-- 使用同一实验部署独立签发的 SBC 配置，格式见《3CX-SBC-Interop-Spec.md》§2。TunnelAddr 必须匹配服务器证书的 DNS 名或 IP。TCP 和 UDP 使用同一 IPv4 地址和 TunnelPort（通常为 5090）。PbxSipIP 用作 SIP 域，Contact 使用出站本机 IP 和 LocalSipPort。请为探针分配独立的本地 SIP 端口，避免与其他实例共用 Contact。
-- 仅支持 TLS 1.3。通过受信渠道取得服务端 CA 和叶证书 DER 的 SHA-256 指纹文件（64 位十六进制，无冒号）。客户端 PEM 链按叶证书、签发 CA 顺序排列，密钥为匹配的未加密 PEM。服务器必须请求客户端证书。证书错误时检查名称、信任链、指纹和时钟。
-- 默认请求注册 120 秒，有 RegistrationTime 时采用配置值。根据 200 响应中本机有效期的 80% 续订，默认成功续订两次后注销。指定 0 次可测试立即注销。Ctrl-C 会请求退出，已发起注册时尝试注销本机 Contact。断线或强制结束时无法保证 PBX 已清除绑定。
-- 退出码 0 表示注册、指定次数的续订和注销均获确认。还需单独检查 UdpActive 和 UdpBlocked。UDP 不通时继续验证 SIP，不能据此认定媒体可用。退出码 1 表示失败，正常响应中断并完成注销后返回 130。
-- 记录网络类型、是否使用额外 SBC 配置、事件顺序和退出码。成功仅证明该 SBC 组合可用。此工具不接听来电，不处理音频或推送。
+准备好已核验的 TLS 身份后，下列命令会在测试 PBX 实际注册并立即注销。续订测试将 0 改为 2。不要把机密值放在命令行，参数传文件路径。
 
-## 本机验证
+```sh
+cargo run --locked -p probe-cli -- "$lab/account.3cxconfig" \
+  --ca "$lab/ca.pem" --chain "$lab/chain.pem" \
+  --key "$lab/key.pem" --pin-file "$lab/pin.sha256" --renewals 0
+```
 
-`cargo test --locked -p net-runtime -p probe-cli` 使用临时生成的证书和环回随机端口，无需部署文件。覆盖 TLS 双向认证、错误信任链、名称和指纹、APDU、407、两次续订及多 Contact 响应下的本机注销。
+外呼用 `--dial`，来电测试用 `--wait-incoming`，后者只走 App Tunnel。使用设备音频需要在 Cargo 参数分隔符前指定 `--features device-audio`，在探针参数中加 `--live-audio`。未启用硬件时使用测试音频。`Registered` 只确认信令，请另外核对媒体统计和两端听感。

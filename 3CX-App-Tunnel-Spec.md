@@ -4,12 +4,18 @@ App Tunnel 使用分机配置中的隧道身份与 PBX 建立连接。下文按 
 
 两种隧道共用帧头、TLS 和 SIP 事务规则。桥接身份详见 [SBC 规范](3CX-SBC-Interop-Spec.md)，跨阶段问题见[联调指南](3CX-Integration-Guide.md)。
 
+> **证据等级**　**实测验证**指有 PBX 通信记录的行为。**静态确认**指客户端样本 `20.0.1284.0` 可见的参数或分支。**互通实现**指本文采用的报文构造与处理策略。**待验证**指仍需运行记录确认的行为。未单独标注的规则按**互通实现**理解。
+
 ## 1. 选择模式
+
+**静态确认**　分机配置可以直接提供创建语音线路所需的号码、认证信息、隧道密码和候选端点。该路径没有要求输入独立的 Bridge 配置。线路参数能说明身份来源，不能直接确定首包字节。
+
+**互通实现**　下表对照两种接入方式。
 
 | 决策点 | App Tunnel | SBC Tunnel |
 |---|---|---|
 | 身份来源 | 分机配置 | 独立 Bridge 配置与分机凭据 |
-| 连接端点 | PBXPublicAddr，缺失才用 PBXLocalAddr | TunnelAddr |
+| 连接端点 | 从 PBXLocalAddr、PBXPublicAddr 中选定的地址 | TunnelAddr |
 | 首包桥接字段 | 常量 `123456` | Bridge 段号 |
 | 随机字段的密码输入 | TunnelPass | Bridge 段的 Password |
 | 首包尾部 | localhost 和本次 client_id | ProvLink 路径末段的 MD5 十六进制 |
@@ -17,7 +23,7 @@ App Tunnel 使用分机配置中的隧道身份与 PBX 建立连接。下文按 
 | REGISTER 域和本地 Contact 端口 | 选中的 PBX 主机、PBXSipPort | PbxSipIP、LocalSipPort |
 | SIP 认证 | 分机 AuthID 和 AuthPass | 同左 |
 
-“独立”指无需 SBC 配置。两种模式都要求部署 TLS 身份。一次连接只使用一种隧道身份，失败后不可混用另一种首包。App 首包中的固定数字不能用分机号替换。
+“独立”指无需 SBC 配置。本文两种模式都使用预先核验的 TLS 身份。一次连接只使用一种隧道身份，失败后不可混用另一种首包。App 首包中的固定数字不能用分机号替换。
 
 ## 2. 开通与隧道身份
 
@@ -27,7 +33,35 @@ App Tunnel 使用分机配置中的隧道身份与 PBX 建立连接。下文按 
 
 HTTPS 下载、网页登录和 Tunnel mTLS 的认证对象不同。已核对的分机配置未提供可信 Tunnel 叶证书指纹。指纹来源与校验步骤见[证书信任](3CX-Integration-Guide.md#trust)。
 
-### 2.2 配置字段
+### 2.2 分机配置如何映射到语音线路
+
+**静态确认**　配置解析、线路创建和实际发送是三个不同阶段。下表列出能追踪到的字段去向。
+
+| 配置字段 | 接收方与用途 |
+|---|---|
+| `EXTGUID` | 配置标识。缺失或为空时解析失败。用于关联账户与线路上下文 |
+| `Extension`、`AccountName` | 线路号码与显示名称 |
+| `AuthID`、`AuthPass` | 线路的认证用户名和认证密码，独立于隧道密码 |
+| `TunnelPass` | 线路的隧道密码，与 SIP 认证密码分开传递 |
+| `PBXLocalAddr`、`PBXPublicAddr`、`TunnelPort` | 每个非空、去重后的 PBX 地址与同一个 TunnelPort 组成远端候选 |
+| `Codecs/Codec`、`ExtCodecs/Codec` | 分别保留两个有序列表，过滤空项，分别传入语音引擎 |
+| `MyPhoneServerLocalSSLAddr`、`MyPhoneServerPublicSSLAddr` | MyPhone 服务地址集合 |
+| `ProvLink`、`ProvLinkExternal` | 重新获取分机配置的地址集合，不能当作 SBC 首包 token |
+| `RefreshToken` | 供会话授权续期使用，不参与 SIP Digest |
+
+**待验证**　所见最终语音线路参数中没有独立的 EXTGUID、CA、客户端私钥或服务端指纹字段。无法由此确定引擎如何生成 client_id、取得客户端身份或验证服务端。第 3 节给出的 EXTGUID 拼接方法只描述互通实现。
+
+### 2.3 地址选择与端口
+
+| 证据等级 | 地址和端口的处理 |
+|---|---|
+| 静态确认 | 配置按内网、公网次序收集地址，去空、去重后将全部候选交给语音引擎。样本将本地 SIP 端口单独设为 5060 |
+| 互通实现 | 公网字段存在时使用它，否则使用内网字段。一次连接只选一个主机。第 5 节按 PBXSipPort 构造本机 Contact |
+| 待验证 | 候选排列不能确定首选地址、是否并行连接或失败切换顺序。本地 SIP 端口也不能单独证明线上 Contact 的值 |
+
+例如内外网字段同为 `pbx.example` 时只产生一个候选。若字段分别为 `192.0.2.10` 和 `pbx.example`，则保留两个候选，即使后续 DNS 解析得到同一个 IP。联调时分别记录配置地址、实际连接端点和 REGISTER 中的 Contact。
+
+### 2.4 互通实现的配置约束
 
 分两步检查。先验证 XML 中的分机身份和 PBX 地址，再核对 App Tunnel 所需的 EXTGUID、TunnelPass 与端口。分机认证字段齐全时，仍有可能缺少隧道身份。
 
@@ -36,14 +70,16 @@ HTTPS 下载、网页登录和 Tunnel mTLS 的认证对象不同。已核对的�
 | ConfigVersion、PbxVersion、CryptoVersion | 必填，仅支持 CryptoVersion 为 0 的配置 |
 | Extension | 纯数字字符串，保留前导零，不能混入空白 |
 | AuthID、AuthPass | 非空，供 SIP Digest 使用 |
-| PBXPublicAddr、PBXLocalAddr | 至少一个可用主机名或地址。两者都有时首选公网字段，连接失败不会自动改用内网字段 |
+| PBXPublicAddr、PBXLocalAddr | 至少一个可用主机名或地址。选择策略见第 2.3 节 |
 | PBXSipPort | 1–65535，不能拿 TunnelPort 替代 |
 | UseTunnel、TunnelPass | 使用隧道时设 UseTunnel 为 1 并提供密码。关闭时不能建立 App Tunnel |
 | TunnelPort | App 模式仅在字段缺失时采用 5090。显式给 0 或空值无效。SBC 模式从 Bridge 配置读取端口 |
-| EXTGUID | App 要求 1–244 字节，仅 ASCII 字母、数字和连字符。保持原始大小写 |
+| EXTGUID | 为使第 3 节的 client_id 长度能放入一个字节，限定为 1–244 字节，仅 ASCII 字母、数字和连字符。保持原始大小写 |
 | RegistrationTime | 可选，缺省请求 120 秒，实际期限由注册响应决定 |
 
 ## 3. 连接与首包
+
+**待验证**　样本缺少原生隧道的通信记录。线路配置无法确定其桥接常量、随机字段、client_id、AUTH 标志或 APDU 格式。第 3–5 节描述互通实现。
 
 参考连接策略选取 DNS 返回的第一个 IPv4，TCP 连接超时设为 10 秒。取已连接 socket 的本机 IPv4，绑定同一出站地址和临时 UDP 端口，UDP 对端与 TCP 一致。UDP 初始化失败时仍可继续控制通道。
 
@@ -96,11 +132,32 @@ TCP 每帧的外层帧头为 `u16le(N) | u16le(!N)`，N 包含四字节标签，
 <a id="media"></a>
 ## 6. 呼叫与媒体帧
 
+### 6.1 本机呼叫与远端控制
+
+**静态确认**　选择本机线路时由语音引擎发起呼叫。选择远端话机时，[MyPhone 会话](3CX-Integration-Guide.md#myphone)发出 `CreateRemoteCall` 请求。样本对 PBX 20.0.0.0 及以上版本使用返回的 `lcId` 关联事件，旧分支按号码匹配。`lcId` 与 SIP 的 `Call-ID` 属于不同标识空间。
+
+**互通实现**　以下流程针对本机语音线路。远端话机接通不能证明本机已经发送 INVITE 或收发媒体。
+
 外呼时发送 INVITE，区分 180 振铃、183 会话进度和最终应答。收到成功应答后发送 ACK。来电时可发送 100、180，再以 200 接听或用 486、603 拒接。已建立的对话通过 BYE 结束。
 
 从协商后的 SDP 中取得媒体 IPv4 和端口。会话级连接地址可由媒体级地址覆盖。保持与恢复使用 re-INVITE 更新媒体方向，新的协商结果生效后重新核对目的地址、端口和方向。
 
-TLS 内的 RTP0 载荷包含标签、地址头和完整 RTP 包。下列偏移不含四字节外层帧头。
+### 6.2 编解码器与 DTMF
+
+**静态确认**　配置解析按下表自上而下选择首个启用项。另有一条按键发送路径明确指定 RFC2833。配置选择与发送路径要分开核对。
+
+| 选择条件 | 配置模式 | 联调时应核对的内容 |
+|---|---|---|
+| `DtmfRFC2833` | RTP 电话事件 | SDP 中 `telephone-event` 的载荷类型及收到的事件 |
+| `DtmfInband` | 带内音 | 解码后的音频与接收端识别结果 |
+| `DtmfSipinfo` | SIP INFO | 对话内 INFO 请求、响应和对端动作 |
+| 均未启用 | 默认 RFC2833 | 对端是否协商电话事件 |
+
+**待验证**　尚无法确定何时选用 `Codecs` 或 `ExtCodecs`，也不能确认带内音和 SIP INFO 在所有通话路径生效。应对照实际 SDP 提议与应答、载荷类型及按键时的报文。样本中存在 ICE、STUN、SRTP 相关组件，具体会话是否启用仍需确认。
+
+### 6.3 TLS 内的 RTP0
+
+**互通实现**　RTP0 载荷包含标签、地址头和完整 RTP 包。下列偏移不含四字节外层帧头。
 
 | 载荷偏移 | 长度 | 字段 |
 |---|---:|---|

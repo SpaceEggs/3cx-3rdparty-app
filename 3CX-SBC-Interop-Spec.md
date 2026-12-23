@@ -6,6 +6,17 @@
 
 [历史实验记录](examples/3cxsbc/mvp/README.md)包含 SBC 注册、认证失败和注销。早期实验未验证服务端证书。可信指纹的来源和逐阶段判读见[联调指南](3CX-Integration-Guide.md)。
 
+> **证据等级**　**实测验证**指有 PBX 通信记录的行为。**静态确认**指客户端样本 `20.0.1284.0` 可见的参数或分支。**互通实现**指本文采用的报文构造与处理策略。**待验证**指仍需运行记录确认的行为。未单独标注的规则按**互通实现**理解。
+
+**静态确认**　客户端样本展示的是分机线路配置。它可以佐证隧道密码和 SIP 密码分开传递。样本没有提供独立 SBC 的首包、挑战或媒体报文。下列 SBC 结论按各自证据判读。
+
+| 证据等级 | 证据与范围 |
+|---|---|
+| 实测验证 | [01](examples/3cxsbc/mvp/logs/01-prelude-tls-auth.log.txt)记录前导、TLS 协商和 AUTH，[02](examples/3cxsbc/mvp/logs/02-udp-activation.log.txt)记录 APDU 回显 |
+| 实测验证 | [03](examples/3cxsbc/mvp/logs/03-register-403.log.txt)与[04](examples/3cxsbc/mvp/logs/04-register-200ok.log.txt)分别记录 SIP 认证失败和成功，[05](examples/3cxsbc/mvp/logs/05-unregister-200ok.log.txt)记录独立注销 |
+| 互通实现 | 第 3–5 节的逐字节构造、第 6 节的证书策略、第 9 节的 TLS 媒体封装及第 15–16 节的测试向量和常量 |
+| 待验证 | 其他版本对构建字和定时器的要求、官方隧道首次信任方式、实际通话采用的媒体路径 |
+
 ## 1. 系统组成与端点
 
 ```text
@@ -59,7 +70,19 @@ EXT_PASSWORD     分机“身份验证密码”
 | `LocalSipPort` | 本地 Contact 使用的端口，必须提供 |
 | `ProvLink` | 其路径末段即 `provisioning token` |
 
-### 2.1 Bridge 配置约束
+### 2.1 同名字段的作用域
+
+| 参数 | SBC 互通实现 | 分机线路的静态确认 |
+|---|---|---|
+| `ProvLink` | Bridge 开通 URL 的末段参与首包构造 | 分机重新下发地址，与 `ProvLinkExternal` 组成候选集合 |
+| 隧道密码 | Bridge 的 `Password` | `TunnelPass` 传给线路的隧道密码参数 |
+| SIP 认证 | 分机 AuthID、AuthPass | 线路单独接收认证用户名和密码 |
+| 远端端点 | `TunnelAddr` 与 `TunnelPort` | 去重后的内外网 PBX 地址分别与 `TunnelPort` 配对 |
+| 本地 SIP 端口 | 使用 `LocalSipPort` 构造 Contact | 样本中语音引擎的本地 SIP 端口设为 5060，无法仅凭该值确定线上 Contact |
+
+分机开通链接不能代替 Bridge 配置。分机侧的候选地址和 `EXTGUID` 也不能推导出桥接段号。两种身份的完整对照见 [App Tunnel 第 2 节](3CX-App-Tunnel-Spec.md)。
+
+### 2.2 Bridge 配置约束
 
 通过可信渠道取得 UTF-8 配置。以下解析约束限定文件最多 1 MiB，不能有 NUL。下面是仅供检查字段的合成示例。
 
@@ -162,16 +185,18 @@ offset  size  meaning
 ### 4.4 两个易错字段
 
 **`device_id`**：32 位，客户端自选。PBX 用它标识隧道实例（后续 `tnlid=sbc.<device_id>`、`APDU` 令牌都会引用它）。
-**每次连接尝试必须使用新的随机值**。实测同一 `device_id` 在失败/断开后复用，会被 PBX 在 `LAPK` 之后直接断开；换新值可恢复。
+每次连接尝试使用新的随机值。
+
+**待验证**　历史实验曾在复用标识时观察到 LAPK 后断开，现有摘录无法单独判定原因。
 
 **构建/能力字**：8 字节。已知取值：
 
 | 值（hex，按内存顺序） | 说明 |
 |---|---|
-| `64 00 00 94 00 00 00 00` | 已在 PBX 20.0.10.1785 上验证通过 |
-| `B0 00 00 94 00 00 00 00` | SBC 20.0.176 使用；同一 PBX 会拒绝（`LAPK` 后断开） |
+| `64 00 00 94 00 00 00 00` | 互通实现采用的构建字 |
+| `B0 00 00 94 00 00 00 00` | 历史样本中的另一取值。是否会单独导致 LAPK 后断开待验证 |
 
-表中现象仅适用于历史实验。首包使用第一行的构建字，SIP User-Agent 中的版本字符串与该字段独立。
+**互通实现**　首包使用第一行的构建字，SIP User-Agent 中的版本字符串与该字段独立。
 
 ### 4.5 首包长度校验
 
@@ -199,6 +224,10 @@ offset  size  meaning
 ---
 
 ## 6. TLS 通道
+
+**实测验证**　[01 的 L11](examples/3cxsbc/mvp/logs/01-prelude-tls-auth.log.txt)记录 TLS 1.3 和协商套件。该次实验没有执行服务端证书验证。
+
+**待验证**　分机线路参数未暴露证书路径，不能由此推断 SBC 与 App 共用证书、信任锚或指纹。下述指纹校验和旧证书兼容条件属于**互通实现**。
 
 ### 6.1 从前导升级到 mTLS
 
@@ -235,7 +264,7 @@ C→S  "LAPK"                                  （保活）
 C→S  "AUTH" + uint64 LE flags                 （flags & 1 = 支持 SRTP）
 ```
 
-TLS 内复用 RTP0 的会话发送 flags=0，完整帧为 `0c 00 f3 ff 41 55 54 48 00 00 00 00 00 00 00 00`。历史实验客户端发送 flags=1。收到 12 字节 `AUTH` 后保存对端能力位并转入 `Ready`。对端 bit 0 仅表示其声明的能力，实际媒体承载方式需要从媒体帧确认。
+本互通方案在 TLS 内复用 RTP0 时发送 flags=0，完整帧为 `0c 00 f3 ff 41 55 54 48 00 00 00 00 00 00 00 00`。历史实验客户端发送 flags=1。收到 12 字节 `AUTH` 后保存对端能力位并转入 `Ready`。对端 bit 0 仅表示其声明的能力，实际媒体承载方式需要从媒体帧确认。
 
 ### 7.2 APDU 与 UDP 通道
 
@@ -252,12 +281,14 @@ payload = "APDU" + "sbc.<device_id 的 8 位小写hex>$<n>" + 0x00
 3. 等待回显：必须与发出的 payload 逐字节相同；
 4. 收到正确回显记 `UdpActive`。进入 Ready 后激活等待窗口为 3 秒，超时记 `UdpBlocked`，仍尝试注册。错误回显不能作为激活成功。
 
-历史样本中 APDU 先于 AUTH 到达。UDP 回显和 AUTH 分别更新状态。只有收到有效 AUTH 才会进入 Ready。
+**实测验证**　[02 的 L14–L17](examples/3cxsbc/mvp/logs/02-udp-activation.log.txt)显示 APDU 及其 UDP 回显先于 AUTH 到达。
+
+**互通实现**　UDP 回显和 AUTH 分别更新状态。只有收到有效 AUTH 才会进入 Ready。
 
 ### 7.3 保活
 
 - 空闲 4500 ms 后发送 LAPK。TLS 或 UDP 收到 `PING` 时在对应通道返回四字节 `PONG`。
-- 历史样本中服务端空闲约 15 秒后断开，客户端应在此前保活。
+- **待验证**　历史观察的空闲断开时间约为 15 秒，不能作为所有 PBX 的固定超时。
 
 ---
 
@@ -282,9 +313,11 @@ payload = "APDU" + "sbc.<device_id 的 8 位小写hex>$<n>" + 0x00
 
 ## 9. 媒体与控制通道
 
-两种隧道都可以使用下述媒体格式。`RTP0` 作为应用帧在 TLS 内复用，标签与 RTP 包之间还有 8 字节地址头。具体长度、字节序和示例见 [App Tunnel 媒体格式](3CX-App-Tunnel-Spec.md#media)。
+**静态确认**　分机语音引擎包含 SIP、Tunnel、ICE、STUN 和 SRTP 相关组件。组件存在只能说明可见的能力范围。
 
-历史资料中的 UDP 加密媒体、TLS exporter 和 `SALT` 属于另一条路径。此处仅讨论 TLS 内的 RTP0。不要将 UDP 回显、对端 AUTH 能力位或 SIP 注册成功当作双向通话证据。
+**互通实现**　两种隧道共用下述媒体格式。`RTP0` 作为应用帧在 TLS 内复用，标签与 RTP 包之间还有 8 字节地址头。具体长度、字节序和示例见 [App Tunnel 媒体格式](3CX-App-Tunnel-Spec.md#media)。
+
+**待验证**　历史资料提及的 UDP 加密媒体、TLS exporter 和 `SALT` 未在本次 SBC 注册记录中验证。组件名称 SRTP 与隧道帧标签同名，不能据此判断线上封装、密钥协商或优先级。此处仅讨论 TLS 内的 RTP0。不要将 UDP 回显、对端 AUTH 能力位或 SIP 注册成功当作双向通话证据。
 
 ---
 
@@ -380,7 +413,7 @@ INIT -> TCP_CONNECTED -> PRELUDE_OK -> TLS_OK -> TUNNEL_READY
 
 ## 12. 故障排查表
 
-| 现象 | 原因 | 处理 |
+| 现象 | 候选原因 | 处理 |
 |---|---|---|
 | 直接 TLS 握手报 `wrong version number` | 未先走 prelude | 先发 `YSMA`+`CSR0`，等 `SSA0` |
 | `LAPK` 后 EOF | `device_id` 被复用/被占用；或构建字不被接受 | 换新 `device_id`；改构建字（4.4） |

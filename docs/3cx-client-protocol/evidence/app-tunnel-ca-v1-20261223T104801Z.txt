@@ -1,0 +1,26 @@
+App Tunnel | UTC 2026-12-23T10:48:01+00:00
+TLS 1.3 | client auth required | hostname check off | no pin | temporary Contact port | renewals=0
+
+[stdout: lifecycle]
+mode=app_tunnel extra_sbc=false independent=verified
+event=Connected
+event=PreludeAccepted
+event=TlsVerified
+event=Ready
+event=UdpActive
+event=Registering
+event=Registered
+event=Deregistering
+event=Offline
+
+[stderr: certificate and SIP observations, collected separately from stdout]
+certificate=X509v1 direct_CA_signature=verified validity_leaf_and_CA=verified
+REGISTER requested_expires=120 status=407
+REGISTER requested_expires=120 status=200
+registration_granted_seconds=120
+REGISTER requested_expires=0 status=407
+REGISTER requested_expires=0 status=200
+logout_local_contact_present=false
+exit=0
+
+Scope: one live attempt using the configured PBX endpoint. No hostname or leaf pin binding. The exact peer identity is not independently verified. No calls or audio tested.

@@ -20,6 +20,16 @@ fn account_only_is_offline_and_never_echoes_inputs() {
     );
     fs::write(&path, &configured).unwrap();
     let dry = run(&[]);
+    // Use the XML as deliberately invalid local PEM input. No network is opened.
+    let file = path.to_str().unwrap();
+    let args = ["--ca", file, "--chain", file, "--key", file];
+    let no_pin = run(&args);
+    assert_eq!(no_pin.stderr, b"error=identity\n");
+    let malformed = run(&[&args[..], &["--pin-file", file]].concat());
+    assert_eq!(malformed.stderr, b"error=pin\n");
+    let missing = path.with_extension("missing-pin");
+    let absent = run(&[&args[..], &["--pin-file", missing.to_str().unwrap()]].concat());
+    assert_eq!(absent.stderr, b"error=file_read\n");
     assert!(dry.status.success());
     assert_eq!(
         dry.stdout,

@@ -66,15 +66,17 @@ fn identity(dir: &Path) -> Result<Option<LiveTransportConfig>> {
     if !dir.try_exists().map_err(|_| ())? {
         return Ok(None);
     }
-    let raw = read_private(&dir.join("pin.sha256"))?;
-    let hex = std::str::from_utf8(&raw).map_err(|_| ())?.trim();
-    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(());
-    }
-    let mut server_pin = [0; 32];
-    for (i, b) in server_pin.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| ())?;
-    }
+    let pin_path = dir.join("pin.sha256");
+    // Only a missing directory entry disables pinning. Broken symlinks,
+    // unreadable files and malformed pins must fail closed.
+    let server_pin = match fs::symlink_metadata(&pin_path) {
+        Ok(_) => Some(
+            softphone_desktop_runtime::parse_server_pin(&read_private(&pin_path)?)
+                .map_err(|_| ())?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(()),
+    };
     Ok(Some(LiveTransportConfig {
         ca_pem: read_private(&dir.join("ca.pem"))?.to_vec(),
         chain_pem: read_private(&dir.join("chain.pem"))?.to_vec(),
@@ -144,5 +146,37 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_absent_pin_is_optional() {
+        let dir = std::env::temp_dir().join(format!("softphone-identity-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        for file in ["ca.pem", "chain.pem", "key.pem"] {
+            fs::write(dir.join(file), b"fixture").unwrap();
+        }
+        let pin = dir.join("pin.sha256");
+        assert_eq!(identity(&dir).unwrap().unwrap().server_pin, None);
+        fs::write(&pin, format!("{}\n", "aB".repeat(32))).unwrap();
+        assert_eq!(
+            identity(&dir).unwrap().unwrap().server_pin,
+            Some([0xab; 32])
+        );
+        for invalid in ["", "1234", &"xx".repeat(32)] {
+            fs::write(&pin, invalid).unwrap();
+            assert!(identity(&dir).is_err());
+        }
+        fs::remove_file(&pin).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), &pin).unwrap();
+        assert!(identity(&dir).is_err());
+        fs::remove_file(&pin).unwrap();
+        fs::remove_file(dir.join("key.pem")).unwrap();
+        assert!(identity(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

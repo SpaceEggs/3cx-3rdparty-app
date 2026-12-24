@@ -411,8 +411,8 @@ pub enum TlsError {
 }
 
 /// Host boundary. Implementations must negotiate TLS 1.3 with the client leaf
-/// followed by its CA chain. Require CA trust and a deployment pin, plus
-/// hostname validation except for the pinned, directly CA-signed v1 tunnel.
+/// followed by its CA chain. Require CA trust and enforce any configured pin.
+/// Require hostname validation except for directly CA-signed v1 tunnel leaves.
 /// Retain the verified stream for all subsequent control frames.
 /// A timeout represents one second of polling the same handshake.
 pub trait MutualTls {

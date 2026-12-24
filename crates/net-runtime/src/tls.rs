@@ -28,17 +28,18 @@ use x509_parser::{
     prelude::{X509Certificate, X509Version},
 };
 
-// The pin identifies this deployment even when the legacy tunnel has no DNS SAN.
-// Never apply that exception to a modern certificate with a bad name or chain.
-struct PinnedServerVerifier {
-    pin: [u8; 32],
+// Only a directly signed legacy v1 leaf may lack a DNS identity. Without a pin
+// the issuer, rather than an individual PBX, defines the trust boundary.
+struct TunnelServerVerifier {
+    pin: Option<[u8; 32]>,
+    client_public_key: Vec<u8>,
     standard: Arc<WebPkiServerVerifier>,
     roots: Vec<CertificateDer<'static>>,
     algorithms: WebPkiSupportedAlgorithms,
 }
-impl std::fmt::Debug for PinnedServerVerifier {
+impl std::fmt::Debug for TunnelServerVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PinnedServerVerifier([REDACTED])")
+        f.write_str("TunnelServerVerifier([REDACTED])")
     }
 }
 
@@ -81,10 +82,7 @@ fn valid_at(cert: &X509Certificate<'_>, now: UnixTime) -> bool {
     };
     cert.validity().not_before.timestamp() <= t && t <= cert.validity().not_after.timestamp()
 }
-impl PinnedServerVerifier {
-    fn pinned(&self, cert: &CertificateDer<'_>) -> bool {
-        bool::from(Sha256::digest(cert.as_ref())[..].ct_eq(&self.pin))
-    }
+impl TunnelServerVerifier {
     fn verify_legacy(&self, der: &[u8], now: UnixTime) -> bool {
         let Some(leaf) = legacy_leaf(der) else {
             return false;
@@ -126,7 +124,7 @@ impl PinnedServerVerifier {
         })
     }
 }
-impl ServerCertVerifier for PinnedServerVerifier {
+impl ServerCertVerifier for TunnelServerVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -135,7 +133,15 @@ impl ServerCertVerifier for PinnedServerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, TlsFailure> {
-        if !self.pinned(end_entity) {
+        if let Some(pin) = &self.pin {
+            if !bool::from(Sha256::digest(end_entity.as_ref())[..].ct_eq(pin)) {
+                return Err(CertificateError::ApplicationVerificationFailure.into());
+            }
+        }
+        // The same CA can sign the client and server. Never accept our own
+        // client key as a server identity, even under another certificate.
+        let leaf = parse_cert(end_entity.as_ref()).ok_or(CertificateError::BadEncoding)?;
+        if leaf.public_key().subject_public_key.data.as_ref() == self.client_public_key {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
         match self.standard.verify_server_cert(
@@ -165,20 +171,17 @@ impl ServerCertVerifier for PinnedServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsFailure> {
-        match crypto::verify_tls13_signature(message, cert, dss, &self.algorithms) {
-            // WebPKI cannot parse v1 even for CertificateVerify. Verify the
-            // actual handshake signature with that same pinned leaf's SPKI.
-            Err(TlsFailure::InvalidCertificate(_)) if self.pinned(cert) => {
-                let leaf = legacy_leaf(cert).ok_or(CertificateError::BadSignature)?;
-                crypto::verify_tls13_signature_with_raw_key(
-                    message,
-                    &SubjectPublicKeyInfoDer::from(leaf.public_key().raw),
-                    dss,
-                    &self.algorithms,
-                )
-            }
-            result => result,
+        // WebPKI cannot parse v1 for CertificateVerify either. Verify the
+        // handshake with the key from the leaf authenticated above.
+        if let Some(leaf) = legacy_leaf(cert) {
+            return crypto::verify_tls13_signature_with_raw_key(
+                message,
+                &SubjectPublicKeyInfoDer::from(leaf.public_key().raw),
+                dss,
+                &self.algorithms,
+            );
         }
+        self.standard.verify_tls13_signature(message, cert, dss)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
@@ -227,9 +230,30 @@ pub struct Identity {
     config: ClientConfig,
 }
 
+/// A supplied pin must be a full SHA-256 digest, even when pinning is optional.
+pub fn parse_server_pin(raw: &[u8]) -> Result<[u8; 32]> {
+    let hex = std::str::from_utf8(raw)
+        .map_err(|_| Error::Identity)?
+        .trim();
+    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::Identity);
+    }
+    let mut pin = [0; 32];
+    for (i, byte) in pin.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| Error::Identity)?;
+    }
+    Ok(pin)
+}
+
 impl Identity {
-    /// Server trust anchors and client chain are separate inputs. Pin is SHA-256 of server leaf DER.
-    pub fn from_pem(roots: &[u8], chain: &[u8], key: &[u8], pin: [u8; 32]) -> Result<Self> {
+    /// The optional SHA-256 pin binds the server leaf DER to a deployment.
+    /// Without it, a v1 server is authenticated only by the configured issuer.
+    pub fn from_pem(
+        roots: &[u8],
+        chain: &[u8],
+        key: &[u8],
+        pin: impl Into<Option<[u8; 32]>>,
+    ) -> Result<Self> {
         let mut trust = RootCertStore::empty();
         let roots = CertificateDer::pem_slice_iter(roots)
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -249,12 +273,19 @@ impl Identity {
             .key_provider
             .load_private_key(key)
             .map_err(|_| Error::Identity)?;
+        let client_public_key = parse_cert(&certs[0])
+            .ok_or(Error::Identity)?
+            .public_key()
+            .subject_public_key
+            .data
+            .to_vec();
         let certified = Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key));
         let standard = WebPkiServerVerifier::builder_with_provider(trust.into(), provider.clone())
             .build()
             .map_err(|_| Error::Identity)?;
-        let verifier = Arc::new(PinnedServerVerifier {
-            pin,
+        let verifier = Arc::new(TunnelServerVerifier {
+            pin: pin.into(),
+            client_public_key,
             standard,
             roots,
             algorithms: provider.signature_verification_algorithms,

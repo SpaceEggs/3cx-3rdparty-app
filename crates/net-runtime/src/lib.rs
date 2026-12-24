@@ -12,7 +12,7 @@ mod loopback;
 mod tls;
 pub use call::{CallPlan, CallSummary};
 pub use call_control::{IncomingAction, IncomingPlan};
-pub use tls::Identity;
+pub use tls::{parse_server_pin, Identity};
 
 use core_account::{SecretString, StagedImport};
 use core_sip::{Credentials, Message, RegistrationEvent as Action, RegistrationMachine};

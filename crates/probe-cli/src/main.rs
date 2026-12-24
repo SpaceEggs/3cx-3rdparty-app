@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = concat!(
     "3cx-probe [--list-audio-devices | ACCOUNT [[--sbc CONFIG] --ca SERVER_CA --chain CLIENT_CHAIN ",
-    "--key CLIENT_KEY --pin-file SHA256_FILE [--renewals N] ",
+    "--key CLIENT_KEY [--pin-file SHA256_FILE] [--renewals N] ",
     "[--dial TARGET [--duration SECS] [--dtmf DIGITS] [--hold-after SECS] [--live-audio] | ",
     "--wait-incoming SECS [--reject CODE | --duration SECS [--dtmf DIGITS] [--live-audio]]]]]"
 );
@@ -130,15 +130,10 @@ fn run() -> Result<ExitCode, &'static str> {
             SbcConfig::parse(std::str::from_utf8(&sbc).map_err(|_| "sbc")?).map_err(|_| "sbc")
         })
         .transpose()?;
-    let raw = read(get("--pin-file")?)?;
-    let hex = std::str::from_utf8(&raw).map_err(|_| "pin")?.trim();
-    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("pin");
-    }
-    let mut pin = [0; 32];
-    for (i, b) in pin.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| "pin")?
-    }
+    let pin = flags
+        .get("--pin-file")
+        .map(|path| net_runtime::parse_server_pin(&read(path)?).map_err(|_| "pin"))
+        .transpose()?;
     let identity = Identity::from_pem(
         &read(get("--ca")?)?,
         &read(get("--chain")?)?,

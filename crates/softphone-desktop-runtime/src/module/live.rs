@@ -15,7 +15,7 @@ pub struct LiveTransportConfig {
     pub ca_pem: Vec<u8>,
     pub chain_pem: Vec<u8>,
     pub key_pem: Zeroizing<Vec<u8>>,
-    pub server_pin: [u8; 32],
+    pub server_pin: Option<[u8; 32]>,
     pub live_audio: bool,
 }
 pub(super) struct Connection {

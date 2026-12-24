@@ -28,6 +28,7 @@ enum Case {
     LegacyWrongIssuer,
     LegacyWrongCa,
     LegacyWrongKey,
+    LegacyClientKey,
     LegacyExpired,
     LegacyExpiredCa,
     BadPin,
@@ -98,7 +99,7 @@ fn legacy_server(case: Case, root: &rcgen::Certificate, key: &KeyPair, ca: &KeyP
     })
 }
 
-fn certificates(case: Case) -> (ServerConfig, Identity) {
+fn certificates(case: Case, pinned: bool) -> (ServerConfig, Identity) {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     if case == Case::LegacyExpiredCa {
@@ -131,6 +132,7 @@ fn certificates(case: Case) -> (ServerConfig, Identity) {
             | Case::LegacyExpired
             | Case::LegacyExpiredCa
             | Case::LegacyWrongKey
+            | Case::LegacyClientKey
     ) {
         legacy_server(case, &root, &server_key, issuer.key())
     } else {
@@ -142,8 +144,13 @@ fn certificates(case: Case) -> (ServerConfig, Identity) {
             .to_vec()
     };
     let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let client_key = if case == Case::LegacyClientKey {
+        &server_key
+    } else {
+        &client_key
+    };
     let client = CertificateParams::default()
-        .signed_by(&client_key, &issuer)
+        .signed_by(client_key, &issuer)
         .unwrap();
     let mut pin: [u8; 32] = Sha256::digest(&server).into();
     if matches!(case, Case::BadPin | Case::LegacyBadPin) {
@@ -162,7 +169,7 @@ fn certificates(case: Case) -> (ServerConfig, Identity) {
         trust.as_bytes(),
         (client.pem() + &root.pem()).as_bytes(),
         client_key.serialize_pem().as_bytes(),
-        pin,
+        pinned.then_some(pin),
     )
     .unwrap();
     let mut roots = RootCertStore::empty();
@@ -372,7 +379,11 @@ impl Datagram for ServerUdp {
     }
 }
 fn exercise(case: Case) -> (Result<(), Error>, Vec<Event>) {
-    let (server, id) = certificates(case);
+    exercise_with_pin(case, true)
+}
+
+fn exercise_with_pin(case: Case, pinned: bool) -> (Result<(), Error>, Vec<Event>) {
+    let (server, id) = certificates(case, pinned);
     let limit = Some(Duration::from_secs(5));
     #[cfg(unix)]
     let mut pair = None;
@@ -490,6 +501,37 @@ fn rejects_certificate_errors_before_control() {
 }
 
 #[test]
+fn unpinned_registration_still_authenticates_both_peers() {
+    for case in [Case::Valid, Case::AppEarly, Case::AppAuth] {
+        let (result, events) = exercise_with_pin(case, false);
+        assert_eq!(result, Ok(()));
+        assert!(events.contains(&Event::TlsVerified));
+        assert!(events.contains(&Event::Registered));
+        assert_eq!(events.last(), Some(&Event::Offline));
+    }
+}
+
+#[test]
+fn unpinned_rejects_invalid_certificates_before_control() {
+    for case in [
+        Case::BadName,
+        Case::BadTrust,
+        Case::LegacyBadSignature,
+        Case::LegacyWrongIssuer,
+        Case::LegacyWrongCa,
+        Case::LegacyExpired,
+        Case::LegacyExpiredCa,
+        Case::LegacyWrongKey,
+        Case::LegacyClientKey,
+        Case::NoClientAuth,
+    ] {
+        let (result, events) = exercise_with_pin(case, false);
+        assert_eq!(result, Err(Error::Certificate));
+        assert_eq!(events, [Event::Connected, Event::PreludeAccepted]);
+    }
+}
+
+#[test]
 fn invalid_udp_echo_preserves_control_and_stop_logs_out() {
     use Event::*;
     let (result, events) = exercise(Case::Blocked);
@@ -563,7 +605,7 @@ fn prelude_stops_at_tls_and_rejects_bad_headers() {
 #[test]
 fn live_session_duplex_dialog_and_contact_logout() {
     use crate::{LiveSession, SessionCommand as C, SessionUpdate as U};
-    let (server, id) = certificates(Case::AppAuth);
+    let (server, id) = certificates(Case::AppAuth, true);
     let (client, stream) = UnixStream::pair().unwrap();
     let (out, udp) = UnixDatagram::pair().unwrap();
     out.set_nonblocking(true).unwrap();
